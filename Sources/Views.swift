@@ -493,9 +493,10 @@ struct PopoverView: View {
         .environment(\.telemetryPanelVisible, store.isPanelVisible && store.selectedTab == tab)
     }
 
-    private static let notchBodyInset: CGFloat = 22
+    private static let notchBodyInset: CGFloat = 18
     private static let notchWidth = AGYTheme.panelWidth + 2 * notchBodyInset
-    private static let notchHeaderInset: CGFloat = 18
+    private static let notchHeaderInset = notchBodyInset
+    private static let notchWordmarkMinWidth: CGFloat = 96
 
     private var notchCameraWidth: CGFloat {
         guard isNotch, let notchVM, !notchVM.isSynthetic else { return 0 }
@@ -520,9 +521,9 @@ struct PopoverView: View {
         if isNotch {
             let width = earWidth
             HStack(spacing: 0) {
-                NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= 114)
+                NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= Self.notchWordmarkMinWidth)
                     .fixedSize()
-                    .scaleEffect(min(1, width / 82), anchor: .leading)
+                    .scaleEffect(min(1, width / 60), anchor: .leading)
                     .frame(width: width, alignment: .leading)
                 if notchCameraWidth > 0 {
                     Color.clear.frame(width: notchCameraWidth + 12)
@@ -589,7 +590,7 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            if isNotch && earWidth < 114 {
+            if isNotch && store.dataSources.enabledSources.count >= 2 && earWidth < Self.notchWordmarkMinWidth {
                 monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
             }
             statusText.lineLimit(1)
@@ -742,24 +743,17 @@ private struct NotchHeaderSources: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        HStack(spacing: 5) {
-            HStack(spacing: 4) {
-                AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
-                                     dot: .none, isActive: true, size: 17, color: theme.accent,
-                                     isVisible: store.isPanelVisible)
+        if store.dataSources.enabledSources.count >= 2 {
+            HStack(spacing: 5) {
                 if showsWordmark {
                     monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
                         .lineLimit(1).fixedSize()
+                    Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
                 }
-            }
-            Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
-            if store.dataSources.enabledSources.count >= 2 {
                 AgentCommandStrip(store: store, sessionStore: sessionStore, iconSize: 13, bridgeWidth: 7)
-            } else if let source = store.dataSources.singleActiveSource {
-                let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
-                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
-                                     size: 13, color: theme.inkPrimary, isVisible: store.isPanelVisible)
             }
+        } else if let source = store.dataSources.singleActiveSource {
+            SingleSourceHeader(source: source, sessionStore: sessionStore)
         }
     }
 }

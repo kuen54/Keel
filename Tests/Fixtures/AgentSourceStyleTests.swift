@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 @main
@@ -201,6 +202,21 @@ enum AgentSourceStyleTests {
             (.keel, .keelRelayPulse), (.agent(.antigravity), .agySheen),
             (.agent(.codex), .codexSpin), (.agent(.claudeCode), .claudeRadiate)
         ]
+        let center = CGPoint(x: 0.5, y: 0.5)
+        let fulcrum = CGPoint(x: 0.45, y: 1 - KeelLogo.fulcrumYRatio)
+        func checkMode(_ mode: GlyphMotionMode) {
+            let running = mode != .idle
+            precondition(running ? view.activeAnimationCount > 0 : view.activeAnimationCount == 0)
+            precondition(view.allInstalledAnimationsPersistOnCompletion)
+            precondition(view.armsAnchorPoint == (mode == .keelRelayPulse ? fulcrum : center))
+            precondition(view.isRevealLayerVisible == (mode == .agySheen || mode == .claudeRadiate))
+            switch mode {
+            case .agySheen: precondition(view.revealMaskAnchorPoint == CGPoint(x: 0.5, y: 1))
+            case .claudeRadiate: precondition(view.revealMaskAnchorPoint == center)
+            default: precondition(view.revealMaskAnchorPoint == nil)
+            }
+        }
+
         for (kind, mode) in cases {
             for reduced in [false, true] {
                 func apply(_ active: Bool, busy: Bool = true, size: CGFloat = 14) {
@@ -211,9 +227,7 @@ enum AgentSourceStyleTests {
                                    ink: active ? .white : .gray)
                 }
                 func check(running: Bool) {
-                    let usesOverlay = !reduced && mode != .codexSpin
-                    precondition(running ? view.activeAnimationCount > 0 : view.activeAnimationCount == 0)
-                    precondition(view.isOverlayVisible == (running && usesOverlay))
+                    checkMode(running ? (reduced ? .reducedBreathe : mode) : .idle)
                 }
                 apply(true)
                 check(running: false)
@@ -224,6 +238,8 @@ enum AgentSourceStyleTests {
                     check(running: true)
                 }
                 view.isHidden = true
+                check(running: false)
+                apply(false)
                 check(running: false)
                 view.isHidden = false
                 check(running: true)
@@ -248,6 +264,39 @@ enum AgentSourceStyleTests {
                 check(running: false)
             }
         }
+
+        // Switch directly on a mounted view, including Keel → reduced Keel without changing geometry.
+        window.contentView!.addSubview(view)
+        for preset in TelemetryThemePreset.allCases {
+            for (scheme, notch) in [(ColorScheme.light, false), (.dark, false), (.dark, true)] {
+                let theme = AGYTheme(preset: preset, colorScheme: scheme, isNotch: notch)
+                for (kind, mode) in cases {
+                    for reduced in [false, true] {
+                        for active in [true, false] {
+                            let state = GlyphVisualState.resolve(kind: kind, isBusy: true, dot: .none,
+                                                                 reduceMotion: reduced, isActive: active)
+                            let ink = state.isDimmed ? theme.inkMuted.opacity(0.42) : theme.inkPrimary
+                            view.configure(kind: kind, state: state, size: 13.5, ink: ink)
+                            checkMode(reduced ? .reducedBreathe : mode)
+                            let container = view.layer!.sublayers!.first!
+                            let shapes = container.sublayers!.compactMap { $0 as? CAShapeLayer }.filter { !$0.isHidden }
+                            precondition(shapes.count == (kind == .keel || view.isRevealLayerVisible ? 2 : 1))
+                            let ghost: Float = state.isDimmed ? 0.16 : 0.24
+                            precondition(shapes[0].opacity == (view.isRevealLayerVisible ? ghost : 1))
+                            precondition(shapes.last?.opacity == 1)
+                            for shape in shapes {
+                                precondition(shape.fillColor == NSColor(ink).cgColor)
+                                precondition(shape.position == CGPoint(x: shape.anchorPoint.x * 13.5,
+                                                                       y: shape.anchorPoint.y * 13.5))
+                                precondition(CATransform3DIsIdentity(shape.transform))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        view.removeFromSuperview()
+        checkMode(.idle)
     }
 
     @MainActor

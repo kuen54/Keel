@@ -241,36 +241,49 @@ struct SingleSourceHeader: View {
 struct RelayMicroBridgeView: View {
     let forward: Bool
     @Environment(\.agyTheme) private var theme
-    @Environment(\.displayScale) private var scale
     @Environment(\.telemetryPanelVisible) private var visible
     @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.telemetryReduceMotion) private var reduced
     @Environment(\.accessibilityReduceMotion) private var systemReduced
 
     var body: some View {
-        Rectangle().fill(theme.accent.opacity(0.28))
-            .frame(height: 1 / max(1, scale))
-            .overlay {
-                if visible && !isStatic && !reduced && !systemReduced {
-                    RelayShimmer(forward: forward, tint: theme.accent)
-                }
-            }
+        let chevron = RelayChevron(forward: forward)
+        if visible && !isStatic && !reduced && !systemReduced {
+            AnimatedRelayChevron(chevron: chevron, ink: theme.inkSecondary)
+        } else {
+            chevron.stroke(theme.inkSecondary.opacity(0.72), style: RelayChevron.strokeStyle)
+        }
     }
 }
 
-private struct RelayShimmer: NSViewRepresentable {
+private struct RelayChevron: Shape {
+    static let strokeStyle = StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
     let forward: Bool
-    let tint: Color
+
+    func path(in rect: CGRect) -> Path {
+        let dx: CGFloat = forward ? 2 : -2
+        var path = Path()
+        path.move(to: CGPoint(x: rect.midX - dx, y: rect.midY - 3.25))
+        path.addLine(to: CGPoint(x: rect.midX + dx, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.midX - dx, y: rect.midY + 3.25))
+        return path
+    }
+}
+
+private struct AnimatedRelayChevron: NSViewRepresentable {
+    let chevron: RelayChevron
+    let ink: Color
+
     func makeNSView(context: Context) -> Bridge { Bridge(frame: .zero) }
     func updateNSView(_ view: Bridge, context: Context) {
-        view.configure(forward: forward, tint: tint)
+        view.configure(chevron: chevron, ink: ink)
     }
     static func dismantleNSView(_ view: Bridge, coordinator: ()) { view.stop() }
 
     final class Bridge: NSView {
-        private let pulse = CAGradientLayer()
-        private var travel: CGFloat = 1
-        private var appliedTint: Color?
+        private let stroke = CAShapeLayer()
+        private var chevron = RelayChevron(forward: true)
+        private var ink: Color?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -279,58 +292,59 @@ private struct RelayShimmer: NSViewRepresentable {
             wantsLayer = true
             layerContentsRedrawPolicy = .never
             layer?.actions = caNoActions
-            pulse.actions = caNoActions
-            layer?.masksToBounds = true
-            pulse.startPoint = CGPoint(x: 0, y: 0.5)
-            pulse.endPoint = CGPoint(x: 1, y: 0.5)
-            layer?.addSublayer(pulse)
+            stroke.actions = caNoActions
+            stroke.fillColor = nil
+            stroke.lineWidth = RelayChevron.strokeStyle.lineWidth
+            stroke.lineCap = .round
+            stroke.lineJoin = .round
+            stroke.opacity = 0.72
+            layer?.addSublayer(stroke)
             syncScale()
         }
         required init?(coder: NSCoder) { nil }
         deinit { stop() }
         func stop() {
-            pulse.removeAllAnimations()
+            stroke.removeAllAnimations()
             layer?.removeAllAnimations()
         }
 
         private func syncScale() {
             let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             layer?.contentsScale = scale
-            pulse.contentsScale = scale
+            stroke.contentsScale = scale
         }
 
         private func updateColors() {
-            guard let tint = appliedTint else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                let ink = NSColor(tint)
-                let clear = ink.withAlphaComponent(0).cgColor
-                pulse.colors = [clear, ink.cgColor, clear]
+            guard let ink else { return }
+            caWithoutActions {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    stroke.strokeColor = NSColor(ink).cgColor
+                }
             }
-            CATransaction.commit()
         }
 
-        func configure(forward: Bool, tint: Color) {
-            if appliedTint != tint {
-                appliedTint = tint
+        func configure(chevron: RelayChevron, ink: Color) {
+            if self.ink != ink {
+                self.ink = ink
                 updateColors()
             }
-            let direction: CGFloat = forward ? 1 : -1
-            if travel != direction {
-                stop()
-                travel = direction
+            if self.chevron.forward != chevron.forward {
+                self.chevron = chevron
+                updatePath()
             }
             sync()
         }
 
+        private func updatePath() {
+            caWithoutActions {
+                stroke.frame = bounds
+                stroke.path = chevron.path(in: stroke.bounds).cgPath
+            }
+        }
+
         override func layout() {
             super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if pulse.bounds.size != bounds.size { stop() }
-            pulse.frame = bounds
-            CATransaction.commit()
+            updatePath()
             sync()
         }
         override func removeFromSuperview() {
@@ -359,14 +373,17 @@ private struct RelayShimmer: NSViewRepresentable {
 
         private func sync() {
             guard window != nil, !isHiddenOrHasHiddenAncestor, !bounds.isEmpty else { stop(); return }
-            guard pulse.animation(forKey: "relay") == nil else { return }
-            let flow = CABasicAnimation(keyPath: "transform.translation.x")
-            flow.fromValue = -travel * bounds.width
-            flow.toValue = travel * bounds.width
-            flow.duration = 1.4
-            flow.repeatCount = .infinity
-            flow.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            pulse.add(flow, forKey: "relay")
+            guard stroke.animation(forKey: "relay") == nil else { return }
+            let breathe = CAKeyframeAnimation(keyPath: "opacity")
+            breathe.values = [0.26, 0.90, 0.26]
+            breathe.keyTimes = [0, 0.5, 1]
+            let smooth = CAMediaTimingFunction(name: .easeInEaseOut)
+            breathe.timingFunctions = [smooth, smooth]
+            breathe.duration = 1.8
+            breathe.repeatCount = .infinity
+            breathe.isRemovedOnCompletion = false
+            breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            stroke.add(breathe, forKey: "relay")
         }
     }
 }
