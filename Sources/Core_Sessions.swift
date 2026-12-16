@@ -97,7 +97,7 @@ public struct DelegatedChildSummary: Codable, Equatable, Sendable {
 }
 
 // `SessionKey` and `DelegationKey` are defined in `Core_Replay.swift` so both
-// `AGYCore`/app builds and the standalone native-oracle CLI build share one definition.
+// `KeelCore`/app builds and the standalone native-oracle CLI build share one definition.
 
 public enum ParsedManifestSource: Equatable, Hashable, Sendable {
     case known(AgentSource)
@@ -2861,8 +2861,7 @@ public enum SessionLogic {
         allowedSources: Set<AgentSource>,
         now: Double
     ) -> DelegationResolution {
-        var allowed = allowedSources
-        allowed.insert(.antigravity)
+        let allowed = allowedSources
 
         let cleanAllowedBase: [SessionInfo]
         if let observed = rawObservedSessions {
@@ -2910,7 +2909,7 @@ public enum SessionLogic {
         }
         return reconcileDelegationsDetailed(
             sessions: cleanAllowedBase,
-            manifests: manifests,
+            manifests: allowed.contains(.antigravity) ? manifests : [],
             alivePids: alivePids,
             authorizedOrphanSources: allowed.subtracting([.antigravity]),
             now: now

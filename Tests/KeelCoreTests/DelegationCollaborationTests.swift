@@ -2758,6 +2758,17 @@ extension DelegationCollaborationTests {
         let mParented = Self.makeManifest(jobId: "j-run", parentId: "agy-A", childThreadId: "tid-run", childPid: 501, round: 1, state: .running, title: "Safe Manifest Title", lastTool: nil, startedAtSec: t - 30, lastEventAtSec: t - 1)
         let mOrphan = Self.makeManifest(jobId: "j-orph", parentId: nil, childThreadId: "orphan-cdx", childPid: 502, round: 1, state: .running, startedAtSec: t - 20, lastEventAtSec: t - 1)
         let resEnabled = SessionLogic.reconcileDelegationsDetailed(sessions: [pA, cRich, cOrphan], manifests: [mParented, mOrphan], alivePids: [100, 501, 502], authorizedOrphanSources: [.codex], now: t)
+        #expect(!resEnabled.itemByKey.isEmpty)
+        for raw in [nil, [pA, cRich, cOrphan]] {
+            let codexOnly = SessionLogic.pruneForDisabledSources(
+                resolution: resEnabled, rawObservedSessions: raw, manifests: [mParented, mOrphan],
+                alivePids: [100, 501, 502], allowedSources: [.codex], now: t
+            )
+            #expect(Set(codexOnly.sessions.map(\.sessionKey)) == [cRich.sessionKey, cOrphan.sessionKey])
+            #expect(codexOnly.sessions.allSatisfy { $0.delegationJobId == nil && $0.parentSessionId == nil })
+            #expect(codexOnly.itemByKey.isEmpty && codexOnly.orphanDelegations.isEmpty)
+            #expect(codexOnly.delegationsByParent.isEmpty)
+        }
         let resPruned = SessionLogic.pruneForDisabledSources(resolution: resEnabled, manifests: [mParented, mOrphan], alivePids: [100, 501, 502], allowedSources: [.antigravity], now: t)
         #expect(resPruned.orphanDelegations.isEmpty)
         #expect(!resPruned.sessions.contains(where: { $0.sessionId == "orphan-cdx" }))

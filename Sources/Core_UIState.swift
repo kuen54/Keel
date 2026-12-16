@@ -489,7 +489,7 @@ public struct LiveProjection: Equatable, Sendable {
         }
         let visibleRelays = relays.filter { matchesFilter($0.item) }.sorted { a, b in
             if a.item.urgency != b.item.urgency { return a.item.urgency > b.item.urgency }
-            if a.parentSession == b.parentSession { return relayOrder(a.item) < relayOrder(b.item) }
+            if a.parentSessionKey == b.parentSessionKey { return relayOrder(a.item) < relayOrder(b.item) }
             return stableSessionTieOrder(a.parentSession, b.parentSession)
         }
         let attentionRelays = visibleRelays.filter(\.isAttentionPromoted)

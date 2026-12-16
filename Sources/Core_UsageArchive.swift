@@ -2703,8 +2703,8 @@ public enum LegacyImportMachine {
 
 public extension UsageArchiveLogic {
     /// Both archives describe the same device. Preserve intact v7 records on first import.
-    /// For collisions, apply the scanner's per-model watermarks and keep Keel's time
-    /// frame if present. Importing another time zone must never rebucket Keel days.
+    /// For collisions, apply the scanner's per-model watermarks and union primary time
+    /// intervals within the same time zone. Importing another time zone must never rebucket Keel days.
     static func mergeLegacyArchive(_ legacy: UsageArchiveData, into target: inout UsageArchiveData)
         -> (changed: Bool, daysMerged: Int) {
         guard legacy.schemaVersion == UsageArchiveData.currentSchema,
@@ -2718,7 +2718,7 @@ public extension UsageArchiveLogic {
                     continue
                 }
                 guard existing != incoming else { continue }
-                if existing.pricingRevision <= incoming.pricingRevision,
+                if existing.models.isEmpty || existing.pricingRevision <= incoming.pricingRevision,
                    let usage = buildDailyUsage(dateStr: key, day: incoming, source: source) {
                     mergeDay(usage, into: &target, for: source, pricingRevision: incoming.pricingRevision)
                 }
@@ -2731,6 +2731,24 @@ public extension UsageArchiveLogic {
                     day.timeIsEstimated = incoming.timeIsEstimated
                     day.extraTimeLayers = incoming.extraTimeLayers
                     target.sources[source, default: [:]][key] = day
+                } else if incoming.hasPrimaryTimeData, existing.timeZoneId == incoming.timeZoneId,
+                          existing.timeSeconds != incoming.timeSeconds ||
+                          existing.timeIntervals != incoming.timeIntervals ||
+                          existing.utcIntervals != incoming.utcIntervals {
+                    // Reprocessing an identical full copy as a partial scan can change its estimate flag.
+                    _ = mergeTime(
+                        TimeData(gapMinutes: NativeScannerLogic.defaultGapMinutes, days: [
+                            key: DayTimeUsage(
+                                intervals: incoming.timeIntervals ?? [],
+                                totalSeconds: incoming.timeSeconds,
+                                utcIntervals: incoming.utcIntervals ?? []
+                            ),
+                        ]),
+                        into: &target,
+                        for: source,
+                        timeZoneId: incoming.timeZoneId,
+                        scanStatus: .partial
+                    )
                 }
                 if target.sources[source]?[key] != existing { merged += 1 }
             }

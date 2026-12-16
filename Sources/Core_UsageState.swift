@@ -999,19 +999,17 @@ public struct YearTimeIntervalCache: Equatable, Sendable {
         entriesByYear.removeValue(forKey: year)
     }
 
-    /// Immediately purges any cached year whose `enabledSourcesMask` or stored source maps do not match `enabledSources`.
+    /// Immediately purges any cached year whose `enabledSourcesMask` or stored source maps reference sources outside `enabledSources`.
     public mutating func purgeDisabledSources(enabledSources: Set<AgentSource>) {
-        var normalized = enabledSources
-        normalized.insert(.antigravity)
-        let mask = AgentSource.allCases.filter(normalized.contains).reduce(0) { $0 | $1.maskBit }
+        let mask = AgentSource.allCases.filter(enabledSources.contains).reduce(0) { $0 | $1.maskBit }
         entriesByYear = entriesByYear.filter { _, entry in
-            entry.key.enabledSourcesMask == mask
-                && Set(entry.perSourceDays.keys).isSubset(of: normalized)
-                && Set(entry.remoteDaysBySource.keys).isSubset(of: normalized)
-                && Set(entry.remoteDeviceIdsBySource.keys).isSubset(of: normalized)
-                && Set(entry.sourceAvailability.keys).isSubset(of: normalized)
-                && Set(entry.perSourceEstimatedDayKeys.keys).isSubset(of: normalized)
-                && Set(entry.remoteEstimatedDayKeysBySource.keys).isSubset(of: normalized)
+            entry.key.enabledSourcesMask & ~mask == 0
+                && Set(entry.perSourceDays.keys).isSubset(of: enabledSources)
+                && Set(entry.remoteDaysBySource.keys).isSubset(of: enabledSources)
+                && Set(entry.remoteDeviceIdsBySource.keys).isSubset(of: enabledSources)
+                && Set(entry.sourceAvailability.keys).isSubset(of: enabledSources)
+                && Set(entry.perSourceEstimatedDayKeys.keys).isSubset(of: enabledSources)
+                && Set(entry.remoteEstimatedDayKeysBySource.keys).isSubset(of: enabledSources)
         }
     }
 

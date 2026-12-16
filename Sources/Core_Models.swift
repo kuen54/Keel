@@ -1,6 +1,6 @@
 import Foundation
 
-// Internal pure helpers shared across AGYCore (collision-free namespace) + core data models.
+// Internal pure helpers shared across KeelCore (collision-free namespace) + core data models.
 internal enum CoreKit {
     private static let cfBoolClass: AnyClass = type(of: NSNumber(value: true))
     static func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }

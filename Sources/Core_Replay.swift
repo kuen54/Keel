@@ -4382,8 +4382,7 @@ public enum ReplayStoreMachine {
             return []
 
         case .pruneDisabledSources(let enabled, let loadFallback):
-            var allowed = enabled
-            allowed.insert(.antigravity)
+            let allowed = enabled
             func idSource(_ id: String) -> AgentSource { ReplayLogic.missionSource(for: id) }
             switch state.indexPhase {
             case .idle:
@@ -4454,8 +4453,7 @@ public enum ReplayStoreMachine {
             return []
 
         case .enabledSourcesChanged(let enabled, let isBlackBoxActive, let now):
-            var allowed = enabled
-            allowed.insert(.antigravity)
+            let allowed = enabled
             let prevDelegTarget = state.pendingDelegationTarget ?? state.activeDelegationTarget
             let prevStrict = state.strictPreferredMission
             let prevStandaloneKey = state.strictStandaloneNoticeKey

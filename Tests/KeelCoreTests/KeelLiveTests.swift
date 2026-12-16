@@ -81,8 +81,9 @@ struct KeelLiveTests {
         }
         let ordered = [child("early", 1), child("z", 2, .claudeCode), child("a", 2),
                        child("a", 2, round: 2), child("b", 2), child("absent", nil)]
-        for children in [ordered, Array(ordered.reversed())] {
-            let input = DelegationResolution(sessions: [idle, owner], delegationsByParent: [owner.sessionKey: children])
+        let refreshed = SessionInfo(pid: 1, sessionId: "parent", cwd: "/repo", status: .busy, updatedAt: 100)
+        for (snapshot, children) in [(owner, ordered), (refreshed, Array(ordered.reversed()))] {
+            let input = DelegationResolution(sessions: [idle, snapshot], delegationsByParent: [owner.sessionKey: children])
             let projection = LiveProjection.build(resolution: input, labels: [:], doneUnseenKeys: [],
                                                   filter: .all, activeSources: [.codex, .claudeCode])
             #expect(projection.workspaceSections.map(\.cwd) == ["/repo", "/aaa"])

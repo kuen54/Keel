@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Pure Zero-Python Native Usage Scanner Contracts & Reducers (AGYCore, Foundation-only)
+// MARK: - Pure Zero-Python Native Usage Scanner Contracts & Reducers (KeelCore, Foundation-only)
 
 public enum NativePricingSource: String, Codable, Equatable, Sendable {
     case fallback = "fallback"

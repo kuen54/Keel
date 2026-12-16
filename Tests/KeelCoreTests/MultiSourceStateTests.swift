@@ -510,6 +510,21 @@ struct MultiSourceStateTests {
         #expect(target.procTarget.appBundlePath == "/Applications/ChatGPT.app")
     }
 
+    @Test func yearCacheWithoutAntigravity() {
+        var cache = YearTimeIntervalCache(maxYears: 6)
+        func store(_ year: Int, _ mask: Int, source: AgentSource = .codex) {
+            let key = YearTimeCacheKey(year: year, enabledSourcesMask: mask, timeZoneId: "UTC", archiveRemoteRev: 1)
+            cache.store(YearTimeCachedYear(key: key, perSourceDays: [:], sourceAvailability: [source: .available]))
+        }
+        let codex = AgentSource.codex.maskBit, agy = AgentSource.antigravity.maskBit
+        store(2026, codex)
+        store(2025, agy | codex)
+        store(2024, agy, source: .antigravity)
+        store(2023, codex, source: .antigravity)
+        cache.purgeDisabledSources(enabledSources: [.codex])
+        #expect(Set(cache.entriesByYear.keys) == [2026])
+    }
+
     @Test("ReplayStoreMachine.pruneDisabledSources removes disabled external missions/timelines and switches cleanly to enabled mission")
     func replayStorePruneDisabledSources() {
         let now = Date(timeIntervalSince1970: 1_780_000_000)
@@ -534,6 +549,25 @@ struct MultiSourceStateTests {
             indexGeneration: 1,
             timelineGeneration: 1
         )
+
+        let agyTimeline = ReplayTimeline(
+            id: agyMission.id, title: agyMission.title, workspaceLabel: "Keel", topology: .swarm,
+            dateLabel: "2026-12-03", totalDurationSec: 100, tracks: [], beams: [],
+            totalCostUSD: 0, totalTokens: 0, retryWasteUSD: 0, retryWastePercent: 0,
+            humanWaitSec: 0, humanWaitPercent: 0, totalRetryLoops: 0, source: .antigravity
+        )
+        let events: [ReplayStoreEvent] = [
+            .pruneDisabledSources([.codex], loadFallbackTimeline: false),
+            .enabledSourcesChanged([.codex], isBlackBoxActive: true, now: now)
+        ]
+        for event in events {
+            var codexOnly = ReplayStoreState(indexPhase: state.indexPhase, timelinePhase: .loaded(agyTimeline),
+                                             selectedMissionId: agyMission.id)
+            ReplayStoreMachine.reduce(&codexOnly, event: event)
+            #expect(codexOnly.missions == [cdxMission])
+            #expect(codexOnly.selectedMissionId == nil && codexOnly.pendingPreferredMissionId == nil)
+            #expect(codexOnly.timelinePhase == .idle)
+        }
 
         // Disabling Codex while Black Box is open prunes cdx:sess-1 and loads agy-1 fallback
         let effects = ReplayStoreMachine.reduce(&state, event: .pruneDisabledSources([.antigravity], loadFallbackTimeline: true))

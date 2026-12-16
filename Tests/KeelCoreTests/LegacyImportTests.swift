@@ -81,6 +81,49 @@ struct LegacyImportTests {
         #expect(!rejected.changed && target == snapshot)
     }
 
+    @Test func legacyPricingIntoTimeOnlyDay() {
+        let key = "2026-12-01"
+        let model = ArchivedModel(inputTokens: 5, outputTokens: 2, cacheRead: 0, cacheWrite: 0, messages: 1, cost: 2)
+        let incoming = ArchivedDay(models: ["argon": model], workspaces: ["repo": .init(cost: 2, tokens: 7, sessions: 1)],
+                                   pricingRevision: 0)
+        let legacy = UsageArchiveData(days: [key: incoming])
+        var target = UsageArchiveData(days: [key: ArchivedDay(timeSeconds: 90, timeZoneId: "UTC")])
+        #expect(target.days[key]?.pricingRevision == 1)
+        #expect(UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target).daysMerged == 1)
+        var expected = incoming
+        expected.timeSeconds = 90
+        expected.timeZoneId = "UTC"
+        #expect(target.days[key] == expected)
+        let snapshot = target
+        #expect(!UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target).changed)
+        #expect(target == snapshot)
+    }
+
+    @Test func migrationDayTimeUnion() {
+        let key = "2026-12-01"
+        func hour(_ start: Int, _ zone: String) -> ArchivedDay {
+            ArchivedDay(timeSeconds: 3600, timeIntervals: [
+                ActiveInterval(startSec: start, endSec: start + 3600, model: "argon")
+            ], timeZoneId: zone)
+        }
+        let zone = "Asia/Shanghai"
+        let legacy = UsageArchiveData(days: [key: hour(32400, zone)])
+        for (start, seconds) in [(50400, 7200), (34200, 5400)] {
+            var target = UsageArchiveData(days: [key: hour(start, zone)])
+            #expect(UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target).daysMerged == 1)
+            #expect(target.days[key]?.timeSeconds == seconds)
+            #expect(target.days[key]?.timeZoneId == zone)
+            #expect(ExternalParsersLogic.unionDayIntervals(target.days[key]?.timeIntervals ?? []).totalSeconds == seconds)
+            let snapshot = target
+            #expect(!UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target).changed)
+            #expect(target == snapshot)
+        }
+        let original = UsageArchiveData(days: [key: hour(50400, "America/Los_Angeles")])
+        var target = original
+        #expect(!UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target).changed)
+        #expect(target == original)
+    }
+
     @Test func idempotentMerge() {
         func day(_ key: String, _ count: Int, revision: Int = 1) -> ArchivedDay {
             let model = ArchivedModel(inputTokens: count, outputTokens: 0, cacheRead: 0, cacheWrite: 0, messages: 1, cost: 2)
@@ -95,8 +138,11 @@ struct LegacyImportTests {
         let protected = day("neon", 10, revision: 2)
         var target = UsageArchiveData(days: [first: protected, second: day("carbon", 20)])
         let result = UsageArchiveLogic.mergeLegacyArchive(legacy, into: &target)
-        #expect(result.changed && result.daysMerged == 3)
-        #expect(target.days[first] == protected)
+        #expect(result.changed && result.daysMerged == 4)
+        #expect(target.days[first]?.models == protected.models)
+        #expect(target.days[first]?.pricingRevision == protected.pricingRevision)
+        #expect(target.days[first]?.workspaces == protected.workspaces)
+        #expect(target.days[first]?.timeSeconds == 40)
         #expect(target.days[second]?.totalTokens == 30)
         #expect(target.days[second]?.workspaces?["repo"]?.sessions == 1)
         #expect(target.days[third] == legacy.days[third])
