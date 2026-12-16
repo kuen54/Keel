@@ -286,166 +286,124 @@ public enum UsageStateLogic {
     }
 }
 
-// MARK: - v3.1.0 Multi-Harness Data Source Selection State Machine (Zero Shadow Booleans)
+// MARK: - Enabled data sources and active scope
 
 public struct DataSourceSelectionState: Equatable, Sendable {
     public private(set) var enabledSources: Set<AgentSource>
-    public private(set) var usageFilter: UsageSourceFilter
+    public private(set) var activeSources: Set<AgentSource>
     public private(set) var selectedPlanSource: AgentSource
 
-    public init(
-        externalRawValues: [String] = [],
-        usageFilter: UsageSourceFilter = .all,
-        selectedPlanSource: AgentSource = .antigravity
-    ) {
-        var sources: Set<AgentSource> = [.antigravity]
-        for raw in externalRawValues {
-            if let s = AgentSource(rawValue: CoreKit.trim(raw)), s != .antigravity {
-                sources.insert(s)
-            }
+    public init(enabledSources: Set<AgentSource> = [.antigravity],
+                activeSources: Set<AgentSource>? = nil, selectedPlanSource: AgentSource? = nil) {
+        let enabled = enabledSources.isEmpty ? [.antigravity] : enabledSources
+        let subset = (activeSources ?? enabled).intersection(enabled)
+        let active = subset.isEmpty ? enabled : subset
+        self.enabledSources = enabled
+        self.activeSources = active
+        self.selectedPlanSource = selectedPlanSource.flatMap { active.contains($0) ? $0 : nil }
+            ?? AgentSource.allCases.first(where: active.contains)!
+    }
+
+    public static func initial(
+        savedEnabledRaw: [String]?, savedActiveRaw: [String]?, detectedLocalSources: Set<AgentSource>,
+        selectedPlanSource: AgentSource? = nil
+    ) -> Self {
+        func parse(_ values: [String]?) -> Set<AgentSource> {
+            Set((values ?? []).compactMap { AgentSource(rawValue: CoreKit.trim($0)) })
         }
-        self.enabledSources = sources
-        if sources.count <= 1 {
-            self.usageFilter = .all
-        } else if let target = usageFilter.agentSource, !sources.contains(target) {
-            self.usageFilter = .all
-        } else {
-            self.usageFilter = usageFilter
-        }
-        self.selectedPlanSource = sources.contains(selectedPlanSource) ? selectedPlanSource : .antigravity
+        let saved = parse(savedEnabledRaw)
+        return Self(enabledSources: saved.isEmpty ? detectedLocalSources : saved,
+                    activeSources: saved.isEmpty ? nil : parse(savedActiveRaw),
+                    selectedPlanSource: selectedPlanSource)
     }
 
-    public init(
-        enabledSources: Set<AgentSource>,
-        usageFilter: UsageSourceFilter = .all,
-        selectedPlanSource: AgentSource = .antigravity
-    ) {
-        var sources = enabledSources
-        sources.insert(.antigravity)
-        self.enabledSources = sources
-        if sources.count <= 1 {
-            self.usageFilter = .all
-        } else if let target = usageFilter.agentSource, !sources.contains(target) {
-            self.usageFilter = .all
-        } else {
-            self.usageFilter = usageFilter
-        }
-        self.selectedPlanSource = sources.contains(selectedPlanSource) ? selectedPlanSource : .antigravity
-    }
-
-    public func isEnabled(_ source: AgentSource) -> Bool {
-        source == .antigravity || enabledSources.contains(source)
-    }
-
-    public var hasMultipleSources: Bool {
-        enabledSources.count > 1
-    }
-
-    public var orderedEnabledSources: [AgentSource] {
-        AgentSource.allCases.filter(enabledSources.contains)
-    }
-
-    public var visibleUsageFilters: [UsageSourceFilter] {
-        guard hasMultipleSources else { return [] }
-        return [.all] + orderedEnabledSources.map(UsageSourceFilter.init(source:))
-    }
-
-    public var effectiveUsageSources: Set<AgentSource> {
-        guard hasMultipleSources else { return [.antigravity] }
-        if let single = usageFilter.agentSource, enabledSources.contains(single) {
-            return [single]
-        }
-        return enabledSources
-    }
-
-    public var enabledSourcesMask: Int {
-        orderedEnabledSources.reduce(0) { $0 | $1.maskBit }
-    }
-
-    public var effectiveUsageSourcesMask: Int {
-        AgentSource.allCases.filter(effectiveUsageSources.contains).reduce(0) { $0 | $1.maskBit }
-    }
-
+    public func isEnabled(_ source: AgentSource) -> Bool { enabledSources.contains(source) }
+    public func isActive(_ source: AgentSource) -> Bool { activeSources.contains(source) }
+    public var hasMultipleSources: Bool { enabledSources.count > 1 }
+    public var isFiltered: Bool { activeSources != enabledSources }
+    public var orderedEnabledSources: [AgentSource] { AgentSource.allCases.filter(isEnabled) }
+    public var orderedActiveSources: [AgentSource] { AgentSource.allCases.filter(isActive) }
+    public var effectiveUsageSources: Set<AgentSource> { activeSources }
+    public var enabledSourcesMask: Int { enabledSources.reduce(0) { $0 | $1.maskBit } }
+    public var effectiveUsageSourcesMask: Int { activeSources.reduce(0) { $0 | $1.maskBit } }
+    public var activeSourcesMask: Int { effectiveUsageSourcesMask }
+    public var singleActiveSource: AgentSource? { activeSources.count == 1 ? activeSources.first : nil }
+    public var persistedEnabledRawValues: [String] { orderedEnabledSources.map(\.rawValue) }
+    public var persistedActiveRawValues: [String] { orderedActiveSources.map(\.rawValue) }
     public var persistedExternalRawValues: [String] {
         orderedEnabledSources.filter { $0 != .antigravity }.map(\.rawValue)
     }
 
-    fileprivate mutating func setEnabledSources(_ next: Set<AgentSource>) {
-        var normalized = next
-        normalized.insert(.antigravity)
-        enabledSources = normalized
-        if normalized.count <= 1 {
-            usageFilter = .all
-        } else if let single = usageFilter.agentSource, !normalized.contains(single) {
-            usageFilter = .all
-        }
-        if !normalized.contains(selectedPlanSource) {
-            selectedPlanSource = .antigravity
-        }
-    }
-
-    fileprivate mutating func setUsageFilter(_ next: UsageSourceFilter) {
-        guard hasMultipleSources else {
-            usageFilter = .all
-            return
-        }
-        if let single = next.agentSource, !enabledSources.contains(single) {
-            usageFilter = .all
-        } else {
-            usageFilter = next
-        }
-    }
-
-    fileprivate mutating func setPlanSource(_ next: AgentSource) {
-        selectedPlanSource = enabledSources.contains(next) ? next : .antigravity
+    // Compatibility for the single-source theme and filter controls.
+    public var usageFilter: UsageSourceFilter { singleActiveSource.map(UsageSourceFilter.init(source:)) ?? .all }
+    public var visibleUsageFilters: [UsageSourceFilter] {
+        hasMultipleSources ? [.all] + orderedEnabledSources.map(UsageSourceFilter.init(source:)) : []
     }
 }
 
 public enum DataSourceSelectionEvent: Equatable, Sendable {
     case setSourceEnabled(AgentSource, Bool)
     case toggleSource(AgentSource)
-    case selectUsageFilter(UsageSourceFilter)
+    case toggleActiveSource(AgentSource)
+    case soloActiveSource(AgentSource)
+    case resetActiveToAll
     case selectPlanSource(AgentSource)
     case resetToDefault
 }
 
 public enum DataSourceSelectionEffect: Equatable, Sendable {
-    case persistExternalSources([String])
+    case persistEnabledSources([String])
+    case persistActiveSources([String])
     case reloadSources(Set<AgentSource>)
+    case hapticDetent
+    case hapticLimitBump
 }
 
 public enum DataSourceSelectionMachine {
     public static func reduce(_ state: inout DataSourceSelectionState, event: DataSourceSelectionEvent) -> [DataSourceSelectionEffect] {
-        let prevSources = state.enabledSources
+        var enabled = state.enabledSources
+        var active = state.activeSources
         switch event {
-        case .setSourceEnabled(let source, let enabled):
-            guard source != .antigravity else { return [] }
-            var next = prevSources
-            if enabled { next.insert(source) } else { next.remove(source) }
-            state.setEnabledSources(next)
-            guard state.enabledSources != prevSources else { return [] }
-            return [.persistExternalSources(state.persistedExternalRawValues), .reloadSources(state.enabledSources)]
-
         case .toggleSource(let source):
-            guard source != .antigravity else { return [] }
-            let wantEnabled = !prevSources.contains(source)
-            return reduce(&state, event: .setSourceEnabled(source, wantEnabled))
-
-        case .selectUsageFilter(let filter):
-            state.setUsageFilter(filter)
-            return []
-
+            return reduce(&state, event: .setSourceEnabled(source, !state.isEnabled(source)))
+        case .setSourceEnabled(let source, let on):
+            guard state.isEnabled(source) != on else { return [] }
+            if on {
+                enabled.insert(source)
+                if !state.isFiltered { active.insert(source) }
+            } else {
+                guard enabled.count > 1 else { return [] }
+                enabled.remove(source)
+                active.remove(source)
+            }
+        case .toggleActiveSource(let source):
+            guard state.isEnabled(source) else { return [] }
+            if active.remove(source) == nil { active.insert(source) }
+            guard !active.isEmpty else { return [.hapticLimitBump] }
+        case .soloActiveSource(let source):
+            guard state.isEnabled(source) else { return [] }
+            active = active == [source] ? enabled : [source]
+        case .resetActiveToAll:
+            active = enabled
         case .selectPlanSource(let source):
-            state.setPlanSource(source)
+            guard state.isActive(source) else { return [] }
+            state = .init(enabledSources: enabled, activeSources: active, selectedPlanSource: source)
             return []
-
         case .resetToDefault:
-            state.setEnabledSources([.antigravity])
-            state.setUsageFilter(.all)
-            state.setPlanSource(.antigravity)
-            guard state.enabledSources != prevSources else { return [] }
-            return [.persistExternalSources([]), .reloadSources(state.enabledSources)]
+            enabled = [.antigravity]
+            active = enabled
         }
+
+        let previous = state
+        state = .init(enabledSources: enabled, activeSources: active, selectedPlanSource: previous.selectedPlanSource)
+        guard state != previous else { return [] }
+        let persistActive = DataSourceSelectionEffect.persistActiveSources(state.persistedActiveRawValues)
+        guard enabled != previous.enabledSources else { return [persistActive, .hapticDetent] }
+        var effects: [DataSourceSelectionEffect] = [.persistEnabledSources(state.persistedEnabledRawValues)]
+        if state.activeSources != previous.activeSources || event == .resetToDefault {
+            effects.append(persistActive)
+        }
+        return effects + [.reloadSources(enabled)]
     }
 }
 

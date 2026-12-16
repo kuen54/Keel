@@ -21,7 +21,7 @@ echo "🐍 [2/4] Syntax-checking Golden Oracle & Python test suites..."
 echo "🧪 [3/4] Running Python unit & parity tests..."
 /usr/bin/python3 -m unittest discover -s Tests -p "test_*.py" -v
 
-echo "🧪 [4/4] Running AGYCore Swift unit tests..."
+echo "🧪 [4/4] Running KeelCore Swift unit tests..."
 swift test
 
 if [ "$BUILD_CHECK" = "1" ]; then

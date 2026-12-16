@@ -2,14 +2,15 @@
 
 **Keel — Multi-Agent Telemetry for macOS** is a native macOS 13+ menu bar & notch instrument for usage, active time, live sessions and plan quota. Keel v1.0 treats Google Antigravity (`agy` CLI, Desktop, IDE), OpenAI Codex (`~/.codex`, `agy2codex` relays) and Claude Code (`~/.claude`) as equal-standing sources and supports optional one-time, read-only import from AGYMonitor archives.
 
-Follow [product design](docs/KEEL_V1_DESIGN_SPEC.md), [implementation phases](docs/KEEL_V1_DEV_PLAN.md) and the [state-machine registry](docs/STATE_MACHINES.md). **Phase 0** is the AGYMonitor v3.4.0 baseline with opt-in external sources. The Keel column and planned changes below describe the target.
+Follow [product design](docs/KEEL_V1_DESIGN_SPEC.md), [implementation phases](docs/KEEL_V1_DEV_PLAN.md) and the [state-machine registry](docs/STATE_MACHINES.md). **Phase 1** has landed in the pure Swift core and test harness. App integration and packaging still follow the AGYMonitor v3.4.0 baseline until Phases 3 and 4.
 
 ## Identity, Storage & Legacy Read-Only Boundary
 
 | Contract | Phase 0 baseline | Keel v1.0 target | Switch |
 |---|---|---|---|
-| Swift Testing | `AGYCore` / `AGYCoreTests` | `KeelCore` / `KeelCoreTests` | Phase 1 |
-| Locator | `AGYLocator` in `Core_AGYLocator.swift` | `KeelLocator` in `Core_KeelLocator.swift` | Phase 1 |
+| Swift Testing | `AGYCore` / `AGYCoreTests` | `KeelCore` / `KeelCoreTests` | Phase 1 (landed) |
+| Locator | `AGYLocator` in `Core_AGYLocator.swift` | `KeelLocator` in `Core_KeelLocator.swift` | Phase 1 (landed) |
+| UpdateService | `repoName = "AGYMonitor"`, `User-Agent: AGYMonitor/3.4.0` | `repoName = "Keel"`, `User-Agent: Keel/1.0.0` | Phase 1 (parser default landed) / Phase 4 (service identity) |
 | App / bundle ID / version | `AGYMonitor` / `com.kuen54.AGYMonitor` / `3.4.0` | `Keel` / `com.kuen54.Keel` / `1.0.0` | Phase 4 |
 | Local signing certificate | `"AGYMonitor Self-Signed"` | `"Keel Self-Signed"` | Phase 4 |
 | Build outputs | `build/AGYMonitor.app` / `dist/AGYMonitor.dmg` | `build/Keel.app` / `dist/Keel.dmg` | Phase 4 |
@@ -33,7 +34,7 @@ Follow [product design](docs/KEEL_V1_DESIGN_SPEC.md), [implementation phases](do
 
 ## Explicit State Machines (No Shadow Booleans)
 
-All non-trivial UI/lifecycle transitions are modeled as pure core state machines with thin app-layer shells. The table records **Phase 0** ownership.
+All non-trivial UI/lifecycle transitions are modeled as pure core state machines with thin app-layer shells. The table records existing shell ownership. Phase 1 additions are summarized below.
 
 | Domain | Pure Reducer / State | App-Layer Shell |
 |---|---|---|
@@ -50,25 +51,28 @@ All non-trivial UI/lifecycle transitions are modeled as pure core state machines
 | Read-only local Git outcome parser, period windows & 150 ms probe | `Core_GitOutcome.swift` (`GitOutcomeLogic`) & `Core_Models.swift` (`WorkspaceGitOutcome`, `WorkspaceGitRepoStatus`, `GitOutcomeQueryWindow`) | `GitOutcomeService.swift`, `UsageStore.swift`, `Views_InstrumentCost.swift`, `Views_Cards.swift` |
 | GitHub Releases update checker, SemVer parser, manual-check state, skip/notify persistence & one-time system notification | `Core_UpdateState.swift` (`UpdateCheckerMachine`, `UpdateCheckerState`, `SemanticVersion`, `UpdateReleaseParser`, `UpdateBannerDisplay`) | `UpdateService.swift`, `UsageStore.swift`, `AppDelegate.swift`, `Views.swift`, `Views_Menus.swift` |
 | Zero-Python native usage scanner, LiteLLM pricing catalog, floor enforcement & pricing refresh/backoff | `Core_NativeScanner.swift` (`NativeScannerLogic`, `NativePricingCatalog`, `PricingRefreshMachine`, `PricingRefreshState`, `PricingRefreshPhase`, `PricingRefreshEvent`, `PricingRefreshEffect`) | `NativeUsageScanner.swift`, `UsageStore.swift` |
-| Multi-harness opt-in data source selection, external JSONL parsers, brand glyphs, model bucketing & credential locator | `Core_UsageState.swift` (`DataSourceSelectionMachine`, `DataSourceSelectionState`, `DataSourceSelectionEvent`, `DataSourceSelectionEffect`), `Core_Models.swift` (`AgentSource`, `UsageSourceFilter`, `ExternalModelBucket`), `Core_ExternalParsers.swift` (`ExternalParsersLogic`), `Core_CredentialLocator.swift` (`CredentialLocator`) | `UsageStore.swift`, `ExternalUsageScanner.swift`, `QuotaService.swift`, `SessionStore.swift`, `UsageArchive.swift`, `AgentSourceGlyph.swift`, `Theme.swift`, `Views_Menus.swift`, `Views.swift`, `Views_Cards.swift`, `Views_Plan.swift`, `Views_Session.swift`, `Views_SessionReplay.swift`, `NotchView.swift` |
-| Multi-device cloud sync lifecycle, hardware migration prompt gate, debounce/throttle & cross-device aggregation | `Core_SyncState.swift` (`CloudSyncMachine`, `CloudSyncState`, `CloudSyncPhase`, `CloudSyncEvent`, `CloudSyncEffect`, `CloudSyncDestination`, `CloudSyncErrorKind`, `CloudSyncTiming`, `SyncDeviceMeta`, `SyncIdentityRecord`, `PendingHardwareMigration`, `HardwareMigrationResolution`, `SyncExportPolicy`), `Core_UsageArchive.swift` (`UsageArchiveData` v7, `ArchivedWorkspace`, `MultiDeviceArchiveLogic`), `Core_AGYLocator.swift` (sync path helpers & `.icloud` placeholder parsing) | `CloudSyncService.swift`, `UsageArchive.swift`, `UsageStore.swift`, `AppDelegate.swift`, `Views_Menus.swift` |
+| Equal-standing multi-source selection, external JSONL parsers, brand glyphs, model bucketing & credential locator | `Core_UsageState.swift` (`DataSourceSelectionMachine`, `DataSourceSelectionState`, `DataSourceSelectionEvent`, `DataSourceSelectionEffect`), `Core_Models.swift` (`AgentSource`, `UsageSourceFilter`, `ExternalModelBucket`), `Core_ExternalParsers.swift` (`ExternalParsersLogic`), `Core_CredentialLocator.swift` (`CredentialLocator`) | `UsageStore.swift`, `ExternalUsageScanner.swift`, `QuotaService.swift`, `SessionStore.swift`, `UsageArchive.swift`, `AgentSourceGlyph.swift`, `Theme.swift`, `Views_Menus.swift`, `Views.swift`, `Views_Cards.swift`, `Views_Plan.swift`, `Views_Session.swift`, `Views_SessionReplay.swift`, `NotchView.swift` |
+| Multi-device cloud sync lifecycle, hardware migration prompt gate, debounce/throttle & cross-device aggregation | `Core_SyncState.swift` (`CloudSyncMachine`, `CloudSyncState`, `CloudSyncPhase`, `CloudSyncEvent`, `CloudSyncEffect`, `CloudSyncDestination`, `CloudSyncErrorKind`, `CloudSyncTiming`, `SyncDeviceMeta`, `SyncIdentityRecord`, `PendingHardwareMigration`, `HardwareMigrationResolution`, `SyncExportPolicy`), `Core_UsageArchive.swift` (`UsageArchiveData` v7, `ArchivedWorkspace`, `MultiDeviceArchiveLogic`), `Core_KeelLocator.swift` (sync path helpers & `.icloud` placeholder parsing) | `CloudSyncService.swift`, `UsageArchive.swift`, `UsageStore.swift`, `AppDelegate.swift`, `Views_Menus.swift` |
 
 Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`pollInterval`, `isPointingCursor`, `isChecking`, `displayedTab`, dead `NotchViewModel.anyBusy`, raw `NSCursor.push/pop`, or shared `isLoading`) in app shells when a state-machine transition belongs in `Core_*State.swift`. See `docs/STATE_MACHINES.md` for both the full registry and intentionally stateless/local boundaries.
 
-### Planned Keel changes
+### Phase 1 core (landed)
 
-- **Phase 1 · Selection** — evolve `DataSourceSelectionState` in `Core_UsageState.swift` to equal-standing multi-select. Any source can be disabled while at least one stays active.
-- **Phase 1 · Migration** — add `LegacyImportMachine` in `Core_UsageArchive.swift`. Merge monthly archives by `(dayKey, source)` without double counting or overwriting newer data. Seed preferences only when Keel has none.
-- **Phase 1 · Live state** — add `AgentLiveIndicatorState` and `GlyphVisualState` in `Core_MonitorState.swift` and `CollapsedScopeBadge` in `Core_Telemetry.swift`.
-- **Phase 1 · Relay pass-through** — in `Core_Sessions.swift`, keep selected parents with their trees. When a parent is filtered out, `LiveProjection` surfaces active selected children with stable keys and parent provenance. Replay matches either parent or delegated source in `Core_Replay.swift`.
+- **Selection** — `DataSourceSelectionState` in `Core_UsageState.swift` keeps a nonempty active subset of enabled sources. All sources have equal rights. Plan selection stays inside the active subset.
+- **Migration** — `LegacyImportMachine` and `UsageArchiveLogic.mergeLegacyArchive` in `Core_UsageArchive.swift` handle read-only import decisions and idempotent merging by day and source. The Phase 3 shell may seed preferences only when Keel has none.
+- **Live state** — `AgentLiveStatusResolver`, `AgentLiveIndicatorState` and `GlyphVisualState` in `Core_MonitorState.swift` resolve source activity, relay edges and motion. `CollapsedScopeBadge` in `Core_Telemetry.swift` follows the active subset. Wing alerts include all enabled sources.
+- **Relay pass-through** — `LiveProjection` in `Core_UIState.swift` keeps selected parents with their trees and exposes active selected children of filtered parents with stable keys and parent provenance. `ReplayLogic.filterMissions` in `Core_Replay.swift` matches primary or delegated sources.
+
+### Remaining integration
+
 - **Phase 2 · Rendering** — add the standalone Keel mark and GPU glyph renderer specified below.
 - **Phase 3 · Integration** — wire import and source state into the stores. Apply selection consistently across all five tabs, panel height, menu bar counts and collapsed notch scope. Keep WAIT/ERR alerts visible across all sources.
 
 ## Single Source of Truth (Anti-Split-Brain Rule)
 
-- **Paths & SQLite URIs**: Always use `KeelLocator` (`Core_KeelLocator.swift`, Phase 1 onward), currently `AGYLocator` (`Core_AGYLocator.swift`, Phase 0).
+- **Paths & SQLite URIs**: Use `KeelLocator` for storage, sync, discovery and legacy paths in `Core_KeelLocator.swift`. Its declaration and cache path live alongside `AGYLocator` in `Core_AGYLocator.swift` for the standalone scanner. `AGYLocator` forwards storage calls until Phase 3 and owns agent-specific paths and SQLite URIs.
   - Use `subagentsDir`, `candidateAnnotationPaths`, `oauthCredsPaths`, `conversationSummariesDBPaths` and `sqliteReadOnlyURIs`.
-  - Keep sync helpers centralized (`syncIdentityPath`, `defaultICloudDriveSyncDir`, `syncRoot`, `syncDevicesDir`, `syncDeviceDir`, `syncDeviceMetaPath`, `syncDeviceShardPath`, `icloudPlaceholderUnderlyingName`). Phase 1 adds read-only `legacyAGYMonitorArchiveDir(home:)` and `legacyAGYMonitorDefaultsDomain`.
+  - Keep sync helpers centralized (`syncIdentityPath`, `defaultICloudDriveSyncDir`, `syncRoot`, `syncDevicesDir`, `syncDeviceDir`, `syncDeviceMetaPath`, `syncDeviceShardPath`, `icloudPlaceholderUnderlyingName`). Read legacy inputs only via `legacyAGYMonitorArchiveDir(home:)` and `legacyAGYMonitorDefaultsDomain`.
   - Never hardcode `~/.gemini/...`, `~/.codex/...`, `~/.claude/...`, `subagents/`, `annotations/*.pbtxt`, `oauth_creds.json`, `state.vscdb`, `Mobile Documents`, `com~apple~CloudDocs`, `sync-identity.json`, `devices/` or legacy AGYMonitor archive paths in app files.
 - **Session / Transcript / Swarm / Subagent / Annotation parsing**: Always call `SessionLogic` (`Core_Sessions.swift`, `Core_MonitorState.swift`) and `TranscriptParse` (`Core_Transcript.swift`). Never duplicate `lsof`/presence lock extraction, `.pbtxt`, `swarm/members.json`, `subagents/*.json`, or status inference in `SessionMonitor.swift`, `AITitleReader.swift`, or `SessionReplayService.swift`.
 

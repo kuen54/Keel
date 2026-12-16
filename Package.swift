@@ -11,14 +11,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "AGYCore",
+    name: "KeelCore",
     platforms: [.macOS(.v13)],
     products: [
-        .library(name: "AGYCore", targets: ["AGYCore"]),
+        .library(name: "KeelCore", targets: ["KeelCore"]),
     ],
     targets: [
         .target(
-            name: "AGYCore",
+            name: "KeelCore",
             path: "Sources",
             exclude: [
                 "AGYLogo.swift",
@@ -81,6 +81,7 @@ let package = Package(
                 "Core_Transcript.swift",
                 "Core_QuotaParser.swift",
                 "Core_AGYLocator.swift",
+                "Core_KeelLocator.swift",
                 "Core_NotchState.swift",
                 "Core_UsageState.swift",
                 "Core_QuotaState.swift",
@@ -101,9 +102,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "AGYCoreTests",
-            dependencies: ["AGYCore"],
-            path: "Tests/AGYCoreTests"
+            name: "KeelCoreTests",
+            dependencies: ["KeelCore"],
+            path: "Tests/KeelCoreTests"
         ),
     ]
 )

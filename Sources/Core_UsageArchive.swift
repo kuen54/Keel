@@ -2640,3 +2640,101 @@ public enum MultiDeviceArchiveLogic {
         )
     }
 }
+
+// MARK: - Optional read-only AGYMonitor import
+
+public enum LegacyImportPhase: Equatable, Sendable {
+    case notAvailable, available(monthCount: Int), importing, imported(monthsMerged: Int), dismissed, failed(String)
+}
+
+public struct LegacyImportState: Equatable, Sendable {
+    public fileprivate(set) var phase: LegacyImportPhase = .notAvailable
+    public fileprivate(set) var hasCompletedOrDismissed = false
+    public fileprivate(set) var detectedLegacyMonthCount = 0
+    public var shouldShowStartupBanner: Bool {
+        if case .available = phase { return true }
+        return false
+    }
+    public var canTriggerManualImport: Bool { detectedLegacyMonthCount > 0 && phase != .importing }
+
+    public init() {}
+}
+
+public enum LegacyImportEvent: Equatable, Sendable {
+    case probed(keelHasArchive: Bool, legacyMonthCount: Int, previouslyHandled: Bool)
+    case startImport, importSucceeded(monthsMerged: Int), importFailed(String), dismiss
+}
+
+public enum LegacyImportEffect: Equatable, Sendable {
+    case performReadOnlyImport, persistImportHandled(Bool), reloadAfterImport
+}
+
+public enum LegacyImportMachine {
+    @discardableResult
+    public static func reduce(_ state: inout LegacyImportState, event: LegacyImportEvent) -> [LegacyImportEffect] {
+        switch event {
+        case let .probed(hasArchive, count, handled):
+            state.detectedLegacyMonthCount = max(0, count)
+            state.hasCompletedOrDismissed = state.hasCompletedOrDismissed || handled
+            guard state.phase != .importing else { return [] }
+            state.phase = !hasArchive && !state.hasCompletedOrDismissed && count > 0
+                ? .available(monthCount: count) : .notAvailable
+        case .startImport:
+            guard state.canTriggerManualImport else { return [] }
+            state.phase = .importing
+            return [.performReadOnlyImport]
+        case .importSucceeded(let count):
+            guard state.phase == .importing else { return [] }
+            state.phase = .imported(monthsMerged: max(0, count))
+            state.hasCompletedOrDismissed = true
+            return [.persistImportHandled(true), .reloadAfterImport]
+        case .importFailed(let message):
+            guard state.phase == .importing else { return [] }
+            state.phase = .failed(message)
+        case .dismiss:
+            guard state.phase != .importing else { return [] }
+            state.phase = .dismissed
+            state.hasCompletedOrDismissed = true
+            return [.persistImportHandled(true)]
+        }
+        return []
+    }
+}
+
+public extension UsageArchiveLogic {
+    /// Both archives describe the same device. Preserve intact v7 records on first import.
+    /// For collisions, apply the scanner's per-model watermarks and keep Keel's time
+    /// frame if present. Importing another time zone must never rebucket Keel days.
+    static func mergeLegacyArchive(_ legacy: UsageArchiveData, into target: inout UsageArchiveData)
+        -> (changed: Bool, daysMerged: Int) {
+        guard legacy.schemaVersion == UsageArchiveData.currentSchema,
+              target.schemaVersion == UsageArchiveData.currentSchema else { return (false, 0) }
+        var merged = 0
+        for (source, days) in legacy.sources {
+            for (key, incoming) in days where AppDate.isValidDayKey(key) {
+                guard let existing = target.sources[source]?[key] else {
+                    target.sources[source, default: [:]][key] = incoming
+                    merged += 1
+                    continue
+                }
+                guard existing != incoming else { continue }
+                if existing.pricingRevision <= incoming.pricingRevision,
+                   let usage = buildDailyUsage(dateStr: key, day: incoming, source: source) {
+                    mergeDay(usage, into: &target, for: source, pricingRevision: incoming.pricingRevision)
+                }
+                if !existing.hasAnyTimeData && incoming.hasAnyTimeData {
+                    var day = target.sources[source]?[key] ?? existing
+                    day.timeSeconds = incoming.timeSeconds
+                    day.timeIntervals = incoming.timeIntervals
+                    day.utcIntervals = incoming.utcIntervals
+                    day.timeZoneId = incoming.timeZoneId
+                    day.timeIsEstimated = incoming.timeIsEstimated
+                    day.extraTimeLayers = incoming.extraTimeLayers
+                    target.sources[source, default: [:]][key] = day
+                }
+                if target.sources[source]?[key] != existing { merged += 1 }
+            }
+        }
+        return (merged > 0, merged)
+    }
+}

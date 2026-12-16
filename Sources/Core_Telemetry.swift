@@ -533,7 +533,8 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
         delegations: [DelegationItem] = [],
         orphanDelegation: DelegationItem? = nil,
         workspace: String,
-        isDoneUnseen: Bool
+        isDoneUnseen: Bool,
+        includeDirectErrors: Bool = false
     ) -> NotchWingSessionSnapshot {
         let orig = originalParent ?? OriginalParentState(from: session)
         let ownerKey = session.sessionKey
@@ -568,9 +569,10 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
                 toolTag: nil
             ))
         }
-        // 2b. Faulted orphan delegation root (R2 P1-2: unified with SessionInfo.needsAttention;
-        // plain idle + hasError non-delegated roots do NOT alert in Notch/Waiting/acoustics).
-        if isOrphanRoot && (session.hasError || orphanDelegation?.urgency == .error) {
+        // 2b. Legacy callers alert on orphan faults only. Keel also shows errors from
+        // independent sources, using the pre-reconciliation status to avoid double alerts.
+        let orphanError = isOrphanRoot && (session.hasError || orphanDelegation?.urgency == .error)
+        if orphanError || (includeDirectErrors && orig.hasError) {
             candidates.append(NotchWingAlertCandidate(
                 ownerSessionKey: ownerKey,
                 triggerSource: session.source,
@@ -1054,5 +1056,39 @@ public enum CurrencyFormatting {
             out.append(ch)
         }
         return out
+    }
+}
+
+public enum CollapsedScopeBadge: Equatable, Hashable, Sendable {
+    case none
+    case icons([AgentSource])
+    case fraction(selected: Int, total: Int)
+
+    public static func resolve(activeSources: Set<AgentSource>, enabledSources: Set<AgentSource>,
+                               maxInlineIcons: Int = 2) -> Self {
+        let effective = activeSources.intersection(enabledSources)
+        guard enabledSources.count > 1, !effective.isEmpty, effective != enabledSources else { return .none }
+        let ordered = AgentSource.allCases.filter(effective.contains)
+        if maxInlineIcons > 0 && ordered.count <= maxInlineIcons { return .icons(ordered) }
+        return .fraction(selected: ordered.count, total: enabledSources.count)
+    }
+}
+
+public extension NotchLiveWingMachine {
+    /// Alerts follow authorization, independently of the current display selection.
+    static func alertSnapshots(from resolution: DelegationResolution, labels: [String: String],
+                               doneUnseenKeys: Set<SessionKey>, enabledSources: Set<AgentSource>) -> [NotchWingSessionSnapshot] {
+        SessionLogic.topLevelSessions(resolution.sessions).compactMap { session in
+            let key = session.sessionKey
+            let enabled = enabledSources.contains(key.source)
+            let children = (resolution.delegationsByParent[key] ?? []).filter { enabledSources.contains($0.childSource) }
+            guard enabled || children.contains(where: { $0.urgency != .none }) else { return nil }
+            // Preserve the owner for child alerts even if the owner itself was disabled.
+            return .make(session: session,
+                         originalParent: enabled ? resolution.rootState(for: session) : OriginalParentState(status: .idle),
+                         delegations: children, orphanDelegation: resolution.orphanBySessionKey[key],
+                         workspace: labels[session.cwd] ?? SessionLogic.basename(session.cwd),
+                         isDoneUnseen: enabled && doneUnseenKeys.contains(key), includeDirectErrors: enabled)
+        }
     }
 }

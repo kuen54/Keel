@@ -1214,7 +1214,7 @@ public struct MultiSourceQuotaBurnStore: Equatable, Sendable {
     }
 
     public mutating func pruneDisabledSources(_ enabledSources: Set<AgentSource>) {
-        for src in AgentSource.allCases where src != .antigravity && !enabledSources.contains(src) {
+        for src in AgentSource.allCases where !enabledSources.contains(src) {
             clear(source: src)
         }
     }
@@ -1577,7 +1577,7 @@ public struct PlanDetailLayoutBucket: Hashable, Equatable, Sendable {
     }
 }
 
-/// One bounded entry per enabled source. Selection preferences and changing
+/// One bounded entry per active source. Plan preferences and changing
 /// telemetry (percentages, account names, timestamps) never enter the key.
 public struct PlanFlatLayoutBucket: Hashable, Sendable {
     public struct Section: Hashable, Sendable {
@@ -1588,7 +1588,7 @@ public struct PlanFlatLayoutBucket: Hashable, Sendable {
     public let sections: [Section]
 
     public init(selection: DataSourceSelectionState, layout: (AgentSource) -> PlanDetailLayoutBucket) {
-        sections = selection.orderedEnabledSources.map { Section(source: $0, layout: layout($0)) }
+        sections = selection.orderedActiveSources.map { Section(source: $0, layout: layout($0)) }
     }
 
     /// Only a fully populated, settled stack may seed shared panel height.
