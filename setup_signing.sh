@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup: create a STABLE self-signed code-signing identity for AGYMonitor.
+# One-time setup: create a STABLE self-signed code-signing identity for Keel.
 #
 # Why: build.sh otherwise ad-hoc signs the app, which identifies the binary by its
 # cdhash — a value that changes on every build. A self-signed certificate gives the
@@ -13,7 +13,7 @@
 # Run once per machine:  bash setup_signing.sh
 set -euo pipefail
 
-IDENTITY_NAME="AGYMonitor Self-Signed"
+IDENTITY_NAME="Keel Self-Signed"
 
 if security find-certificate -c "$IDENTITY_NAME" >/dev/null 2>&1; then
     echo "✅ Signing identity '$IDENTITY_NAME' already exists — nothing to do."

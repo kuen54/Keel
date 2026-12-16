@@ -15,12 +15,13 @@ class AgentSourceStyleTests(unittest.TestCase):
         env = dict(os.environ)
         env.setdefault("SDKROOT", sdk)
         if "CLANG_MODULE_CACHE_PATH" not in env and not os.access(Path.home() / "Library" / "Caches", os.W_OK):
-            env["CLANG_MODULE_CACHE_PATH"] = f"/tmp/agymonitor-clang-module-cache-{os.getuid()}"
+            env["CLANG_MODULE_CACHE_PATH"] = f"/tmp/keel-clang-module-cache-{os.getuid()}"
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "check-style"
             subprocess.run([
                 "swiftc", "-j", "4", *sorted(root.glob("Sources/Core_*.swift")),
                 "Sources/Theme.swift", "Sources/AGYLogo.swift", "Sources/AgentSourceGlyph.swift",
+                "Sources/KeelLogo.swift", "Sources/AgentGlyphMotionView.swift",
                 "Tests/Fixtures/AgentSourceStyleTests.swift", "-o", binary,
             ], cwd=root, env=env, check=True)
             subprocess.run([binary], check=True)

@@ -229,9 +229,28 @@ struct OptionsMenu: NSViewRepresentable {
         private func makeDataSubmenu() -> NSMenu {
             let menu = makeMenu()
             menu.addItem(makeItem(loc("additionalSourcesHeader"), enabled: false))
-            menu.addItem(makeItem("Antigravity (~/.gemini)", checked: true, enabled: false))
-            menu.addItem(makeItem("Codex (~/.codex)", checked: store.isSourceEnabled(.codex)) { [self] in store.toggleDataSource(.codex) })
-            menu.addItem(makeItem("Claude Code (~/.claude)", checked: store.isSourceEnabled(.claudeCode)) { [self] in store.toggleDataSource(.claudeCode) })
+            for src in AgentSource.allCases {
+                let checked = store.isSourceEnabled(src)
+                let title = "\(src.displayName) (\(src.homeDirectoryHint))"
+                let item = makeItem(title, checked: checked, enabled: !(checked && store.dataSources.enabledSources.count <= 1)) { [self] in
+                    store.toggleDataSource(src)
+                }
+                if store.detectedLocalSources.contains(src) {
+                    let label = NSMutableAttributedString(string: title)
+                    label.append(NSAttributedString(string: "   " + loc("sourceDetectedTag"), attributes: [
+                        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                        .foregroundColor: NSColor.secondaryLabelColor
+                    ]))
+                    item.attributedTitle = label
+                }
+                menu.addItem(item)
+            }
+            if store.legacyImportState.detectedLegacyMonthCount > 0 {
+                let title = loc(store.legacyImportState.phase == .importing ? "legacyImporting" : "legacyImportMenu")
+                menu.addItem(makeItem(title, enabled: store.legacyImportState.canTriggerManualImport) { [self] in
+                    store.startLegacyAGYMonitorImport()
+                })
+            }
             menu.addItem(.separator())
             menu.addItem(makeItem(loc("hotkeyToggle"), checked: store.globalHotkeyEnabled) { [self] in store.setGlobalHotkeyEnabled(!store.globalHotkeyEnabled) })
             menu.addItem(.separator())

@@ -59,7 +59,7 @@ final class GitOutcomeService {
     private let homeDir: String
     private let standardizedHomeDir: String
     private let envDataDir: String?
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.gitOutcome", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.gitOutcome", qos: .userInitiated)
 
     // Mutable caches accessed exclusively on `queue`.
     private var cachedSQLiteByPath: [String: (stamp: AppFS.DBWalStamp, pathsByName: [String: [String: Double]])] = [:]

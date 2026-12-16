@@ -45,7 +45,7 @@ final class SessionMonitor {
 
     private let onChange: (SessionScan) -> Void
     private let homeDir: String, envDataDir: String?
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.sessions", qos: .utility)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.sessions", qos: .utility)
 
     private struct SourceAuthSnapshot: Equatable {
         var enabledSources: Set<AgentSource>
@@ -181,8 +181,7 @@ final class SessionMonitor {
     func setActive(_ active: Bool) { queue.async { [weak self] in self?.dispatchLifecycle(.setActive(active, now: Date())) } }
 
     func setEnabledSources(_ sources: Set<AgentSource>, authEpoch: UInt64? = nil) {
-        var normalized = sources
-        normalized.insert(.antigravity)
+        let normalized: Set<AgentSource> = sources.isEmpty ? [.antigravity] : sources
         let (nextEpoch, changed): (UInt64, Bool) = runGenLock.withLock {
             let prevSources = sourceAuth.enabledSources
             let e = authEpoch ?? (sourceAuth.epoch &+ 1)
@@ -191,6 +190,22 @@ final class SessionMonitor {
         }
         queue.async { [weak self] in
             guard let self = self else { return }
+            if !normalized.contains(.antigravity) {
+                self.transcriptCache.removeAll()
+                self.conversationDBCache.removeAll()
+                self.annotationCache.removeAll()
+                self.swarmCache.removeAll()
+                self.subagentDirCache.removeAll()
+                self.delegationManifestCache.removeAll()
+                self.cachedSQLiteByPath.removeAll()
+                self.cachedDBRows.removeAll()
+                self.cachedDBHealthy = false
+                self.cachedJSONStamp = (0, -1)
+                self.cachedJSONRows.removeAll()
+                self.cachedMergedMeta.removeAll()
+                self.mergedMetaDirty = true
+                self.targetCache = self.targetCache.filter { $0.key.source != .antigravity }
+            }
             if !normalized.contains(.codex) {
                 self.codexSessionCache.removeAll(keepingCapacity: false)
                 self.codexTitles = .init()
@@ -312,13 +327,16 @@ final class SessionMonitor {
     }
 
     private func existingWatchCandidateDirs() -> [String] {
-        let convs = [AGYSurface.desktop, .ide].map { (AGYLocator.surfaceRoot(home: homeDir, surface: $0) as NSString).appendingPathComponent("conversations") }
-        let delegDir = AGYLocator.delegationsDir(
-            home: homeDir,
-            envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
-        )
         let enabled = currentSourceAuth().enabledSources
-        var dirs = [AGYLocator.surfaceRoot(home: homeDir, surface: .cli), delegDir] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs
+        var dirs: [String] = []
+        if enabled.contains(.antigravity) {
+            let convs = [AGYSurface.desktop, .ide].map { (AGYLocator.surfaceRoot(home: homeDir, surface: $0) as NSString).appendingPathComponent("conversations") }
+            let delegDir = AGYLocator.delegationsDir(
+                home: homeDir,
+                envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
+            )
+            dirs = [AGYLocator.surfaceRoot(home: homeDir, surface: .cli), delegDir] + AGYLocator.brainDirs(home: homeDir, envDataDir: envDataDir) + convs
+        }
         if enabled.contains(.codex) {
             dirs.append(AGYLocator.codexSessionsDir(home: homeDir, envCodexHome: ProcessInfo.processInfo.environment["CODEX_HOME"]))
         }
@@ -333,7 +351,7 @@ final class SessionMonitor {
     private func startFSWatcher(dirs explicitDirs: [String]? = nil) {
         let now = Date(), dirs = explicitDirs ?? existingWatchCandidateDirs()
         let ok = fsWatcher.start(paths: dirs, latency: 0.3, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot), queue: queue) { [weak self] in self?.dispatchLifecycle(.fsEventReceived) }
-        if !ok && !dirs.isEmpty { NSLog("AGYMonitor: session FSEventStreamStart failed; poll-only") }
+        if !ok && !dirs.isEmpty { NSLog("Keel: session FSEventStreamStart failed; poll-only") }
         dispatchLifecycle(.fsWatcherAttempted(healthy: ok, watchedDirs: dirs, at: now))
     }
 
@@ -386,7 +404,9 @@ final class SessionMonitor {
         let nowMs = now * 1000.0, nativeSnap = snapshotProcTableNative()
         let procTable = !nativeSnap.table.isEmpty ? nativeSnap.table : SessionLogic.parseProcTable(ProcessRunner.run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,comm="])?.output ?? "")
         let procStartTimes = nativeSnap.startTimes
-        let running = discoverRunningProcesses(procTable: procTable, enabledSources: authSnapshot.enabledSources), cliFacts = inspectCLIProcesses(pids: running.agyPids)
+        let running = discoverRunningProcesses(procTable: procTable, enabledSources: authSnapshot.enabledSources)
+        let wantAGY = authSnapshot.enabledSources.contains(.antigravity)
+        let cliFacts = wantAGY ? inspectCLIProcesses(pids: running.agyPids) : [:]
         var cliLockOwners: [String: (pid: Int, cwd: String)] = [:], locklessCLIs: [(pid: Int, cwd: String)] = []
         for pid in running.agyPids.sorted() {
             guard let fact = cliFacts[pid] else { continue }
@@ -394,7 +414,8 @@ final class SessionMonitor {
             else if let row = procTable[pid], SessionLogic.devTTY(row.tty) != nil, !fact.cwd.isEmpty { locklessCLIs.append((pid, fact.cwd)) }
         }
 
-        let metaById = loadMergedConversationMetadata()
+        // With both metadata and CLI roots empty, no transcript, DB, swarm or annotation is visited.
+        let metaById = wantAGY ? loadMergedConversationMetadata() : [:]
         var allSwarmWorkers = Set<String>(), swarmBusyCoords = Set<String>(), busyWorkersByCoord: [String: Set<String>] = [:]
         var swarmTitles: [String: String] = [:], parentById: [String: String] = [:]
         var swarmActive = Set<String>(), liveSwarm = Set<String>(), swarmKilled = Set<String>(), aliveSubagents = Set<String>()
@@ -616,7 +637,7 @@ final class SessionMonitor {
 
         // Read lightweight AGY delegations directory (read-only, stat-cached) so AGY -> Codex
         // badges, radar links, and takeover commands work even before ~/.codex ledger opt-in.
-        let delegationManifests = loadCachedDelegationManifests()
+        let delegationManifests = wantAGY ? loadCachedDelegationManifests() : []
         let alivePids = Set(procTable.keys)
         let activeDelegationManifests = SessionLogic.latestDelegations(delegationManifests).filter {
             $0.childSource == .codex && SessionLogic.isManifestLiveActive($0, alivePids: alivePids, now: now)
@@ -839,11 +860,12 @@ final class SessionMonitor {
 
     private func discoverRunningProcesses(procTable: [Int: SessionLogic.ProcRow], enabledSources: Set<AgentSource>) -> RunningSurfaceApps {
         var out = RunningSurfaceApps()
+        let wantAGY = enabledSources.contains(.antigravity)
         let wantCodex = enabledSources.contains(.codex)
         let wantClaude = enabledSources.contains(.claudeCode)
         for (pid, row) in procTable {
             let comm = row.comm
-            if (comm as NSString).lastPathComponent == "agy" || comm.hasSuffix("/agy") {
+            if wantAGY, (comm as NSString).lastPathComponent == "agy" || comm.hasSuffix("/agy") {
                 if processExists(pid) { out.agyPids.append(pid) }
             } else if wantCodex && SessionLogic.isCodexProcess(comm: comm) {
                 if processExists(pid) { out.codexPids.append(pid) }
@@ -851,8 +873,8 @@ final class SessionMonitor {
                 if processExists(pid) { out.claudePids.append(pid) }
             } else if !comm.contains(".app/Contents/Frameworks/"), let bundle = SessionLogic.appBundlePath(fromExecPath: comm) {
                 let lower = bundle.lowercased()
-                if lower.hasSuffix("/antigravity ide.app") { out.ideApp = (pid, bundle) }
-                else if lower.hasSuffix("/antigravity.app") { out.desktopApp = (pid, bundle) }
+                if wantAGY && lower.hasSuffix("/antigravity ide.app") { out.ideApp = (pid, bundle) }
+                else if wantAGY && lower.hasSuffix("/antigravity.app") { out.desktopApp = (pid, bundle) }
                 else if wantCodex && lower.hasSuffix("/chatgpt.app") { out.chatGPTApp = (pid, bundle) }
                 else if wantCodex && lower.hasSuffix("/codex.app") { out.codexApp = (pid, bundle) }
             }

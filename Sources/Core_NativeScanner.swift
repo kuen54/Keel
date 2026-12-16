@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Pure Zero-Python Native Usage Scanner Contracts & Reducers (AGYCore, Foundation-only)
+// MARK: - Pure Zero-Python Native Usage Scanner Contracts & Reducers (KeelCore, Foundation-only)
 
 public enum NativePricingSource: String, Codable, Equatable, Sendable {
     case fallback = "fallback"
@@ -1764,7 +1764,7 @@ private final class LocalDayBracketCache {
 // MARK: - Core Pure Scanner Logic
 
 public enum NativeScannerLogic {
-    public static let version = "3.4.0"
+    public static let version = "1.0.0"
     public static let scanCacheFormatVersion: UInt32 = 4
     public static let defaultGapMinutes = 10
 

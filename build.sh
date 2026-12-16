@@ -8,11 +8,11 @@ set -euo pipefail
 : "${SDKROOT:=$(xcrun --show-sdk-path --sdk macosx)}"
 export SDKROOT
 if [ -z "${CLANG_MODULE_CACHE_PATH:-}" ] && [ ! -w "${HOME}/Library/Caches" ]; then
-    export CLANG_MODULE_CACHE_PATH="/tmp/agymonitor-clang-module-cache-$(id -u)"
+    export CLANG_MODULE_CACHE_PATH="/tmp/keel-clang-module-cache-$(id -u)"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="AGYMonitor"
+APP_NAME="Keel"
 BUILD_DIR="$SCRIPT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 DIST_DIR="$SCRIPT_DIR/dist"
@@ -60,7 +60,7 @@ echo "  ✅ Compiled (universal: arm64 + x86_64)"
 
 # ── Step 1.5: Generate app icon ──
 echo "  [1.5/4] Generating app icon..."
-swiftc "$SCRIPT_DIR/generate_icon.swift" "$SCRIPT_DIR/Sources/AGYLogo.swift" \
+swiftc "$SCRIPT_DIR/generate_icon.swift" "$SCRIPT_DIR/Sources/KeelLogo.swift" \
     -framework Cocoa -framework ImageIO \
     -o "$BUILD_DIR/generate_icon"
 # Icon generator only runs once at build time on the build machine — host arch
@@ -94,7 +94,7 @@ echo "  ✅ Zero-Python bundle verified (0 .py files in $APP_NAME.app)"
 # - Otherwise prefer a stable local self-signed identity so every rebuild keeps a
 #   CONSTANT code identity (cert-based Designated Requirement; run setup_signing.sh once),
 #   falling back to ad-hoc `-` when absent (e.g. CI).
-SIGN_IDENTITY="AGYMonitor Self-Signed"
+SIGN_IDENTITY="Keel Self-Signed"
 SIGNED=0
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     if SIGN_OUT="$(codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE" 2>&1)"; then
@@ -149,76 +149,48 @@ cp -R "$APP_BUNDLE" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 
 cat > "$STAGING/README.txt" << EOF
-AGYMonitor v$VERSION
-====================
+Keel v$VERSION
+==============
 
-Native macOS menu bar & notch telemetry instrument for Google Antigravity
-(agy CLI, Antigravity 2.0 Desktop, and Antigravity IDE): API-equivalent cost,
-token flow, active coding time, live sessions, Black Box replay, and plan quota.
+Native macOS menu bar and notch telemetry for Antigravity, Codex and Claude Code.
+Use any one of the three sources or combine them on equal terms. Keel runs on
+macOS 13 or later on Apple Silicon and Intel. The native scanner needs no Python.
 
-Installation:
-  1. Drag AGYMonitor.app into Applications.
-  2. Launch AGYMonitor.app.
-  3. First launch on macOS 15 Sequoia+ (for unsigned / ad-hoc builds):
-     - If macOS blocks the app, click Done, then open:
-       System Settings -> Privacy & Security -> scroll down -> click "Open Anyway"
-     - Or remove the quarantine attribute once in Terminal:
-       xattr -cr /Applications/AGYMonitor.app
-  4. The Antigravity icon appears in your menu bar (or display notch).
+Installation
+  1. Drag Keel.app into Applications and launch it.
+  2. If macOS blocks a trusted build, use System Settings > Privacy & Security
+     > Open Anyway. For a verified download, the Terminal alternative is
+       xattr -cr /Applications/Keel.app
+  3. Click the Keel mark in the menu bar. Choose Notch in the display settings
+     to move the panel to the top of the screen.
 
-Requirements:
-  - macOS 13+ (Universal binary: Apple Silicon arm64 & Intel x86_64)
-  - Google Antigravity CLI (agy), Desktop, or IDE (data in ~/.gemini/)
+Multi-agent command bar
+  Click a source to include or exclude it across Cost, Tokens, Time, Live and Plan.
+  Keep one or more active. Choose enabled sources under Data & Shortcuts.
+  ⌥+Click    Solo a source. Repeat to restore all enabled sources.
+  ⌥1–3       Toggle a source by its position in the command bar.
+  ⌥0         Restore all enabled sources.
 
-Highlights in v$VERSION:
-  - Zero-Python Pure Native Engine (0 background subprocesses): Swift + mmap SWAR
-    JSONL scanner, read-only libsqlite3 WAL reader, and binary v4 incremental cache
-    (< 2 ms warm scans, ultra-low memory footprint, 0% idle CPU)
-  - Opt-In Multi-Harness Ledger (AGY + Codex + Claude Code) with pure-vector
-    monochrome brand glyphs (AGY arch, OpenAI 6-petal Blossom, Claude spark),
-    theme-native palettes across all 7 Studio Themes, and UTC-exact Schema v7
-    local & Cloud Sync archives
-  - 5-Tab Precision Instrument Mode + Classic fallback (Cmd+I) & 7 Studio Themes (Cmd+T):
-      * Cost:     Single-layer source filter with shares, Borehole Strata,
-                  Topographic Ridge with magnetic node-snap hover, inline Top-5
-                  session drill-down drawer & read-only Git commit/diff telemetry
-      * Tokens:   Folded Token Stream (model -> channel) & 30-day Density Matrix
-                  with magnetic node-snap hover
-      * Time:     Unified 28pt range + source toolbar, 24h Polar Chronometer (Week),
-                  30-day Elevation + 24h Diurnal (Month), Marching-Squares Year
-                  Contour Field (Year)
-      * Sessions: Live Agent Telemetry Radar, Canvas-connected AGY -> Codex
-                  delegation trees with app-server v2 phases, sandboxed stream.jsonl
-                  preview, one-click Codex App deep link (codex://threads/<id>),
-                  and Universal 60fps Black Box Replay
-      * Plan:     Flat stacked multi-source quota deck (AGY dual 270° orbital
-                  dials + prominent centered Codex 7D / symmetric 5H+7D dials +
-                  Claude Code) with independent per-source refresh & AI Credits
-  - Real-time Context Window remaining % & universal Output TPS aggregating main
-    sessions plus all CLI/Desktop/IDE/nested/workflow/swarm subagents
-  - Archival Specimen Card (Cmd+E, 4:5 & 16:9 @2x PNG), 5-Tab Force Touch haptics,
-    harmonic acoustic chimes, and auto-updating Daily Blueprint Contour Wallpaper
-  - Notch mode (⋯ -> Display location -> Notch) with Live Activity Wing & TPS pill
-  - Durable local monthly archive, optional iCloud/folder Cloud Sync, built-in
-    update checker, 4 languages (English, 简体中文, 繁體中文, 日本語), no Dock icon
+  Each glyph animates independently. A bridge marks an active relay.
+  In 04 Live, selected children stay visible even when their parent is filtered.
+  The collapsed Notch/MenuBar scope badge identifies the current selection.
+  WAIT/ERR alerts pass through from every enabled source, even when filtered.
 
-Keyboard Shortcuts:
-  Option+Shift+A     Global toggle (Menu Bar panel or Notch, zero Accessibility prompts)
-  Cmd+1 .. Cmd+5     Jump to Cost / Tokens / Time / Sessions / Plan tab
-  Cmd+[ / Cmd+]      Previous / Next month (or year in Time -> Year)
-  Cmd+R              Force refresh usage, active time, and plan quota
-  Cmd+T              Cycle through the 7 Studio Themes
-  Cmd+I              Toggle Instrument / Classic visualization mode
-  Cmd+E              Open Archival Specimen Card preview & exporter
-  Esc                Close panel or Specimen Card window
-  Up / Down + Return Navigate live sessions & jump to terminal/IDE pane
-  Space / Left / Right  Black Box Replay play/pause & step prev/next key event
-  Cmd+C / Cmd+S      Specimen Card copy @2x PNG / save PNG to disk
+Shortcuts
+  ⌥⇧A         Show or hide the panel
+  ⌘1–5        Switch tabs
+  ⌘R          Refresh data
+  ⌘E          Preview and export a specimen card
+  Esc         Dismiss the current view
 
-Privacy & Data Sources:
-  Reads local Antigravity transcripts & metadata under ~/.gemini/
-  Pricing fetched from LiteLLM (cached 24h) + AGY fallback rate table
-  Zero tokens consumed — all local session data stays on your Mac.
+Data and history
+  Usage estimates come from local agent records. Pricing, plan quota and update
+  checks can use the network. Keel stores monthly archives in
+  ~/Library/Application Support/Keel/archive/ and caches in ~/Library/Caches/Keel/.
+  Optional Cloud Sync supports a chosen folder or iCloud Drive at
+  ~/Library/Mobile Documents/com~apple~CloudDocs/Keel/.
+  If an AGYMonitor archive is detected, Data & Shortcuts offers a one-time read-only
+  import. The original archive and settings are left untouched.
 EOF
 
 if [ "$SKIP_DMG" = "1" ]; then
@@ -235,7 +207,7 @@ else
     echo "  ✅ DMG created"
 fi
 
-# Clean up staging folder so build/dmg-staging/AGYMonitor.app doesn't linger
+# Clean up staging folder so build/dmg-staging/Keel.app doesn't linger
 # and trigger duplicate Spotlight / LaunchServices registrations.
 rm -rf "$STAGING"
 

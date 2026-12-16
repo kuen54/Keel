@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import sqlite3
 import stat
 import subprocess
@@ -98,10 +99,21 @@ def _write_transcript(
 
 
 class TestPython39CompatibilityAndMeta(unittest.TestCase):
+    def test_keel_release_identity(self) -> None:
+        info = plistlib.loads((REPO_ROOT / "Info.plist").read_bytes())
+        for key in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"):
+            self.assertEqual(info[key], "Keel")
+        self.assertEqual(info["CFBundleIdentifier"], "com.kuen54.Keel")
+        for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+            self.assertEqual(info[key], au.__version__)
+        self.assertEqual(au.DEFAULT_CACHE_DIR, Path.home() / "Library" / "Caches" / "Keel")
+        quota = (REPO_ROOT / "Sources" / "QuotaService.swift").read_text(encoding="utf-8")
+        self.assertIn(f'?? "{au.__version__}"', next(line for line in quota.splitlines() if "let appVersion =" in line))
+
     def test_python39_syntax_and_version(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(SCRIPT_PATH))
-        self.assertEqual(au.__version__, "3.4.0")
+        self.assertEqual(au.__version__, "1.0.0")
         self.assertEqual(
             au.MODEL_CLASSES,
             ("carbon", "argon", "neon", "hydrogen", "flash", "claude", "other"),

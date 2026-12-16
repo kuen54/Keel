@@ -88,13 +88,13 @@ struct SubscriptionView: View {
         return t
     }
 
-    private var compact: Bool { store.dataSources.hasMultipleSources }
+    private var compact: Bool { store.dataSources.activeSources.count >= 2 }
 
     var body: some View {
         if isPanelVisible && !isStaticRender {
             let now = Date()
             let retry = store.activePlanRetryAt
-            let resets = store.dataSources.isEnabled(.codex)
+            let resets = store.dataSources.isActive(.codex)
                 ? store.effectiveQuotaPhase(for: .codex).snapshot?.codex?.windows.compactMap(\.resetAt) ?? []
                 : []
             let deadlines = (resets + [retry].compactMap { $0 }).filter { $0 > now }.sorted()
@@ -115,14 +115,14 @@ struct SubscriptionView: View {
     }
 
     private func planBody(now: Date) -> some View {
-        let sources = store.dataSources.orderedEnabledSources
+        let sources = store.dataSources.orderedActiveSources
         return VStack(spacing: 0) {
             ForEach(sources, id: \.self) { source in
                 sourceSection(source, isFirst: source == sources.first, now: now)
             }
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(
-                note: compact ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
+                note: sources != [.antigravity] ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
                 figure: "FIG. 05"
             )
         }
@@ -137,12 +137,15 @@ struct SubscriptionView: View {
         let phase = store.effectiveQuotaPhase(for: source)
         let summary = store.planSourceSummary(for: source, now: now)
         if compact {
-            sourceHeader(summary, quota: phase.snapshot, now: now)
+            sourceIdentity(summary, quota: phase.snapshot, now: now)
                 .background(theme.surfaceRaised.opacity(theme.isDark ? 0.36 : 0.54))
                 .overlay(alignment: .top) {
                     if !isFirst { HairlineRule(showCrosshairs: false) }
                 }
                 .overlay(alignment: .bottom) { HairlineRule(showCrosshairs: false) }
+        } else if source != .antigravity {
+            sourceIdentity(summary, quota: phase.snapshot, now: now)
+                .padding(.vertical, 3)
         }
         switch phase {
         case .ready(let quota, _, _, let notice, let refreshing):
@@ -170,7 +173,7 @@ struct SubscriptionView: View {
         }
     }
 
-    private func sourceHeader(_ summary: PlanSourceSummary, quota: OAuthUsage?, now: Date) -> some View {
+    private func sourceIdentity(_ summary: PlanSourceSummary, quota: OAuthUsage?, now: Date) -> some View {
         let source = summary.source
         let log = quota?.codex
         let identity = [log?.authPlanTier, log?.accountEmail].compactMap { nonEmpty($0) }.joined(separator: " · ")
@@ -178,7 +181,7 @@ struct SubscriptionView: View {
             HStack(spacing: 6) {
                 AgentSourceIcon(source: source, size: 13, color: theme.inkPrimary)
                 monoText(sourceName(source), 10, weight: .semibold, color: theme.inkPrimary).fixedSize()
-                if let tier = PlanSummaryBuilder.compactTierLabel(summary.planTier) {
+                if compact, let tier = PlanSummaryBuilder.compactTierLabel(summary.planTier) {
                     DiamondTagBadge(text: tier, color: theme.accent, showDiamond: false)
                         .frame(maxWidth: 88, alignment: .leading)
                 }
@@ -380,7 +383,7 @@ struct SubscriptionView: View {
                             indexTag: nil, title: dial.isEligibleFor5hDial ? "CODEX · 5H" : "CODEX · 7D", codes: nil,
                             usedPercent: dial.usedPercent, resetAt: dial.resetAt,
                             windowDurationSeconds: duration, dialSeed: dial.isEligibleFor5hDial ? 41 : 43,
-                            projection: dial.burnProjection, now: now, topologyDriver: driver, size: .compact
+                            projection: dial.burnProjection, now: now, topologyDriver: driver, size: compact ? .compact : .standard
                         )
                         .frame(maxWidth: .infinity)
                     }
@@ -393,7 +396,7 @@ struct SubscriptionView: View {
                                     resetAt: win.resetAt, windowDurationSeconds: win.durationSeconds,
                                     useSecondaryAccent: !win.isMain, projection: win.burnProjection)
                 }
-                PlanWeeklyVernierStrip(items: items, now: now, topologyDriver: driver, compact: true, stacked: false)
+                PlanWeeklyVernierStrip(items: items, now: now, topologyDriver: driver, compact: compact, stacked: false)
             }
         } else {
             ForEach(groups.primaryDials + groups.secondaryVerniers) { win in
@@ -487,7 +490,7 @@ struct SubscriptionView: View {
                             projection: w5h.burnProjection,
                             now: now,
                             topologyDriver: topologyDriver,
-                            size: .compact
+                            size: compact ? .compact : .standard
                         )
                         .frame(maxWidth: .infinity)
                     }
@@ -505,7 +508,7 @@ struct SubscriptionView: View {
                             projection: s7d.burnProjection,
                             now: now,
                             topologyDriver: topologyDriver,
-                            size: .compact
+                            size: compact ? .compact : .standard
                         )
                         .frame(maxWidth: .infinity)
                     }
@@ -514,7 +517,7 @@ struct SubscriptionView: View {
             }
             if !vernierItems.isEmpty {
                 if cc5hWin != nil || sonnetWin != nil { HairlineRule(showCrosshairs: true) }
-                PlanWeeklyVernierStrip(items: vernierItems, now: now, topologyDriver: topologyDriver, compact: true)
+                PlanWeeklyVernierStrip(items: vernierItems, now: now, topologyDriver: topologyDriver, compact: compact)
             }
         } else {
             if cc5hWin != nil || !cc7dWindows.isEmpty {

@@ -48,10 +48,15 @@ struct PendingLiveReveal: Equatable {
     let delegationKey: DelegationKey
 }
 
-/// Live Antigravity session & Black Box replay store.
+/// Live multi-source session & Black Box replay store.
 final class SessionStore: ObservableObject {
     // Stage 2 atomic structural snapshot (excludes liveTPS for 120Hz isolation!)
     @Published private(set) var liveSnapshot: LiveSessionSnapshot = .empty
+    @Published private(set) var activeSources: Set<AgentSource> = [.antigravity]
+    @Published private(set) var sourceLiveStatuses: [AgentSource: AgentLiveIndicatorState] = [:]
+    @Published private(set) var activeRelayEdges: [RelayEdge] = []
+    @Published private(set) var keelLiveStatus = AgentLiveStatusSnapshot(indicators: [:], activeRelayEdges: [])
+    @Published private(set) var filteredLiveCount = 0
     @Published private(set) var pendingLiveReveal: PendingLiveReveal?
     /// Monotonic revision bumped ONLY when background standalone-replay playability cache updates (R2 P1-4).
     @Published private(set) var standaloneReplayProbeRevision: UInt64 = 0
@@ -79,6 +84,13 @@ final class SessionStore: ObservableObject {
     @Published var replayState = ReplayStoreState()
 
     var replayMissions: [ReplayMissionSummary] { replayState.missions }
+    var filteredReplayMissions: [ReplayMissionSummary] {
+        ReplayLogic.filterMissions(replayState.missions, activeSources: activeSources)
+    }
+    var alertSnapshotsForNotch: [NotchWingSessionSnapshot] {
+        NotchLiveWingMachine.alertSnapshots(from: liveSnapshot.resolution, labels: liveSnapshot.labels,
+                                            doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources)
+    }
     var selectedReplayMissionId: String? { replayState.selectedMissionId }
     var activeReplay: ReplayTimeline? { replayState.activeReplay }
     var isReplayIndexLoading: Bool { replayState.isIndexLoading }
@@ -204,6 +216,7 @@ final class SessionStore: ObservableObject {
                 doneUnseenKeys: scan.doneUnseenKeys,
                 enabledSources: scan.enabledSources, sourceAuthEpoch: sourceAuthEpoch
             )
+            updateLiveIndicators()
         }
 
         assign(\.sessions, scan.sessions)
@@ -234,11 +247,34 @@ final class SessionStore: ObservableObject {
 
     func startMonitoring() { monitor.start() }
 
+    func setActiveSources(_ sources: Set<AgentSource>) {
+        let next = DataSourceSelectionState(enabledSources: enabledSources, activeSources: sources).activeSources
+        guard next != activeSources else { return }
+        activeSources = next
+        updateLiveIndicators()
+    }
+
+    private func updateLiveIndicators() {
+        let snapshot = liveSnapshot
+        let status = AgentLiveStatusResolver.build(
+            resolution: snapshot.resolution, doneUnseenKeys: snapshot.doneUnseenKeys, enabledSources: enabledSources
+        )
+        assign(\.keelLiveStatus, status)
+        assign(\.sourceLiveStatuses, status.indicators)
+        assign(\.activeRelayEdges, status.activeRelayEdges)
+        let projection = LiveProjection.build(
+            resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
+            filter: .all, activeSources: activeSources
+        )
+        assign(\.filteredLiveCount, projection.filteredLiveCount)
+    }
+
     func setEnabledSources(_ sources: Set<AgentSource>) {
-        var normalized = sources
-        normalized.insert(.antigravity)
+        let normalized: Set<AgentSource> = sources.isEmpty ? [.antigravity] : sources
         guard normalized != enabledSources else { return }
         enabledSources = normalized
+        assign(\.activeSources, DataSourceSelectionState(enabledSources: normalized, activeSources: activeSources).activeSources)
+        if !normalized.contains(.antigravity) { lastDelegationManifests.removeAll() }
         sourceAuthEpoch &+= 1
         let epoch = sourceAuthEpoch
         replayGenBox.setAuthEpoch(epoch)
@@ -309,6 +345,7 @@ final class SessionStore: ObservableObject {
             doneUnseenKeys: keptDoneKeys,
             enabledSources: allowed, sourceAuthEpoch: sourceAuthEpoch
         )
+        updateLiveIndicators()
 
         if let pending = pendingLiveReveal {
             let stillValid = prunedResolution.itemByKey[pending.delegationKey]?.parentSessionKey == pending.ownerSessionKey
@@ -373,6 +410,32 @@ final class SessionStore: ObservableObject {
     }
 
     // MARK: - Notch -> Live Tab Reveal Handoff (P0-08)
+
+    private func activeRelayItems(for edge: RelayEdge) -> [DelegationItem] {
+        liveSnapshot.resolution.itemByKey.values.filter {
+            $0.parentSessionKey?.source == edge.from && $0.childSource == edge.to
+                && ($0.state.isActive || $0.isRunningOrStalled)
+        }
+    }
+
+    func activeRelayCount(for edge: RelayEdge) -> Int { activeRelayItems(for: edge).count }
+
+    @discardableResult
+    func requestRevealRelayEdge(_ edge: RelayEdge) -> Bool {
+        guard activeRelayEdges.contains(edge) else { return false }
+        let candidates = activeRelayItems(for: edge)
+        // Match the live deck's urgency, start time and stable job order.
+        let first = candidates.min { a, b in
+            if a.urgency != b.urgency { return a.urgency > b.urgency }
+            let left = a.startedAt ?? .greatestFiniteMagnitude
+            let right = b.startedAt ?? .greatestFiniteMagnitude
+            if left != right { return left < right }
+            if a.key.jobId != b.key.jobId { return a.key.jobId < b.key.jobId }
+            return a.key.round < b.key.round
+        }
+        guard let item = first, let owner = item.parentSessionKey else { return false }
+        return requestRevealDelegation(ownerSessionKey: owner, delegationKey: item.key)
+    }
 
     /// Re-verifies current ownership & round before switching to Live and requesting reveal.
     /// Returns false and shows `"taskUpdated"` without mutating deck/filter if the alert is stale!
@@ -583,7 +646,7 @@ final class SessionStore: ObservableObject {
 
     func queryTopSessions(
         filter: SessionDrillDownFilter,
-        sources: Set<AgentSource> = [.antigravity],
+        sources: Set<AgentSource>? = nil,
         limit: Int = CostDrillDownMachine.maxSessions,
         isCurrent: (@Sendable () -> Bool)? = nil,
         completion: @escaping ([SessionSummaryDigest]) -> Void
@@ -592,7 +655,7 @@ final class SessionStore: ObservableObject {
         let box = replayGenBox
         replayService.queryTopSessionsAsync(
             filter: filter,
-            sources: sources,
+            sources: sources ?? activeSources,
             liveSessionKeys: liveSessionKeys(),
             limit: limit,
             isCurrent: { box.matchesAuthEpoch(epoch) && (isCurrent?() ?? true) },
@@ -871,8 +934,12 @@ final class SessionStore: ObservableObject {
 
     /// Discovers a live Antigravity Desktop daemon (`hub_*.json` with live PID) and sends a loopback POST to create a new Desktop session.
     func createNewDesktopSession() {
+        guard enabledSources.contains(.antigravity) else { return }
         let home = NSHomeDirectory()
+        let epoch = sourceAuthEpoch
+        let box = replayGenBox
         DispatchQueue.global(qos: .userInitiated).async {
+            guard box.matchesAuthEpoch(epoch) else { return }
             let daemonDir = (AGYLocator.surfaceRoot(home: home, surface: .desktop) as NSString).appendingPathComponent("daemon")
             guard let entries = try? FileManager.default.contentsOfDirectory(atPath: daemonDir) else { return }
             let hubFiles = entries.filter { $0.hasPrefix("hub_") && $0.hasSuffix(".json") }
@@ -893,7 +960,7 @@ final class SessionStore: ObservableObject {
                     break
                 }
             }
-            guard let hub = liveHub,
+            guard box.matchesAuthEpoch(epoch), let hub = liveHub,
                   let url = URL(string: "http://127.0.0.1:\(hub.httpPort)/product.v1.ConversationService/CreateConversation") else { return }
 
             let cfg = URLSessionConfiguration.ephemeral
@@ -931,7 +998,7 @@ final class SessionStore: ObservableObject {
 
 /// One cache per drawer. Only the serial queue accesses cached file metadata and entries.
 private final class DelegationTailReader: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.delegation-tail", qos: .utility)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.delegation-tail", qos: .utility)
     private struct Stamp: Equatable {
         let key: DelegationKey
         let device: dev_t

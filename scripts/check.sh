@@ -21,19 +21,19 @@ echo "🐍 [2/4] Syntax-checking Golden Oracle & Python test suites..."
 echo "🧪 [3/4] Running Python unit & parity tests..."
 /usr/bin/python3 -m unittest discover -s Tests -p "test_*.py" -v
 
-echo "🧪 [4/4] Running AGYCore Swift unit tests..."
+echo "🧪 [4/4] Running KeelCore Swift unit tests..."
 swift test
 
 if [ "$BUILD_CHECK" = "1" ]; then
-    echo "🔨 [--build] Building universal app bundle & verifying signature..."
-    bash build.sh --skip-dmg
-    if [ -n "$(find build/AGYMonitor.app -name '*.py')" ]; then
-        echo "❌ ERROR: Found Python file(s) inside build/AGYMonitor.app (v3.0+ must ship zero Python):"
-        find build/AGYMonitor.app -name '*.py'
+    echo "🔨 [--build] Building universal app bundle and DMG & verifying signature..."
+    bash build.sh
+    if [ -n "$(find build/Keel.app -name '*.py')" ]; then
+        echo "❌ ERROR: Found Python file(s) inside build/Keel.app (Keel must ship zero Python):"
+        find build/Keel.app -name '*.py'
         exit 1
     fi
-    codesign --verify --deep --strict build/AGYMonitor.app
+    codesign --verify --deep --strict build/Keel.app
     echo "✅ App bundle build, zero-Python bundle guard & strict codesign verification passed!"
 fi
 
-echo "✅ All AGYMonitor checks passed!"
+echo "✅ All Keel checks passed!"

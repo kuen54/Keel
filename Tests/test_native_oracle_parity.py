@@ -194,7 +194,7 @@ def _compile_native_cli_binary() -> Path:
         h.update(b"\x00")
     digest = h.hexdigest()[:16]
 
-    cache_root = Path(tempfile.gettempdir()) / "agymonitor_oracle_cli_cache"
+    cache_root = Path(tempfile.gettempdir()) / "keel_oracle_cli_cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     bin_path = cache_root / f"native_scanner_cli_{digest}"
     if bin_path.is_file() and os.access(bin_path, os.X_OK):
@@ -204,9 +204,9 @@ def _compile_native_cli_binary() -> Path:
     env = dict(os.environ)
     env.setdefault("SDKROOT", sdk)
     if "CLANG_MODULE_CACHE_PATH" not in env and not os.access(str(Path.home() / "Library" / "Caches"), os.W_OK):
-        env["CLANG_MODULE_CACHE_PATH"] = f"/tmp/agymonitor-clang-module-cache-{os.getuid()}"
+        env["CLANG_MODULE_CACHE_PATH"] = f"/tmp/keel-clang-module-cache-{os.getuid()}"
 
-    with tempfile.TemporaryDirectory(prefix="agy_oracle_build_") as build_tmp:
+    with tempfile.TemporaryDirectory(prefix="keel_oracle_build_") as build_tmp:
         main_swift = Path(build_tmp) / "main.swift"
         main_swift.write_text(DRIVER_SWIFT, encoding="utf-8")
         tmp_bin = cache_root / f".native_scanner_cli_{digest}.{os.getpid()}.tmp"
@@ -271,7 +271,7 @@ class TestNativeOracleParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.native_bin = _compile_native_cli_binary()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_probe_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_probe_") as td:
             root = Path(td)
             probe_data = root / "gemini"
             probe_cache = root / "cache"
@@ -607,7 +607,7 @@ class TestNativeOracleParity(unittest.TestCase):
     def test_00_native_harness_compiles_and_oracle_runs(self) -> None:
         self.assertTrue(self.native_bin.is_file() and os.access(self.native_bin, os.X_OK))
         self.assertTrue(ORACLE_SCRIPT.is_file())
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t0_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t0_") as td:
             root = Path(td)
             data_dir = root / "gemini"
             cache_dir = root / "cache"
@@ -641,7 +641,7 @@ class TestNativeOracleParity(unittest.TestCase):
                 ],
                 tz="UTC",
             )
-            self.assertEqual(out["script_version"], "3.4.0")
+            self.assertEqual(out["script_version"], "1.0.0")
             self.assertEqual(out["totals_by_model"]["carbon"]["input_tokens"], 1000)
 
     # ------------------------------------------------------------------
@@ -649,7 +649,7 @@ class TestNativeOracleParity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_01_multi_surface_dedup_sqlite_gen_metadata_pb_and_workspaces(self) -> None:
         self._require_native_implemented()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t1_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t1_") as td:
             root = Path(td)
             gemini = root / "gemini"
             py_cache = root / "py_cache"
@@ -907,7 +907,7 @@ class TestNativeOracleParity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_02_cache_cliffs_checkpoints_model_usage_sentinels_malformed_and_ce10(self) -> None:
         self._require_native_implemented()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t2_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t2_") as td:
             root = Path(td)
             gemini = root / "gemini"
             py_cache = root / "py_cache"
@@ -1164,7 +1164,7 @@ class TestNativeOracleParity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_03_dst_spring_forward_fallback_and_timezones(self) -> None:
         self._require_native_implemented()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t3_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t3_") as td:
             root = Path(td)
 
             def _make_step_stream(start_utc: datetime, count: int, step_sec: int, model: str) -> List[Dict[str, Any]]:
@@ -1265,7 +1265,7 @@ class TestNativeOracleParity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_04_litellm_pricing_floors_prefixes_modifiers_and_offline(self) -> None:
         self._require_native_implemented()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t4_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t4_") as td:
             root = Path(td)
             gemini = root / "gemini"
 
@@ -1383,7 +1383,7 @@ class TestNativeOracleParity(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_05_incremental_cache_v3_ce08_invalidation_time_year_and_project_filter(self) -> None:
         self._require_native_implemented()
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t5_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t5_") as td:
             root = Path(td)
             gemini = root / "gemini"
             py_cache = root / "py_cache"
@@ -1626,7 +1626,7 @@ class TestNativeOracleParity(unittest.TestCase):
         start_day = end_day - timedelta(days=13)
         range_spec = f"{start_day.isoformat()}:{end_day.isoformat()}"
 
-        with tempfile.TemporaryDirectory(prefix="agy_oracle_t6_local_") as td:
+        with tempfile.TemporaryDirectory(prefix="keel_oracle_t6_local_") as td:
             root = Path(td)
             py_cache = root / "py_cache"
             sw_cache = root / "sw_cache"

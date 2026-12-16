@@ -87,7 +87,7 @@ public struct ReleaseInfo: Equatable, Sendable {
 
 public enum UpdateReleaseParser {
     public static let defaultRepoOwner = "kuen54"
-    public static let defaultRepoName = "AGYMonitor"
+    public static let defaultRepoName = "Keel"
     public static func latestReleaseRedirectURLString(repoOwner: String = defaultRepoOwner, repoName: String = defaultRepoName) -> String { "https://github.com/\(repoOwner)/\(repoName)/releases/latest" }
     public static func latestReleaseAPIURLString(repoOwner: String = defaultRepoOwner, repoName: String = defaultRepoName) -> String { "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest" }
 

@@ -314,14 +314,17 @@ public struct ReplayMissionSummary: Equatable, Identifiable, Sendable {
     public let trackCount, stepCount: Int
     public let isLive: Bool
     public let source: AgentSource
+    public let delegatedSources: Set<AgentSource>
     public init(
         id: String, title: String, workspaceLabel: String, topology: SessionTopologyKind,
         startedAt: Double, lastActiveAt: Double, durationSec: Double,
-        trackCount: Int, stepCount: Int, isLive: Bool, source: AgentSource = .antigravity
+        trackCount: Int, stepCount: Int, isLive: Bool, source: AgentSource = .antigravity,
+        delegatedSources: Set<AgentSource> = []
     ) {
         (self.id, self.title, self.workspaceLabel, self.topology, self.startedAt, self.lastActiveAt, self.durationSec, self.trackCount, self.stepCount, self.isLive) =
             (id, title, workspaceLabel, topology, startedAt, lastActiveAt, durationSec, trackCount, stepCount, isLive)
         self.source = source
+        self.delegatedSources = delegatedSources
     }
 }
 
@@ -648,6 +651,14 @@ public struct ReplayMissionMeta: Equatable, Sendable {
 }
 
 public enum ReplayLogic {
+    public static func filterMissions(_ missions: [ReplayMissionSummary], activeSources: Set<AgentSource>) -> [ReplayMissionSummary] {
+        missions.filter { activeSources.contains($0.source) || !activeSources.isDisjoint(with: $0.delegatedSources) }
+    }
+
+    public static func participatingSources(for timeline: ReplayTimeline) -> Set<AgentSource> {
+        Set(timeline.tracks.map(\.source)).union([timeline.source])
+    }
+
     private static let idleCompressionThresholdSec = 1800.0
     private static let compressedIdleBreakSec = 60.0
     private static let humanWaitMinSec = 60.0
@@ -4371,8 +4382,7 @@ public enum ReplayStoreMachine {
             return []
 
         case .pruneDisabledSources(let enabled, let loadFallback):
-            var allowed = enabled
-            allowed.insert(.antigravity)
+            let allowed = enabled
             func idSource(_ id: String) -> AgentSource { ReplayLogic.missionSource(for: id) }
             switch state.indexPhase {
             case .idle:
@@ -4443,8 +4453,7 @@ public enum ReplayStoreMachine {
             return []
 
         case .enabledSourcesChanged(let enabled, let isBlackBoxActive, let now):
-            var allowed = enabled
-            allowed.insert(.antigravity)
+            let allowed = enabled
             let prevDelegTarget = state.pendingDelegationTarget ?? state.activeDelegationTarget
             let prevStrict = state.strictPreferredMission
             let prevStandaloneKey = state.strictStandaloneNoticeKey

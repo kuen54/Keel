@@ -461,7 +461,7 @@ final class NotchController: NSObject {
             if activePanelActivity == nil {
                 activePanelActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                    reason: "AGYMonitor Notch panel active"
+                    reason: "Keel Notch panel active"
                 )
             }
         } else {
@@ -583,22 +583,9 @@ final class NotchController: NSObject {
         sessionWingObserver = store.sessionStore.$liveSnapshot
             .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] snapshot in
+            .sink { [weak self] _ in
                 guard let self = self, self.coordinator.isStarted else { return }
-                let res = snapshot.resolution
-                let topLevel = SessionLogic.topLevelSessions(res.sessions)
-                let snaps = topLevel.map { s -> NotchWingSessionSnapshot in
-                    let sk = s.sessionKey
-                    let ws = snapshot.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
-                    return NotchWingSessionSnapshot.make(
-                        session: s,
-                        originalParent: res.originalParentStates[sk],
-                        delegations: res.delegationsByParent[sk] ?? [],
-                        orphanDelegation: res.orphanBySessionKey[sk],
-                        workspace: ws.isEmpty ? "session" : ws,
-                        isDoneUnseen: snapshot.doneUnseenKeys.contains(sk)
-                    )
-                }
+                let snaps = self.store.sessionStore.alertSnapshotsForNotch
                 self.applyWingEvent(.sessionsUpdated(snaps, now: Date()))
             }
     }
@@ -613,6 +600,13 @@ final class NotchController: NSObject {
             // P0-08: Dismiss ONLY if this exact presentation is still active; only switch/reveal if ownership & round still match!
             applyWingEvent(.dismissedExactPresentation(presentation))
             if store.sessionStore.requestRevealDelegation(ownerSessionKey: ownerKey, delegationKey: delegationKey) {
+                if !store.dataSources.isActive(ownerKey.source) && !store.dataSources.isActive(delegationKey.childSource) {
+                    if store.dataSources.isEnabled(delegationKey.childSource) {
+                        store.toggleActiveSource(delegationKey.childSource)
+                    } else if store.dataSources.isEnabled(ownerKey.source) {
+                        store.toggleActiveSource(ownerKey.source)
+                    }
+                }
                 store.selectedTab = .session
                 dispatch(inst, event: .explicitReveal)
             }

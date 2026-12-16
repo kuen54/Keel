@@ -92,13 +92,15 @@ class UsageStore: ObservableObject {
     @Published var costDrillDown = CostDrillDownState()
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
     @Published private(set) var dataSources: DataSourceSelectionState
-    @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [.antigravity: true]
+    @Published private(set) var detectedLocalSources: Set<AgentSource> = []
+    @Published private(set) var legacyImportState = LegacyImportState()
+    @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [:]
     @Published private(set) var syncState: CloudSyncState
 
     let sessionStore = SessionStore()
     let updateService = UpdateService()
 
-    @Published private(set) var sourceQuotaStates: [AgentSource: QuotaPhase<OAuthUsage>] = [.antigravity: .noAccount]
+    @Published private(set) var sourceQuotaStates: [AgentSource: QuotaPhase<OAuthUsage>] = [:]
     @Published var quotaState: QuotaPhase<OAuthUsage> = .noAccount
     @Published var subscriptionQuota: OAuthUsage?
     @Published var hasOAuthToken = false { didSet { if !hasPlanTabSurface && selectedTab == .subscription { selectedTab = .cost } } }
@@ -242,7 +244,12 @@ class UsageStore: ObservableObject {
 
     private static let maxYearCache = 6
     private static let yearPartialRetryBackoffSeconds: TimeInterval = 15.0
-    private static let enabledExternalSourcesKey = "enabledExternalSources"
+    private static let enabledSourcesKey = "enabledDataSources"
+    private static let activeSourcesKey = "activeDataSources"
+    private static let legacyImportHandledKey = "legacyAGYMonitorImportHandled"
+    private static var legacyArchiveDir: URL {
+        URL(fileURLWithPath: KeelLocator.legacyAGYMonitorArchiveDir(home: NSHomeDirectory()), isDirectory: true)
+    }
     private static let archiveSweptThroughPrefix = "archiveSweptThrough."
     private static let archiveSweepFailedStartPrefix = "archiveSweepFailedStart."
     private static let cloudSyncEnabledKey = "cloudSyncEnabled"
@@ -284,7 +291,7 @@ class UsageStore: ObservableObject {
     ) -> Void)?
     private var currentWeekStartKey: String?
     private var panelOpenStaggerWorkItem: DispatchWorkItem?
-    private let scannerQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.scanner", qos: .utility)
+    private let scannerQueue = DispatchQueue(label: "com.kuen54.Keel.scanner", qos: .utility)
 
     private final class AtomicIntBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -452,7 +459,7 @@ class UsageStore: ObservableObject {
     }
 
     private lazy var cacheDir: String = {
-        let dir = cacheDirOverridePath ?? (AGYLocator.cacheDir(home: NSHomeDirectory()) as NSString).appendingPathComponent("snapshots")
+        let dir = cacheDirOverridePath ?? (KeelLocator.cacheDir(home: NSHomeDirectory()) as NSString).appendingPathComponent("snapshots")
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -484,7 +491,7 @@ class UsageStore: ObservableObject {
         }
         return TimeLogic.weeksOfMonth(year: viewingYear, month: viewingMonth).first
     }
-    var hasPlanTabSurface: Bool { dataSources.hasMultipleSources || hasOAuthToken }
+    var hasPlanTabSurface: Bool { dataSources.enabledSources != [.antigravity] || hasOAuthToken }
 
     var isCloudSyncEnabled: Bool { syncState.isEnabled }
     var syncDestination: CloudSyncDestination { syncState.destination }
@@ -499,8 +506,7 @@ class UsageStore: ObservableObject {
     }
 
     var isSelectedExternalSourceEmpty: Bool {
-        guard dataSources.hasMultipleSources,
-              let src = dataSources.usageFilter.agentSource,
+        guard let src = dataSources.singleActiveSource,
               src != .antigravity else { return false }
         let activeScope: UsagePeriodScope = isCurrentMonth ? selectedPeriodScope : .month
         // Only classify as clean empty when the active scope completed cleanly with zero failures/partials (S2)!
@@ -1255,17 +1261,18 @@ class UsageStore: ObservableObject {
     }
 
     func effectiveQuotaPhase(for source: AgentSource) -> QuotaPhase<OAuthUsage> {
+        guard dataSources.isEnabled(source) else { return .noAccount }
         if source == .antigravity { return effectiveQuotaPhase }
         return sourceQuotaStates[source] ?? .noAccount
     }
 
     var activePlanRetryAt: Date? {
         var phases: [AgentSource: QuotaPhase<OAuthUsage>] = [:]
-        for src in dataSources.orderedEnabledSources {
+        for src in dataSources.orderedActiveSources {
             phases[src] = effectiveQuotaPhase(for: src)
         }
         return PlanSummaryBuilder.earliestPendingRetryAt(
-            orderedSources: dataSources.orderedEnabledSources,
+            orderedSources: dataSources.orderedActiveSources,
             phases: phases
         )
     }
@@ -1289,7 +1296,7 @@ class UsageStore: ObservableObject {
     }
 
     func planSourceSummaries(now: Date = Date()) -> [PlanSourceSummary] {
-        dataSources.orderedEnabledSources.map { planSourceSummary(for: $0, now: now) }
+        dataSources.orderedActiveSources.map { planSourceSummary(for: $0, now: now) }
     }
 
     var activePlanLayoutBucket: PlanFlatLayoutBucket {
@@ -1303,19 +1310,97 @@ class UsageStore: ObservableObject {
         }
     }
 
+    private func selectedFiveHourWindow(now: Date) -> PlanWindowSummary? {
+        let summary = planSourceSummary(for: dataSources.selectedPlanSource, now: now)
+        return summary.activeWindows.first { window in
+            switch window.source {
+            case .antigravity: return window.poolKind == .agyGemini5h
+            case .codex: return window.isEligibleFor5hDial
+            case .claudeCode: return window.poolKind == .claudeAccount5h
+            }
+        }
+    }
+
+    struct CollapsedUsageSources: Equatable {
+        var month = Set<AgentSource>()
+        var today = Set<AgentSource>()
+        var time = Set<AgentSource>()
+
+        mutating func include(_ days: [DailyUsage], from source: AgentSource, todayKey: String) {
+            for day in days where day.cost > 0 || day.totalTokens > 0 {
+                month.insert(source)
+                if day.dateString == todayKey { today.insert(source) }
+            }
+        }
+    }
+
+    // Publish independently of the active totals: an excluded source can gain
+    // data without changing any of the values currently shown in the panel.
+    @Published private(set) var collapsedUsageSources: CollapsedUsageSources?
+
+    private var badgeUsage: CollapsedUsageSources {
+        if let collapsedUsageSources { return collapsedUsageSources }
+        let cal = currentCalendarIdentity()
+        var sources = CollapsedUsageSources()
+        for src in dataSources.enabledSources {
+            if archiveHistoryLocally {
+                let overlay = archive.readOverlay(sources: [src], yearMonth: cal.yearMonthKey)
+                sources.include(overlay.daily, from: src, todayKey: cal.localDayKey)
+                if (overlay.timeDays[cal.localDayKey]?.totalSeconds ?? 0) > 0 { sources.time.insert(src) }
+            }
+            if sourceHasLocalData[src] == true { sources.month.insert(src) }
+        }
+        return sources
+    }
+
+    static func liveBadgeSources(_ resolution: DelegationResolution) -> Set<AgentSource> {
+        var sources = Set(SessionLogic.topLevelSessions(resolution.sessions).map(\.source))
+        for item in resolution.itemByKey.values where item.state.isActive || item.isRunningOrStalled {
+            sources.insert(item.childSource)
+        }
+        return sources
+    }
+
+    var collapsedBadgeSourcesWithData: Set<AgentSource> {
+        let enabled = dataSources.enabledSources
+        var live: Set<AgentSource> {
+            var sources = Self.liveBadgeSources(sessionStore.liveSnapshot.resolution)
+            for (src, status) in sessionStore.sourceLiveStatuses where status.isBusy || status.isWaiting || status.hasError {
+                sources.insert(src)
+            }
+            return sources.intersection(enabled)
+        }
+        var quota: Set<AgentSource> {
+            enabled.filter { effectiveQuotaPhase(for: $0).snapshot != nil }
+        }
+        switch menuBarMetric {
+        case .followTab:
+            switch selectedTab {
+            case .cost, .tokens: return badgeUsage.month
+            case .time: return badgeUsage.time
+            case .session: return live
+            case .subscription: return quota
+            }
+        case .todayCost: return badgeUsage.today
+        case .liveSessions: return live
+        case .quota5h: return quota
+        case .costAndQuota: return badgeUsage.today.union(quota)
+        }
+    }
+
     var canDisplayMenuBarValue: Bool {
         canDisplayMenuBarValue(hasPreviouslyPublished: false)
     }
 
     func canDisplayMenuBarValue(hasPreviouslyPublished: Bool) -> Bool {
         let now = Date()
-        let selectedSrc: AgentSource = dataSources.hasMultipleSources ? dataSources.selectedPlanSource : .antigravity
-        let isExternalPlan = dataSources.hasMultipleSources && selectedSrc != .antigravity
+        let selectedSrc: AgentSource = dataSources.selectedPlanSource
+        let isExternalPlan = selectedSrc != .antigravity
         let hasQuotaForMetric: Bool = {
             if menuBarMetric == .followTab && selectedTab == .subscription {
                 return planSourceSummary(for: selectedSrc, now: now).menuBarText != nil
             }
-            return PlanSummaryBuilder.fixedQuota5hMenuBarText(agySummary: planSourceSummary(for: .antigravity, now: now)) != nil
+            return selectedFiveHourWindow(now: now)?.remainingPercent != nil
         }()
         return MenuBarAnchorState.shouldPublishMenuBarValue(
             metric: menuBarMetric,
@@ -1340,14 +1425,18 @@ class UsageStore: ObservableObject {
     func menuBarValue(hasPreviouslyPublished: Bool) -> String {
         let now = Date()
         let placeholder = hasPreviouslyPublished ? "—" : "…"
-        let sessionsText = { [sessionStore] in sessionStore.anyWaiting ? "▲\(sessionStore.liveCount)" : (sessionStore.anyBusy ? "▸\(sessionStore.liveCount)" : "\(sessionStore.liveCount)") }
+        func sessionsText() -> String {
+            let statuses = dataSources.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
+            let prefix = statuses.contains { $0.isWaiting || $0.hasError } ? "▲" : (statuses.contains(where: \.isBusy) ? "▸" : "")
+            return "\(prefix)\(sessionStore.filteredLiveCount)"
+        }
         switch menuBarMetric {
         case .followTab:
             switch selectedTab {
             case .cost:         return currentMonthData.map { formatCost($0.cost) } ?? placeholder
             case .tokens:       return currentMonthData.map { formatTokensShort($0.totalTokens) } ?? placeholder
             case .subscription:
-                let selectedSrc: AgentSource = dataSources.hasMultipleSources ? dataSources.selectedPlanSource : .antigravity
+                let selectedSrc: AgentSource = dataSources.selectedPlanSource
                 let summary = planSourceSummary(for: selectedSrc, now: now)
                 return PlanSummaryBuilder.menuBarValueForPlanTab(
                     selectedSource: selectedSrc,
@@ -1360,13 +1449,14 @@ class UsageStore: ObservableObject {
             }
         case .todayCost:    return (today ?? currentMonthData).map { formatCost($0.cost) } ?? placeholder
         case .quota5h:
-            let agySummary = planSourceSummary(for: .antigravity, now: now)
-            return PlanSummaryBuilder.fixedQuota5hMenuBarText(agySummary: agySummary) ?? "—"
+            guard let window = selectedFiveHourWindow(now: now), let percent = window.remainingPercent else { return "—" }
+            return window.resetAt == nil ? "\(percent)%" : "5h \(percent)%"
         case .liveSessions: return sessionsText()
         case .costAndQuota:
-            let c = (today ?? currentMonthData).map { formatCost($0.cost) }
-            let agySummary = planSourceSummary(for: .antigravity, now: now)
-            return PlanSummaryBuilder.fixedCostAndQuotaMenuBarText(costText: c, agySummary: agySummary) ?? placeholder
+            let cost = (today ?? currentMonthData).map { formatCost($0.cost) }
+            let quota = selectedFiveHourWindow(now: now)?.remainingPercent.map { "\($0)%" }
+            let parts = [cost, quota].compactMap { $0 }
+            return parts.isEmpty ? placeholder : parts.joined(separator: " · ")
         }
     }
 
@@ -1390,13 +1480,26 @@ class UsageStore: ObservableObject {
         self.lastObservedCalendar = bootCal
 
         let nav = MonthNavigationState(year: bootCal.year, month: bootCal.month, followingCurrentMonth: true)
-        let ud = UserDefaults.standard
+        let ud = UserDefaults.keel
         monthNav = nav
         viewingYear = nav.viewingYear
         viewingMonth = nav.viewingMonth
         viewingTimeYear = nav.viewingYear
-        let savedExternal = enabledExternalSourcesOverride ?? (ud.stringArray(forKey: Self.enabledExternalSourcesKey) ?? [])
-        let initialSources = DataSourceSelectionState(externalRawValues: savedExternal)
+        if !skipInitialSystemProbes {
+            Self.seedLegacyPreferencesIfNeeded(in: ud)
+        }
+        let env = ProcessInfo.processInfo.environment
+        let detected: Set<AgentSource> = skipInitialSystemProbes ? [] : Set(KeelLocator.localDiscoveryRootPaths(
+            home: NSHomeDirectory(), envCodexHome: env["CODEX_HOME"], envClaudeConfigDir: env["CLAUDE_CONFIG_DIR"]
+        ).compactMap { AppFS.isDir($0.path) ? $0.source : nil })
+        // Preserve the old test hook's external-only contract, independent of persisted preferences.
+        let override = enabledExternalSourcesOverride.map { [AgentSource.antigravity.rawValue] + $0 }
+        let initialSources = DataSourceSelectionState.initial(
+            savedEnabledRaw: override ?? ud.stringArray(forKey: Self.enabledSourcesKey),
+            savedActiveRaw: override == nil ? ud.stringArray(forKey: Self.activeSourcesKey) : nil,
+            detectedLocalSources: detected, selectedPlanSource: nil
+        )
+        detectedLocalSources = detected
         dataSources = initialSources
         self.scanAuth = ScanAuthorizationState(enabledSources: initialSources.enabledSources, timeZoneId: bootCal.timeZoneId)
 
@@ -1433,7 +1536,11 @@ class UsageStore: ObservableObject {
             previousWallpaperPath: craftPreferences.previousWallpaperPath
         )
         sessionStore.setEnabledSources(dataSources.enabledSources)
+        sessionStore.setActiveSources(dataSources.activeSources)
         if !skipInitialSystemProbes {
+            let legacyCount = (try? UsageArchive.monthShardFiles(in: Self.legacyArchiveDir).count) ?? 0
+            dispatchLegacyImport(.probed(keelHasArchive: archive.hasLocalArchive, legacyMonthCount: legacyCount,
+                                         previouslyHandled: ud.bool(forKey: Self.legacyImportHandledKey)))
             for src in dataSources.orderedEnabledSources {
                 applyQuotaEvent(.tokenPresenceChanged(SubscriptionQuotaService.shared.hasQuotaCredential(for: src)), for: src)
             }
@@ -1447,6 +1554,52 @@ class UsageStore: ObservableObject {
         if !skipInitialSystemProbes {
             tzObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
                 self?.handleTimeZoneChanged()
+            }
+        }
+    }
+
+    private static func seedLegacyPreferencesIfNeeded(in defaults: UserDefaults) {
+        let seededKey = "legacyPreferencesSeeded"
+        guard !defaults.bool(forKey: seededKey) else { return }
+        defer { defaults.set(true, forKey: seededKey) }
+
+        let keys = ["appLanguage", "themePreset", "displayMode", "visualMode"]
+        guard keys.allSatisfy({ defaults.object(forKey: $0) == nil }),
+              let legacy = UserDefaults(suiteName: KeelLocator.legacyAGYMonitorDefaultsDomain) else { return }
+        for key in keys {
+            if let value = legacy.string(forKey: key) { defaults.set(value, forKey: key) }
+        }
+    }
+
+    func startLegacyAGYMonitorImport() { dispatchLegacyImport(.startImport) }
+    func dismissLegacyAGYMonitorImport() { dispatchLegacyImport(.dismiss) }
+
+    private func dispatchLegacyImport(_ event: LegacyImportEvent) {
+        let effects = LegacyImportMachine.reduce(&legacyImportState, event: event)
+        for effect in effects {
+            switch effect {
+            case .performReadOnlyImport:
+                scannerQueue.async { [weak self] in
+                    guard let self else { return }
+                    let result: LegacyImportEvent
+                    do {
+                        let count = try self.archive.importLegacyArchiveReadOnly(from: Self.legacyArchiveDir)
+                        result = .importSucceeded(monthsMerged: count)
+                    } catch {
+                        result = .importFailed(error.localizedDescription)
+                    }
+                    self.dispatchToMain { [weak self] in self?.dispatchLegacyImport(result) }
+                }
+            case .persistImportHandled(let handled):
+                UserDefaults.keel.set(handled, forKey: Self.legacyImportHandledKey)
+            case .reloadAfterImport:
+                invalidatePublishedGitOutcomes()
+                resetYearAndArchive()
+                historicalLoadGate.invalidate()
+                dropHistoricalDisplayedState(to: isCurrentMonth ? .idle : .loading(cached: nil))
+                projectCurrentMonthFromMemory()
+                bumpSpecimenRevision()
+                refresh(force: true)
             }
         }
     }
@@ -1700,9 +1853,15 @@ class UsageStore: ObservableObject {
         dispatchDataSourceEvent(.setSourceEnabled(source, enabled))
     }
 
-    func selectUsageSourceFilter(_ filter: UsageSourceFilter) {
-        dispatchDataSourceEvent(.selectUsageFilter(filter))
+    func toggleActiveSource(_ source: AgentSource) {
+        dispatchDataSourceEvent(.toggleActiveSource(source))
     }
+
+    func soloActiveSource(_ source: AgentSource) {
+        dispatchDataSourceEvent(.soloActiveSource(source))
+    }
+
+    func resetActiveSourcesToAll() { dispatchDataSourceEvent(.resetActiveToAll) }
 
     func selectPlanSource(_ source: AgentSource) {
         dispatchDataSourceEvent(.selectPlanSource(source))
@@ -1724,6 +1883,7 @@ class UsageStore: ObservableObject {
         dataSources = state
         _ = scanAuth.advance(enabledSources: state.enabledSources, timeZoneId: currentTimeZoneId)
         sessionStore.setEnabledSources(state.enabledSources)
+        sessionStore.setActiveSources(state.activeSources)
         if let hasLocalData { sourceHasLocalData = hasLocalData }
         if let quotas { sourceQuotaStates = quotas }
         if let currentAttributions { currentMonthAttributions = currentAttributions }
@@ -1758,6 +1918,7 @@ class UsageStore: ObservableObject {
     private func dropCurrentDisplayedState(to phase: LoadPhase<CurrentMonthBundle> = .loading(cached: nil)) {
         currentMonthNeighborWeekFallback = nil
         assign(\.currentMonthResult, nil)
+        assign(\.collapsedUsageSources, nil)
         assign(\.currentMonthAttributions, [:])
         assign(\.currentDailyModelSources, [:])
         assign(\.currentTimeHasMergedOverlaps, false)
@@ -1788,16 +1949,25 @@ class UsageStore: ObservableObject {
         if next != prev { dataSources = next }
         if !hasPlanTabSurface && selectedTab == .subscription { selectedTab = .cost }
 
-        var reloadedSources = false
         for effect in effects {
             switch effect {
-            case .persistExternalSources(let raws):
-                UserDefaults.standard.set(raws, forKey: Self.enabledExternalSourcesKey)
+            case .persistEnabledSources(let raws):
+                UserDefaults.keel.set(raws, forKey: Self.enabledSourcesKey)
+            case .persistActiveSources(let raws):
+                // A first-run active-only change also needs its discovered enabled set on relaunch.
+                if UserDefaults.keel.stringArray(forKey: Self.enabledSourcesKey) != next.persistedEnabledRawValues {
+                    UserDefaults.keel.set(next.persistedEnabledRawValues, forKey: Self.enabledSourcesKey)
+                }
+                UserDefaults.keel.set(raws, forKey: Self.activeSourcesKey)
+            case .hapticDetent, .hapticLimitBump:
+                let cue: InstrumentHapticCue = effect == .hapticDetent ? .tabDetent : .orbitalDeficitWarn
+                let enabled = craftPreferences.hapticsEnabled
+                DispatchQueue.main.async { CraftEngine.shared.perform(cue, enabled: enabled) }
             case .reloadSources(let enabled):
-                reloadedSources = true
                 invalidatePublishedGitOutcomes()
                 sessionStore.setEnabledSources(enabled)
-                reconcileDisabledSourceState(enabled: enabled)
+                sessionStore.setActiveSources(next.activeSources)
+                reconcileDisabledSourceState(enabled: enabled, disabled: prev.enabledSources.subtracting(enabled))
                 lastScanFingerprintCache = nil
                 monthDataRevision &+= 1
                 yearTimeIntervalCache.purgeDisabledSources(enabledSources: enabled)
@@ -1825,7 +1995,8 @@ class UsageStore: ObservableObject {
             }
         }
 
-        if !reloadedSources && next.usageFilter != prev.usageFilter {
+        if next.enabledSources == prev.enabledSources && next.activeSources != prev.activeSources {
+            sessionStore.setActiveSources(next.activeSources)
             collapseDrillDown()
             invalidatePublishedGitOutcomes()
             if let batch = currentMonthScanBatch, batch.calendarIdentity == currentCalendarIdentity(now: now) {
@@ -1854,22 +2025,31 @@ class UsageStore: ObservableObject {
         }
     }
 
-    private func reconcileDisabledSourceState(enabled: Set<AgentSource>) {
+    private func reconcileDisabledSourceState(enabled: Set<AgentSource>, disabled: Set<AgentSource>) {
         let svc = SubscriptionQuotaService.shared
-        for src in AgentSource.allCases where src != .antigravity && !enabled.contains(src) {
+        if disabled.contains(.antigravity) {
+            // Serialize eviction behind any in-flight native scan so it cannot repopulate the caches.
+            let useDefaultCache = cacheDirOverridePath == nil
+            scannerQueue.async { [usageScanner] in
+                usageScanner.trimIdleMemory()
+                if useDefaultCache { usageScanner.purgeKeelScanFiles() }
+            }
+        }
+        for src in disabled {
             svc.invalidateSource(src, reason: .sourceDisabled)
-            sourceQuotaFetchGens[src, default: QuotaFetchGenerationState()].invalidate()
+            applyQuotaEvent(.tokenPresenceChanged(false), for: src)
             if sourceQuotaStates[src] != nil { sourceQuotaStates.removeValue(forKey: src) }
             currentMonthScanBatch?.bySource.removeValue(forKey: src)
             currentMonthScanBatch?.completedSources.remove(src)
             currentMonthScanBatch?.failedSources.remove(src)
+            currentMonthScanBatch?.hasLocalData.removeValue(forKey: src)
             lastKnownLocalTimeDaysBySource.removeValue(forKey: src)
             if sourceHasLocalData[src] != nil { sourceHasLocalData.removeValue(forKey: src) }
         }
         yearTimeIntervalCache.purgeDisabledSources(enabledSources: enabled)
         quotaBurnStore.pruneDisabledSources(enabled)
         scheduleCodexExpiryCheckIfNeeded(forceFlushPastDeadline: false)
-        for src in dataSources.orderedEnabledSources where src != .antigravity && sourceQuotaStates[src] == nil {
+        for src in dataSources.orderedEnabledSources where sourceQuotaStates[src] == nil {
             applyQuotaEvent(.tokenPresenceChanged(svc.hasQuotaCredential(for: src)), for: src)
         }
     }
@@ -1967,6 +2147,7 @@ class UsageStore: ObservableObject {
     }
 
     func recordLiveQuotaBurnSamples(_ usage: OAuthUsage, for source: AgentSource = .antigravity, at timestamp: Date = Date()) {
+        guard dataSources.isEnabled(source) else { return }
         quotaBurnStore.record(snapshot: usage.asPlanQuotaSnapshot(), for: source, at: timestamp)
     }
 
@@ -2117,7 +2298,7 @@ class UsageStore: ObservableObject {
     private func setRaw<T: RawRepresentable & Equatable>(_ kp: ReferenceWritableKeyPath<UsageStore, T>, _ v: T, key: String, force: Bool = false) where T.RawValue == String {
         guard force || self[keyPath: kp] != v else { return }
         self[keyPath: kp] = v
-        UserDefaults.standard.set(v.rawValue, forKey: key)
+        UserDefaults.keel.set(v.rawValue, forKey: key)
     }
 
     func setLanguage(_ lang: AppLanguage) { setRaw(\.language, lang, key: "appLanguage", force: true) }
@@ -2131,12 +2312,12 @@ class UsageStore: ObservableObject {
     func setGlobalHotkeyEnabled(_ enabled: Bool) {
         guard globalHotkeyEnabled != enabled else { return }
         globalHotkeyEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "globalHotkeyEnabled")
+        UserDefaults.keel.set(enabled, forKey: "globalHotkeyEnabled")
     }
 
     // MARK: - Craft Preferences & Daily Blueprint Wallpaper
 
-    private func persistCraft() { if let d = try? JSONEncoder().encode(craftPreferences) { UserDefaults.standard.set(d, forKey: "craftPreferences") } }
+    private func persistCraft() { if let d = try? JSONEncoder().encode(craftPreferences) { UserDefaults.keel.set(d, forKey: "craftPreferences") } }
 
     private func setCraft<T: Equatable>(_ kp: WritableKeyPath<CraftPreferences, T>, _ v: T) -> Bool {
         guard craftPreferences[keyPath: kp] != v else { return false }
@@ -2715,7 +2896,7 @@ class UsageStore: ObservableObject {
     private func executeCloudSyncEffect(_ effect: CloudSyncEffect) {
         switch effect {
         case .persistConfig(let enabled, let destination):
-            let ud = UserDefaults.standard
+            let ud = UserDefaults.keel
             ud.set(enabled, forKey: Self.cloudSyncEnabledKey)
             ud.set(destination.storageKindRawValue, forKey: Self.cloudSyncDestinationKindKey)
             if let path = destination.customFolderPath {
@@ -3297,7 +3478,7 @@ class UsageStore: ObservableObject {
         if let mem = archiveSweepFailedStartBySource[source], AppDate.isValidDayKey(mem) {
             return mem
         }
-        if let stored = UserDefaults.standard.string(forKey: Self.archiveSweepFailedStartPrefix + source.rawValue),
+        if let stored = UserDefaults.keel.string(forKey: Self.archiveSweepFailedStartPrefix + source.rawValue),
            AppDate.isValidDayKey(stored) {
             archiveSweepFailedStartBySource[source] = stored
             return stored
@@ -3311,11 +3492,11 @@ class UsageStore: ObservableObject {
             let earliest = persistedArchiveSweepFailedStart(for: source).map { min($0, startDayKey) } ?? startDayKey
             archiveSweepFailedStartBySource[source] = earliest
             if archiveHistoryLocally {
-                UserDefaults.standard.set(earliest, forKey: key)
+                UserDefaults.keel.set(earliest, forKey: key)
             }
         } else {
             archiveSweepFailedStartBySource.removeValue(forKey: source)
-            UserDefaults.standard.removeObject(forKey: key)
+            UserDefaults.keel.removeObject(forKey: key)
         }
     }
 
@@ -3351,7 +3532,7 @@ class UsageStore: ObservableObject {
         invalidatePublishedGitOutcomes()
         let hadInFlightRefresh = refreshQueue.isInFlight
         archiveHistoryLocally = on
-        UserDefaults.standard.set(on, forKey: "archiveHistoryLocally")
+        UserDefaults.keel.set(on, forKey: "archiveHistoryLocally")
         if on {
             archive.clearEphemeralLocal()
             _ = scanAuth.advance(enabledSources: dataSources.enabledSources, timeZoneId: currentTimeZoneId)
@@ -3385,7 +3566,7 @@ class UsageStore: ObservableObject {
 
     func clearArchive() {
         let hadInFlightRefresh = refreshQueue.isInFlight
-        let ud = UserDefaults.standard
+        let ud = UserDefaults.keel
         ud.removeObject(forKey: "archiveSweptThrough")
         for src in AgentSource.allCases {
             ud.removeObject(forKey: Self.archiveSweptThroughPrefix + src.rawValue)
@@ -3460,7 +3641,7 @@ class UsageStore: ObservableObject {
         let authSnap = scanAuth.snapshot()
         let enabledSources = dataSources.orderedEnabledSources
         let revision = UsageArchiveData.currentPricingRevision
-        let ud = UserDefaults.standard
+        let ud = UserDefaults.keel
         let revisionKeys = Dictionary(uniqueKeysWithValues: enabledSources.map {
             ($0, "archiveSweptPricingRevision." + $0.rawValue)
         })
@@ -4171,7 +4352,7 @@ class UsageStore: ObservableObject {
 
         // Require persisted timezone + explicit completion flags before trusting a disk MonthlySnapshot (M5)!
         let completeAGYSnap: MonthlySnapshot? = {
-            guard !force, neighborEdges.isEmpty,
+            guard enabledSources == [.antigravity], !force, neighborEdges.isEmpty,
                   let snap = loadCacheSnapshot(year: y, month: m),
                   snap.pricingRevision == UsageArchiveData.currentPricingRevision,
                   snap.timeZoneId == tzId,
@@ -4254,54 +4435,56 @@ class UsageStore: ObservableObject {
             var failedRangesBySource: [AgentSource: [DateRangeSpan]] = [:]
             var agyFreshlyScanned: HistoricalSourceData? = nil
 
-            let (agyReport, agyDiag) = hooks.scanAGYRange(rangeSpec, now, tz)
-            if let agyReport, !agyDiag.isFailed {
-                var mergedTime: TimeData? = agyReport.time
-                var agyFailedRanges: [DateRangeSpan] = agyDiag.isPartial ? [monthSpan] : []
-                var agyCoveredStart = monthStart
-                var agyCoveredEnd = monthEnd
-                for edge in neighborEdges {
-                    guard auth.isAuthorized(epoch: authSnap.epoch, source: .antigravity, timeZoneId: tzId) else { break }
-                    let edgeSpan = DateRangeSpan(start: edge.start, end: edge.end)
-                    let (edgeReport, edgeDiag) = hooks.scanAGYRange("\(edge.start):\(edge.end)", now, tz)
-                    if let edgeReport, !edgeDiag.isFailed {
-                        let clippedEdgeTime = Self.filterTimeData(edgeReport.time, matching: { $0 >= edge.start && $0 <= edge.end })
-                        mergedTime = UsageParser.mergeTimeData(base: mergedTime, override: clippedEdgeTime)
-                        if edgeDiag.isComplete {
-                            if edge.end < monthStart { agyCoveredStart = min(agyCoveredStart, edge.start) }
-                            if edge.start > monthEnd { agyCoveredEnd = max(agyCoveredEnd, edge.end) }
+            if enabledSources.contains(.antigravity), auth.isAuthorized(epoch: authSnap.epoch, source: .antigravity, timeZoneId: tzId) {
+                let (agyReport, agyDiag) = hooks.scanAGYRange(rangeSpec, now, tz)
+                if let agyReport, !agyDiag.isFailed {
+                    var mergedTime: TimeData? = agyReport.time
+                    var agyFailedRanges: [DateRangeSpan] = agyDiag.isPartial ? [monthSpan] : []
+                    var agyCoveredStart = monthStart
+                    var agyCoveredEnd = monthEnd
+                    for edge in neighborEdges {
+                        guard auth.isAuthorized(epoch: authSnap.epoch, source: .antigravity, timeZoneId: tzId) else { break }
+                        let edgeSpan = DateRangeSpan(start: edge.start, end: edge.end)
+                        let (edgeReport, edgeDiag) = hooks.scanAGYRange("\(edge.start):\(edge.end)", now, tz)
+                        if let edgeReport, !edgeDiag.isFailed {
+                            let clippedEdgeTime = Self.filterTimeData(edgeReport.time, matching: { $0 >= edge.start && $0 <= edge.end })
+                            mergedTime = UsageParser.mergeTimeData(base: mergedTime, override: clippedEdgeTime)
+                            if edgeDiag.isComplete {
+                                if edge.end < monthStart { agyCoveredStart = min(agyCoveredStart, edge.start) }
+                                if edge.start > monthEnd { agyCoveredEnd = max(agyCoveredEnd, edge.end) }
+                            } else {
+                                agyFailedRanges.append(edgeSpan)
+                            }
                         } else {
                             agyFailedRanges.append(edgeSpan)
                         }
-                    } else {
-                        agyFailedRanges.append(edgeSpan)
                     }
+                    let agyCovered: DateRangeSpan? = DateRangeSpan(start: agyCoveredStart, end: agyCoveredEnd)
+                    let agyMonthPaths = Self.scopedWorkspacePaths(
+                        fromDayPaths: agyReport.workspacePathsByDay,
+                        fallbackAllPaths: agyReport.workspaceDistinctPathsByName,
+                        startDayKey: monthStart,
+                        endDayKey: monthEnd,
+                        activePeriod: agyReport.period
+                    )
+                    let agy = HistoricalSourceData(
+                        month: agyReport.period,
+                        daily: agyReport.dailyBreakdown(forYearMonth: ym),
+                        time: mergedTime,
+                        status: agyDiag.status,
+                        failedDateRanges: agyFailedRanges,
+                        workspaceDistinctPathsByName: agyMonthPaths,
+                        coveredRange: agyCovered
+                    )
+                    bySource[.antigravity] = agy
+                    completedSources.insert(.antigravity)
+                    if agyDiag.isPartial { partialSources.insert(.antigravity) }
+                    if !agyFailedRanges.isEmpty { failedRangesBySource[.antigravity] = agyFailedRanges }
+                    if agyDiag.isComplete { agyFreshlyScanned = agy }
+                } else {
+                    failedSources.insert(.antigravity)
+                    failedRangesBySource[.antigravity] = [monthSpan] + neighborEdges.map { DateRangeSpan(start: $0.start, end: $0.end) }
                 }
-                let agyCovered: DateRangeSpan? = DateRangeSpan(start: agyCoveredStart, end: agyCoveredEnd)
-                let agyMonthPaths = Self.scopedWorkspacePaths(
-                    fromDayPaths: agyReport.workspacePathsByDay,
-                    fallbackAllPaths: agyReport.workspaceDistinctPathsByName,
-                    startDayKey: monthStart,
-                    endDayKey: monthEnd,
-                    activePeriod: agyReport.period
-                )
-                let agy = HistoricalSourceData(
-                    month: agyReport.period,
-                    daily: agyReport.dailyBreakdown(forYearMonth: ym),
-                    time: mergedTime,
-                    status: agyDiag.status,
-                    failedDateRanges: agyFailedRanges,
-                    workspaceDistinctPathsByName: agyMonthPaths,
-                    coveredRange: agyCovered
-                )
-                bySource[.antigravity] = agy
-                completedSources.insert(.antigravity)
-                if agyDiag.isPartial { partialSources.insert(.antigravity) }
-                if !agyFailedRanges.isEmpty { failedRangesBySource[.antigravity] = agyFailedRanges }
-                if agyDiag.isComplete { agyFreshlyScanned = agy }
-            } else {
-                failedSources.insert(.antigravity)
-                failedRangesBySource[.antigravity] = [monthSpan] + neighborEdges.map { DateRangeSpan(start: $0.start, end: $0.end) }
             }
 
             for src in enabledSources where src != .antigravity {
@@ -4545,9 +4728,70 @@ class UsageStore: ObservableObject {
         var failedMonth = Set<AgentSource>()
         var failedTimeRangesBySource: [AgentSource: [DateRangeSpan]] = [:]
 
-        for src in usageSources {
+        var badgeSources = CollapsedUsageSources()
+        for src in dataSources.orderedEnabledSources {
+            let selected = usageSources.contains(src)
             let localOpt = batch.bySource[src]
             let srcMainFailed = batch.failedSources.contains(src)
+            let remoteMonthDays = includeRemote
+                ? MultiDeviceArchiveLogic.remoteDailyBreakdown(remoteDevices: remoteDevices, yearMonth: ym, sources: [src], excludingDeviceIds: excluded)
+                : []
+
+            badgeSources.include(remoteMonthDays, from: src, todayKey: todayKey)
+            if let localOpt {
+                if localOpt.month.cost > 0 || localOpt.month.totalTokens > 0 { badgeSources.month.insert(src) }
+                if localOpt.today.cost > 0 || localOpt.today.totalTokens > 0 { badgeSources.today.insert(src) }
+            } else {
+                if archiveHistoryLocally {
+                    let overlay = archive.readOverlay(sources: [src], yearMonth: ym)
+                    badgeSources.include(overlay.daily, from: src, todayKey: todayKey)
+                }
+                if !batch.scanCompleted && sourceHasLocalData[src] == true { badgeSources.month.insert(src) }
+            }
+
+            // Unified timezone-aware per-(source, localDevice, dayKey) scan-vs-archive selection matching Year identically (M3 + P0-01 + P0-06 + M2)!
+            let archSpanTime: [String: ArchivedDayTimeEntry]? = archiveHistoryLocally
+                ? archive.readTimeDaysDetailedPadded(source: src, startDayKey: timeSpanStart, endDayKey: timeSpanEnd)
+                : nil
+            let partialDayKeysForSrc = Self.expandDateRangeSpans(localOpt?.failedDateRanges ?? [])
+            let localSelectedTime = ExternalParsersLogic.selectAuthoritativeLocalTimeDaysDetailed(
+                scanned: localOpt?.time?.days,
+                archived: archSpanTime,
+                currentTimeZoneId: cal.timeZoneId,
+                scanStatus: localOpt?.monthStatus ?? (srcMainFailed ? .failed : .complete),
+                partialDayKeys: partialDayKeysForSrc,
+                dayFilter: { key in
+                    key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
+                }
+            )
+            if (localSelectedTime.days[todayKey]?.totalSeconds ?? 0) > 0 { badgeSources.time.insert(src) }
+            if selected { localEstimatedDayKeys.formUnion(localSelectedTime.estimatedDayKeys) }
+            if selected && !localSelectedTime.days.isEmpty {
+                hasAnyLocalTime = true
+                timeContributions.append(localSelectedTime.days)
+            }
+            if includeRemote {
+                let remoteTime = remoteTimeDayMaps(
+                    remoteDevices: remoteDevices,
+                    source: src,
+                    excludingDeviceIds: excluded,
+                    targetTimeZoneId: cal.timeZoneId,
+                    targetMonthPrefix: monthPrefix,
+                    dayFilter: { key in
+                        localSelectedTime.days[key] != nil || key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
+                    }
+                )
+                if remoteTime.maps.contains(where: { ($0[todayKey]?.totalSeconds ?? 0) > 0 }) {
+                    badgeSources.time.insert(src)
+                }
+                guard selected else { continue }
+                localEstimatedDayKeys.formUnion(remoteTime.estimatedDayKeys)
+                timeContributions.append(contentsOf: remoteTime.maps)
+                remoteIdsMonth.formUnion(remoteTime.targetMonthDeviceIds)
+            }
+
+            // Only the active subset contributes to the displayed totals.
+            guard selected else { continue }
             if let lt = localOpt?.time {
                 hasAnyLocalTime = true
                 gapMinutes = lt.gapMinutes
@@ -4581,10 +4825,6 @@ class UsageStore: ObservableObject {
             let remoteWeekDays = includeRemote
                 ? MultiDeviceArchiveLogic.remoteDailyInRange(remoteDevices: remoteDevices, startDayKey: weekStartKey, endDayKey: weekEndKey, sources: [src], excludingDeviceIds: excluded)
                 : []
-            let remoteMonthDays = includeRemote
-                ? MultiDeviceArchiveLogic.remoteDailyBreakdown(remoteDevices: remoteDevices, yearMonth: ym, sources: [src], excludingDeviceIds: excluded)
-                : []
-
             let tPair = combineSourcePeriod(local: localOpt?.today, remoteDays: remoteTodayDays, remoteCov: covToday)
             let wPair = combineSourcePeriod(local: localOpt?.week, remoteDays: remoteWeekDays, remoteCov: covWeek)
             let mPair = combineSourcePeriod(local: localOpt?.month, remoteDays: remoteMonthDays, remoteCov: covMonth)
@@ -4679,43 +4919,8 @@ class UsageStore: ObservableObject {
             } else if let ld = localOpt?.daily, !ld.isEmpty {
                 perSourceDailyLists.append((src, ld))
             }
-
-            // Unified timezone-aware per-(source, localDevice, dayKey) scan-vs-archive selection matching Year identically (M3 + P0-01 + P0-06 + M2)!
-            let archSpanTime: [String: ArchivedDayTimeEntry]? = archiveHistoryLocally
-                ? archive.readTimeDaysDetailedPadded(source: src, startDayKey: timeSpanStart, endDayKey: timeSpanEnd)
-                : nil
-            let partialDayKeysForSrc = Self.expandDateRangeSpans(localOpt?.failedDateRanges ?? [])
-            let localSelectedTime = ExternalParsersLogic.selectAuthoritativeLocalTimeDaysDetailed(
-                scanned: localOpt?.time?.days,
-                archived: archSpanTime,
-                currentTimeZoneId: cal.timeZoneId,
-                scanStatus: localOpt?.monthStatus ?? (srcMainFailed ? .failed : .complete),
-                partialDayKeys: partialDayKeysForSrc,
-                dayFilter: { key in
-                    key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
-                }
-            )
-            localEstimatedDayKeys.formUnion(localSelectedTime.estimatedDayKeys)
-            if !localSelectedTime.days.isEmpty {
-                hasAnyLocalTime = true
-                timeContributions.append(localSelectedTime.days)
-            }
-            if includeRemote {
-                let remoteTime = remoteTimeDayMaps(
-                    remoteDevices: remoteDevices,
-                    source: src,
-                    excludingDeviceIds: excluded,
-                    targetTimeZoneId: cal.timeZoneId,
-                    targetMonthPrefix: monthPrefix,
-                    dayFilter: { key in
-                        localSelectedTime.days[key] != nil || key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
-                    }
-                )
-                localEstimatedDayKeys.formUnion(remoteTime.estimatedDayKeys)
-                timeContributions.append(contentsOf: remoteTime.maps)
-                remoteIdsMonth.formUnion(remoteTime.targetMonthDeviceIds)
-            }
         }
+        assign(\.collapsedUsageSources, badgeSources)
 
         let (todayVal, todayRawBreakdown) = ExternalParsersLogic.combineAttributedPeriodUsages(todayInputs)
         let (weekVal, weekRawBreakdown) = ExternalParsersLogic.combineAttributedPeriodUsages(weekInputs)
@@ -4873,7 +5078,7 @@ class UsageStore: ObservableObject {
         }
 
         var activeScanned: [AgentSource: ScanResults] = [:]
-        var activeLocalData: [AgentSource: Bool] = [.antigravity: true]
+        var activeLocalData: [AgentSource: Bool] = [:]
         for src in dataSources.orderedEnabledSources {
             if let res = scanned[src] { activeScanned[src] = res }
             if let has = hasLocalData[src] { activeLocalData[src] = has }
@@ -5331,11 +5536,14 @@ class UsageStore: ObservableObject {
 
                 var allBySource: [AgentSource: ScanResults] = [:]
                 var allFailed = finishedExtFailed
-                var localFlags: [AgentSource: Bool] = [.antigravity: agyRes != nil]
-                if let agyRes {
-                    allBySource[.antigravity] = agyRes
-                } else {
-                    allFailed.insert(.antigravity)
+                var localFlags: [AgentSource: Bool] = [:]
+                if enabledSources.contains(.antigravity) {
+                    localFlags[.antigravity] = agyRes != nil
+                    if let agyRes {
+                        allBySource[.antigravity] = agyRes
+                    } else {
+                        allFailed.insert(.antigravity)
+                    }
                 }
                 for src in extSources {
                     if let pair = finishedExt[src] {
@@ -5451,6 +5659,7 @@ class UsageStore: ObservableObject {
     }
 
     func loadCacheForCurrentMonth() {
+        guard dataSources.isEnabled(.antigravity) else { return }
         let now = nowProvider()
         let cal = currentCalendarIdentity(now: now)
         // Require explicit persisted timezone + dayKey + completion flags before hydrating disk snapshot (M5)!
@@ -5636,8 +5845,8 @@ class UsageStore: ObservableObject {
             guard let self = self,
                   auth.isAuthorized(epoch: authSnap.epoch, timeZoneId: tzId) else { return }
 
-            let agyOutcome = hooks.scanAGYYear(year, now, tz)
-            let gap = agyOutcome.gapMinutes
+            let agyOutcome = enabledSources.contains(.antigravity) ? hooks.scanAGYYear(year, now, tz) : nil
+            let gap = agyOutcome?.gapMinutes ?? NativeScannerLogic.defaultGapMinutes
 
             var extOutcomes: [AgentSource: ExternalUsageScanner.ExternalYearTimeScanOutcome] = [:]
             for src in enabledSources where src != .antigravity {
@@ -5671,7 +5880,7 @@ class UsageStore: ObservableObject {
                     start: String(format: "%04d-01-01", year),
                     end: String(format: "%04d-12-31", year)
                 )
-                if !agyOutcome.diagnostics.isFailed {
+                if let agyOutcome, !agyOutcome.diagnostics.isFailed {
                     let agyAvail: YearTimeSourceAvailability = agyOutcome.diagnostics.isPartial ? .partial : .available
                     self.recordLocalScanData(
                         daily: nil,
@@ -5715,7 +5924,7 @@ class UsageStore: ObservableObject {
                 for src in enabledSources {
                     let scannedDays: [String: DayTimeUsage]?
                     let diag: SourceScanDiagnostics
-                    if src == .antigravity {
+                    if src == .antigravity, let agyOutcome {
                         scannedDays = agyOutcome.diagnostics.isFailed ? nil : agyOutcome.days
                         diag = agyOutcome.diagnostics
                     } else if let ext = extOutcomes[src] {
@@ -6053,44 +6262,46 @@ class UsageStore: ObservableObject {
             count += 1
             return true
         }
-        for brainRoot in AGYLocator.brainDirs(home: home) {
-            guard let rootStat = statForFingerprint(brainRoot) else { return nil }
-            guard rootStat.exists && rootStat.isDir else { continue }
-            sawAnyRoot = true
-            guard let convIds = try? FileManager.default.contentsOfDirectory(atPath: brainRoot) else { return nil }
-            let dbDir = ((brainRoot as NSString).deletingLastPathComponent as NSString).appendingPathComponent("conversations")
-            if let dbDirStat = statForFingerprint(dbDir) {
-                if dbDirStat.exists && dbDirStat.isDir && Darwin.access(dbDir, R_OK | X_OK) != 0 {
+        if enabledSources.contains(.antigravity) {
+            for brainRoot in AGYLocator.brainDirs(home: home) {
+                guard let rootStat = statForFingerprint(brainRoot) else { return nil }
+                guard rootStat.exists && rootStat.isDir else { continue }
+                sawAnyRoot = true
+                guard let convIds = try? FileManager.default.contentsOfDirectory(atPath: brainRoot) else { return nil }
+                let dbDir = ((brainRoot as NSString).deletingLastPathComponent as NSString).appendingPathComponent("conversations")
+                if let dbDirStat = statForFingerprint(dbDir) {
+                    if dbDirStat.exists && dbDirStat.isDir && Darwin.access(dbDir, R_OK | X_OK) != 0 {
+                        return nil
+                    }
+                } else {
                     return nil
                 }
-            } else {
-                return nil
+                hasher.combine(brainRoot)
+                for id in convIds.sorted() where !id.hasPrefix(".") {
+                    hasher.combine(id)
+                    guard addStat(AGYLocator.transcriptPath(brainDir: brainRoot, conversationId: id), 1, requireReadable: true) else { return nil }
+                    let db = (dbDir as NSString).appendingPathComponent("\(id).db")
+                    guard addStat(db, 2, requireReadable: true) else { return nil }
+                    guard addStat(db + "-wal", 3, requireReadable: true) else { return nil }
+                }
             }
-            hasher.combine(brainRoot)
-            for id in convIds.sorted() where !id.hasPrefix(".") {
-                hasher.combine(id)
-                guard addStat(AGYLocator.transcriptPath(brainDir: brainRoot, conversationId: id), 1, requireReadable: true) else { return nil }
-                let db = (dbDir as NSString).appendingPathComponent("\(id).db")
-                guard addStat(db, 2, requireReadable: true) else { return nil }
-                guard addStat(db + "-wal", 3, requireReadable: true) else { return nil }
+            for (_, summaryDB) in AGYLocator.conversationSummariesDBPaths(home: home) {
+                guard addStat(summaryDB, 4) else { return nil }
+                guard addStat(summaryDB + "-wal", 5) else { return nil }
+            }
+            for surface in AGYSurface.allCases {
+                let root = AGYLocator.surfaceRoot(home: home, surface: surface)
+                guard statForFingerprint(root) != nil else { return nil }
+                let convSummaryDB = ((root as NSString).appendingPathComponent("conversations") as NSString)
+                    .appendingPathComponent("conversation_summaries.db")
+                guard addStat(convSummaryDB, 6) else { return nil }
+                guard addStat(convSummaryDB + "-wal", 7) else { return nil }
+                let metaJSON = ((root as NSString).appendingPathComponent("cache") as NSString)
+                    .appendingPathComponent("conversation_metadata.json")
+                guard addStat(metaJSON, 8) else { return nil }
             }
         }
-        for (_, summaryDB) in AGYLocator.conversationSummariesDBPaths(home: home) {
-            guard addStat(summaryDB, 4) else { return nil }
-            guard addStat(summaryDB + "-wal", 5) else { return nil }
-        }
-        for surface in AGYSurface.allCases {
-            let root = AGYLocator.surfaceRoot(home: home, surface: surface)
-            guard statForFingerprint(root) != nil else { return nil }
-            let convSummaryDB = ((root as NSString).appendingPathComponent("conversations") as NSString)
-                .appendingPathComponent("conversation_summaries.db")
-            guard addStat(convSummaryDB, 6) else { return nil }
-            guard addStat(convSummaryDB + "-wal", 7) else { return nil }
-            let metaJSON = ((root as NSString).appendingPathComponent("cache") as NSString)
-                .appendingPathComponent("conversation_metadata.json")
-            guard addStat(metaJSON, 8) else { return nil }
-        }
-        let pricingPath = (AGYLocator.cacheDir(home: home) as NSString)
+        let pricingPath = (KeelLocator.cacheDir(home: home) as NSString)
             .appendingPathComponent(NativeUsageScanner.pricingCacheFileName)
         guard addStat(pricingPath, 9) else { return nil }
         var extFPs: [String] = []

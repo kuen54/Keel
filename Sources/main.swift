@@ -1,7 +1,7 @@
 import Cocoa
 
 // Single-instance guard for `open -n`; normal `open` hits applicationShouldHandleReopen.
-let myBundleID = Bundle.main.bundleIdentifier ?? AGYLocator.bundleIdentifier
+let myBundleID = Bundle.main.bundleIdentifier ?? KeelLocator.bundleIdentifier
 let myPid = ProcessInfo.processInfo.processIdentifier
 if NSRunningApplication.runningApplications(withBundleIdentifier: myBundleID)
     .contains(where: { $0.processIdentifier != myPid }) {

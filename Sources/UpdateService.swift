@@ -14,7 +14,7 @@ final class UpdateService: NSObject, ObservableObject, UNUserNotificationCenterD
     private var notificationDelegateInstalled = false
     private var canUseNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .keel) {
         self.defaults = defaults
         let verStr = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
@@ -123,7 +123,7 @@ final class UpdateService: NSObject, ObservableObject, UNUserNotificationCenterD
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue("AGYMonitor/\(state.currentVersion.canonical)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Keel/\(state.currentVersion.canonical)", forHTTPHeaderField: "User-Agent")
         if let accept = accept { req.setValue(accept, forHTTPHeaderField: "Accept") }
         let task = session.dataTask(with: req) { data, response, error in
             defer { session.finishTasksAndInvalidate() }
@@ -197,8 +197,8 @@ final class UpdateService: NSObject, ObservableObject, UNUserNotificationCenterD
         content.body = release.summary ?? loc("updateNotifBody")
         content.sound = .default
         content.userInfo = ["releaseURL": release.releasePageURLString]
-        let req = UNNotificationRequest(identifier: "com.kuen54.AGYMonitor.update.\(release.version.canonical)", content: content, trigger: nil)
-        let enqueue = { center.add(req) { if let e = $0 { NSLog("AGYMonitor: update notification failed: %@", e.localizedDescription) } } }
+        let req = UNNotificationRequest(identifier: "com.kuen54.Keel.update.\(release.version.canonical)", content: content, trigger: nil)
+        let enqueue = { center.add(req) { if let e = $0 { NSLog("Keel: update notification failed: %@", e.localizedDescription) } } }
         center.getNotificationSettings { s in
             if s.authorizationStatus == .authorized || s.authorizationStatus == .provisional { enqueue() }
             else if s.authorizationStatus == .notDetermined { center.requestAuthorization(options: [.alert, .sound]) { granted, _ in if granted { enqueue() } } }

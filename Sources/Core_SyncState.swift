@@ -380,6 +380,12 @@ public enum CloudSyncDestination: Codable, Equatable, Hashable, Sendable {
 
 public extension AGYLocator {
     static func syncRoot(for destination: CloudSyncDestination, home: String) -> String? {
+        KeelLocator.syncRoot(for: destination, home: home)
+    }
+}
+
+public extension KeelLocator {
+    static func syncRoot(for destination: CloudSyncDestination, home: String) -> String? {
         switch destination {
         case .iCloudDrive:
             return defaultICloudDriveSyncDir(home: home)
@@ -428,7 +434,7 @@ public struct SyncDeviceMeta: Identifiable, Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawId = CoreKit.trim(try c.decode(String.self, forKey: .deviceId))
-        guard AGYLocator.isSafeDeviceId(rawId) else {
+        guard KeelLocator.isSafeDeviceId(rawId) else {
             throw DecodingError.dataCorruptedError(forKey: .deviceId, in: c, debugDescription: "Unsafe deviceId")
         }
         self.deviceId = rawId
@@ -466,7 +472,7 @@ public struct SyncIdentityRecord: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawId = CoreKit.trim(try c.decode(String.self, forKey: .deviceId))
-        guard AGYLocator.isSafeDeviceId(rawId) else {
+        guard KeelLocator.isSafeDeviceId(rawId) else {
             throw DecodingError.dataCorruptedError(forKey: .deviceId, in: c, debugDescription: "Unsafe deviceId")
         }
         self.deviceId = rawId
@@ -695,7 +701,7 @@ public enum CloudSyncMachine {
         var dedup: [String: SyncDeviceMeta] = [:]
         dedup.reserveCapacity(devices.count)
         for d in devices {
-            guard AGYLocator.isSafeDeviceId(d.deviceId),
+            guard KeelLocator.isSafeDeviceId(d.deviceId),
                   d.deviceId != excludingOwnId,
                   !hiddenIds.contains(d.deviceId) else { continue }
             if let existing = dedup[d.deviceId] {
@@ -813,7 +819,7 @@ public enum CloudSyncMachine {
             return effects
 
         case .identityResolved(let identity, _):
-            guard state.isEnabled, AGYLocator.isSafeDeviceId(identity.deviceId) else { return [] }
+            guard state.isEnabled, KeelLocator.isSafeDeviceId(identity.deviceId) else { return [] }
             state.isResolvingIdentity = false
             state.identity = identity
             state.migrationPromptPresented = false
@@ -991,7 +997,7 @@ public enum CloudSyncMachine {
         case .removeRemoteDevice(let rawId, _):
             let deviceId = CoreKit.trim(rawId)
             guard state.isEnabled,
-                  AGYLocator.isSafeDeviceId(deviceId),
+                  KeelLocator.isSafeDeviceId(deviceId),
                   deviceId != state.identity?.deviceId else { return [] }
             state.hiddenDeviceIds.insert(deviceId)
             state.remoteDevices.removeAll { $0.deviceId == deviceId }

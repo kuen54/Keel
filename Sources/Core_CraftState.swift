@@ -206,7 +206,7 @@ public enum BlueprintWallpaperPath {
         let prefix = normDir.hasSuffix("/") ? normDir : (normDir + "/")
         guard normPath.hasPrefix(prefix) else { return false }
         let rel = normPath.dropFirst(prefix.count)
-        return !rel.isEmpty && !rel.contains("/") && rel.hasPrefix("agy-blueprint-")
+        return !rel.isEmpty && !rel.contains("/") && rel.hasPrefix("keel-blueprint-")
     }
 }
 

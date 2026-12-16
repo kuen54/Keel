@@ -228,13 +228,26 @@ public struct LiveRootGroupProjection: Equatable, Identifiable, Sendable {
     }
 }
 
+public struct LiveRelayPassthroughRow: Equatable, Identifiable, Sendable {
+    public var id: DelegationKey { item.key }
+    public let item: DelegationItem
+    public let parentSession: SessionInfo
+    public let workspaceLabel: String
+    public var viaSource: AgentSource { parentSession.source }
+    public var parentSessionKey: SessionKey { parentSession.sessionKey }
+    public var isAttentionPromoted: Bool { item.urgency != .none }
+    public var rowKey: LiveRowKey { .delegation(item.key) }
+}
+
 public struct LiveWorkspaceSection: Equatable, Identifiable, Sendable {
     public var id: String { cwd }
     public let cwd: String
     public let label: String
     public let groups: [LiveRootGroupProjection]
+    public let passthroughRows: [LiveRelayPassthroughRow]
 
-    public init(cwd: String, label: String, groups: [LiveRootGroupProjection]) {
+    public init(cwd: String, label: String, groups: [LiveRootGroupProjection], passthroughRows: [LiveRelayPassthroughRow] = []) {
+        self.passthroughRows = passthroughRows
         (self.cwd, self.label, self.groups) = (cwd, label, groups)
     }
 }
@@ -245,6 +258,9 @@ public struct LiveProjection: Equatable, Sendable {
 
     public let filter: SessionStatusFilter
     public let attentionGroups: [LiveRootGroupProjection]
+    public let attentionPassthroughRows: [LiveRelayPassthroughRow]
+    public let passthroughByKey: [DelegationKey: LiveRelayPassthroughRow]
+    public var filteredLiveCount: Int { filterCounts.all }
     public let workspaceSections: [LiveWorkspaceSection]
     public let orderedRowKeys: [LiveRowKey]
     public let visibleRootKeys: Set<SessionKey>
@@ -292,8 +308,12 @@ public struct LiveProjection: Equatable, Sendable {
         filterCounts: LiveFilterCounts,
         hasAnyDelegation: Bool,
         totalTopLevelCount: Int,
-        layoutSignature: LiveLayoutSignature
+        layoutSignature: LiveLayoutSignature,
+        attentionPassthroughRows: [LiveRelayPassthroughRow] = [],
+        passthroughByKey: [DelegationKey: LiveRelayPassthroughRow] = [:]
     ) {
+        self.attentionPassthroughRows = attentionPassthroughRows
+        self.passthroughByKey = passthroughByKey
         self.filter = filter
         self.attentionGroups = attentionGroups
         self.workspaceSections = workspaceSections
@@ -323,19 +343,13 @@ public struct LiveProjection: Equatable, Sendable {
         revealedDelegationKey: DelegationKey? = nil,
         maxOrdinaryChildrenPerParent: Int = LiveProjection.defaultVisibleOrdinaryChildrenPerParent,
         availableListHeightPt: Double? = nil,
-        usesLargeTypeForChildren: Bool = false
+        usesLargeTypeForChildren: Bool = false,
+        activeSources: Set<AgentSource> = Set(AgentSource.allCases)
     ) -> LiveProjection {
         let cap = max(1, maxOrdinaryChildrenPerParent)
-        let topLevel = SessionLogic.topLevelSessions(resolution.sessions)
-        let hasAnyDelegation = resolution.hasAnyActiveDelegation
+        let roots = SessionLogic.topLevelSessions(resolution.sessions)
+        let topLevel = roots.filter { activeSources.contains($0.source) }
 
-        func effectiveRootState(for s: SessionInfo) -> OriginalParentState {
-            // P0-07: For orphan delegation roots, use reconciled fault/stall/status rather than raw pre-reconciliation state.
-            if resolution.orphanBySessionKey[s.sessionKey] != nil {
-                return OriginalParentState(from: s)
-            }
-            return resolution.originalParentStates[s.sessionKey] ?? OriginalParentState(from: s)
-        }
         func rawChildren(for s: SessionInfo) -> [DelegationItem] {
             resolution.delegationsByParent[s.sessionKey] ?? []
         }
@@ -349,30 +363,48 @@ public struct LiveProjection: Equatable, Sendable {
             if let orphan = resolution.orphanBySessionKey[s.sessionKey] {
                 return orphan.isRunningOrStalled
             }
-            let orig = effectiveRootState(for: s)
+            let orig = resolution.rootState(for: s)
             return orig.status == .busy || rawChildren(for: s).contains(where: \.isRunningOrStalled)
         }
 
-        let runningCount = topLevel.filter(matchesRunning).count
-        let waitingCount = topLevel.filter(matchesAttention).count
-        let doneCount = topLevel.filter { doneUnseenKeys.contains($0.sessionKey) }.count
-        let filterCounts = LiveFilterCounts(all: topLevel.count, running: runningCount, waiting: waitingCount, done: doneCount)
+        // The same predicate applies under a visible parent and to standalone relay rows.
+        func matchesFilter(_ item: DelegationItem) -> Bool {
+            switch filter {
+            case .all: return true
+            case .waiting: return item.urgency != .none
+            case .running: return item.isRunningOrStalled
+            case .done: return false
+            }
+        }
+
+        var relays: [LiveRelayPassthroughRow] = []
+        var relayKeys = Set<DelegationKey>()
+        for parent in roots where !activeSources.contains(parent.source) {
+            for child in rawChildren(for: parent) where activeSources.contains(child.childSource)
+                && (child.state.isActive || child.isRunningOrStalled || child.urgency != .none) {
+                guard relayKeys.insert(child.key).inserted else { continue }
+                relays.append(.init(item: child, parentSession: parent,
+                                    workspaceLabel: labels[parent.cwd] ?? SessionLogic.basename(parent.cwd)))
+            }
+        }
+        let hasAnyDelegation = !relays.isEmpty || topLevel.contains {
+            !rawChildren(for: $0).isEmpty || resolution.orphanBySessionKey[$0.sessionKey] != nil
+        }
+        let filterCounts = LiveFilterCounts(
+            all: topLevel.count + relays.count,
+            running: topLevel.filter(matchesRunning).count + relays.filter { $0.item.isRunningOrStalled }.count,
+            waiting: topLevel.filter(matchesAttention).count + relays.filter(\.isAttentionPromoted).count,
+            done: topLevel.filter { doneUnseenKeys.contains($0.sessionKey) }.count
+        )
 
         let selectedDelegationKey = selectedRowKey?.delegationKey
         let pinnedKeys: Set<DelegationKey> = Set([expandedDetailKey, revealedDelegationKey, selectedDelegationKey].compactMap { $0 })
 
         func makeRootProjection(_ s: SessionInfo, isAttentionPromoted: Bool) -> LiveRootGroupProjection {
             let sk = s.sessionKey
-            let orig = effectiveRootState(for: s)
+            let orig = resolution.rootState(for: s)
             let unfilteredKids = rawChildren(for: s)
-            let matchedKids: [DelegationItem] = {
-                switch filter {
-                case .all:     return unfilteredKids
-                case .waiting: return unfilteredKids.filter { $0.urgency != .none }
-                case .running: return unfilteredKids.filter(\.isRunningOrStalled)
-                case .done:    return []
-                }
-            }()
+            let matchedKids = unfilteredKids.filter(matchesFilter)
             let urgentKids = matchedKids.filter { $0.urgency != .none }
             let ordinaryKids = matchedKids.filter { $0.urgency == .none }
             let isExpanded = expandedMoreParents.contains(sk)
@@ -402,7 +434,7 @@ public struct LiveProjection: Equatable, Sendable {
         }
 
         func attentionRank(_ s: SessionInfo) -> Int {
-            let orig = effectiveRootState(for: s)
+            let orig = resolution.rootState(for: s)
             if orig.status == .waiting && orig.waitReason == .needsConfirmation { return 5 }
             let kids = rawChildren(for: s)
             if kids.contains(where: { $0.urgency == .error })
@@ -452,14 +484,31 @@ public struct LiveProjection: Equatable, Sendable {
         }
         let attentionGroups = sortedAttention.map { makeRootProjection($0, isAttentionPromoted: true) }
 
+        func relayOrder(_ item: DelegationItem) -> (Double, String, String, Int) {
+            (item.startedAt ?? .greatestFiniteMagnitude, item.key.childSource.rawValue, item.key.jobId, item.key.round)
+        }
+        let visibleRelays = relays.filter { matchesFilter($0.item) }.sorted { a, b in
+            if a.item.urgency != b.item.urgency { return a.item.urgency > b.item.urgency }
+            if a.parentSessionKey == b.parentSessionKey { return relayOrder(a.item) < relayOrder(b.item) }
+            return stableSessionTieOrder(a.parentSession, b.parentSession)
+        }
+        let attentionRelays = visibleRelays.filter(\.isAttentionPromoted)
+        let workspaceRelays = Dictionary(grouping: visibleRelays.filter { !$0.isAttentionPromoted }) {
+            $0.parentSession.cwd
+        }
         var byCwd: [String: [SessionInfo]] = [:]
         for s in workspacePool {
             byCwd[s.cwd, default: []].append(s)
         }
-        let sortedCwds = byCwd.keys.sorted { ca, cb in
-            let la = byCwd[ca] ?? [], lb = byCwd[cb] ?? []
-            let aBusy = la.contains { $0.status == .busy }, bBusy = lb.contains { $0.status == .busy }
+        func isBusyWorkspace(_ cwd: String) -> Bool {
+            (byCwd[cwd] ?? []).contains { $0.status == .busy }
+                || (workspaceRelays[cwd] ?? []).contains { $0.item.isRunningOrStalled }
+        }
+        let sortedCwds = Set(byCwd.keys).union(workspaceRelays.keys).sorted { ca, cb in
+            let aBusy = isBusyWorkspace(ca), bBusy = isBusyWorkspace(cb)
             if aBusy != bBusy { return aBusy }
+            let la = (byCwd[ca] ?? []) + (workspaceRelays[ca] ?? []).map(\.parentSession)
+            let lb = (byCwd[cb] ?? []) + (workspaceRelays[cb] ?? []).map(\.parentSession)
             let aStart = la.compactMap(\.startedAt).min() ?? Double.greatestFiniteMagnitude
             let bStart = lb.compactMap(\.startedAt).min() ?? Double.greatestFiniteMagnitude
             if aStart != bStart { return aStart < bStart }
@@ -469,7 +518,8 @@ public struct LiveProjection: Equatable, Sendable {
             let label = labels[cwd] ?? SessionLogic.basename(cwd)
             let members = (byCwd[cwd] ?? []).sorted(by: stableRootOrder)
             let rootGroups = members.map { makeRootProjection($0, isAttentionPromoted: false) }
-            return LiveWorkspaceSection(cwd: cwd, label: label, groups: rootGroups)
+            return LiveWorkspaceSection(cwd: cwd, label: label, groups: rootGroups,
+                                        passthroughRows: workspaceRelays[cwd] ?? [])
         }
 
         var orderedRowKeys: [LiveRowKey] = []
@@ -486,6 +536,22 @@ public struct LiveProjection: Equatable, Sendable {
         var visibleTallChildCount = 0
         var moreRowCount = 0
 
+        func ingestChild(_ child: DelegationItem, parentKey: SessionKey) {
+            let cRow = LiveRowKey.delegation(child.key)
+            orderedRowKeys.append(cRow)
+            visibleDelegationKeys.insert(child.key)
+            parentKeyByRowKey[cRow] = parentKey
+            delegationByKey[child.key] = child
+            visibleChildCount += 1
+            if usesLargeTypeForChildren || child.round >= 100 {
+                visibleTallChildCount += 1
+            }
+            if let ck = child.childSessionKey {
+                radarInteractiveKeys.insert(ck)
+                radarNodeToVisibleRow[ck] = cRow
+            }
+        }
+
         func ingestGroup(_ g: LiveRootGroupProjection) {
             let rk = g.session.sessionKey
             let rootRow = LiveRowKey.root(rk)
@@ -498,20 +564,8 @@ public struct LiveProjection: Equatable, Sendable {
 
             var visChildKeys = Set<DelegationKey>()
             for child in g.visibleChildren {
-                let cRow = LiveRowKey.delegation(child.key)
-                orderedRowKeys.append(cRow)
-                visibleDelegationKeys.insert(child.key)
                 visChildKeys.insert(child.key)
-                parentKeyByRowKey[cRow] = rk
-                delegationByKey[child.key] = child
-                visibleChildCount += 1
-                if usesLargeTypeForChildren || child.round >= 100 {
-                    visibleTallChildCount += 1
-                }
-                if let ck = child.childSessionKey {
-                    radarInteractiveKeys.insert(ck)
-                    radarNodeToVisibleRow[ck] = cRow
-                }
+                ingestChild(child, parentKey: rk)
             }
             // Collapsed (non-visible) children matching the filter remain interactive on Radar
             // and map hover to their visible parent row.
@@ -531,11 +585,13 @@ public struct LiveProjection: Equatable, Sendable {
         }
 
         for g in attentionGroups { ingestGroup(g) }
+        for row in attentionRelays { ingestChild(row.item, parentKey: row.parentSessionKey) }
         for sec in workspaceSections {
             for g in sec.groups { ingestGroup(g) }
+            for row in sec.passthroughRows { ingestChild(row.item, parentKey: row.parentSessionKey) }
         }
 
-        let sectionCount = (attentionGroups.isEmpty ? 0 : 1) + workspaceSections.count
+        let sectionCount = (attentionGroups.isEmpty && attentionRelays.isEmpty ? 0 : 1) + workspaceSections.count
         let activeDetailVisible = expandedDetailKey.map { visibleDelegationKeys.contains($0) } ?? false
         let activeOrphanDetailVisible = expandedOrphanKey.map {
             visibleRootKeys.contains($0) && resolution.orphanBySessionKey[$0] != nil
@@ -551,7 +607,7 @@ public struct LiveProjection: Equatable, Sendable {
         let overflowThreshold = max(160.0, availableListHeightPt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? Double(overflowEstimatedHeightPt))
         let signature = LiveLayoutSignature(
             filter: filter,
-            isEmpty: topLevel.isEmpty || orderedRowKeys.isEmpty,
+            isEmpty: orderedRowKeys.isEmpty,
             hasAnyDelegation: hasAnyDelegation,
             sectionBucket: sectionCount,
             parentRowBucket: visibleParentCount,
@@ -580,7 +636,9 @@ public struct LiveProjection: Equatable, Sendable {
             filterCounts: filterCounts,
             hasAnyDelegation: hasAnyDelegation,
             totalTopLevelCount: topLevel.count,
-            layoutSignature: signature
+            layoutSignature: signature,
+            attentionPassthroughRows: attentionRelays,
+            passthroughByKey: Dictionary(uniqueKeysWithValues: visibleRelays.map { ($0.id, $0) })
         )
     }
 }
@@ -1298,12 +1356,13 @@ public enum PanelHeightBudget {
 
     public static func maxContentHeight(hostAvailableHeight: Double, isNotch: Bool, notchClosedHeight: Double = 0, hasUpdateBanner: Bool = false) -> Double {
         let safeHost = (hostAvailableHeight.isFinite && hostAvailableHeight > 0) ? hostAvailableHeight : 900.0
-        let chrome = 132.0 + (hasUpdateBanner ? 36.0 : 0.0)
+        let nonHeaderChrome = 94.0 + (hasUpdateBanner ? 36.0 : 0.0)
         if isNotch {
-            let notchTop = max(8.0, ((notchClosedHeight.isFinite && notchClosedHeight > 0) ? notchClosedHeight : 0) - 5.0)
-            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - (notchTop + 14.0 + chrome)))
+            let rowHeight = max(28.0, notchClosedHeight.isFinite ? notchClosedHeight : 0)
+            let chrome = rowHeight + 4.0 + 14.0 + nonHeaderChrome
+            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - chrome))
         }
-        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - chrome))
+        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - (38.0 + nonHeaderChrome)))
     }
 }
 

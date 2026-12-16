@@ -129,14 +129,16 @@ struct CompactNotchView: View {
         let mode = rightPresentation
         HStack(spacing: 0) {
             HStack(spacing: 6) {
-                SessionAwareLogo(sessionStore: sessionStore, size: 14.5, color: darkTheme.accent, dotSize: 5,
-                                 isActive: vm.isPanelShown && !vm.isOpen)
+                AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
+                                     dot: sessionStore.keelLiveStatus.keelDot, isActive: true,
+                                     size: 19.5, color: darkTheme.accent,
+                                     dotSize: 5.5, isVisible: vm.isPanelShown && !vm.isOpen)
                 if let ws = mode.leftWorkspace {
                     monoText(ws, 10, weight: .semibold, color: darkTheme.inkPrimary)
                         .lineLimit(1).frame(maxWidth: 108, alignment: .leading)
                 }
             }
-            .padding(.leading, 14).padding(.trailing, 10)
+            .padding(.leading, 12).padding(.trailing, 9)
             .background(GeometryReader { Color.clear.preference(key: NotchWingWidthsKey.self, value: [true: $0.size.width]) })
 
             Color.clear.frame(width: max(8, notchWidth))
@@ -146,6 +148,7 @@ struct CompactNotchView: View {
                 .background(GeometryReader { Color.clear.preference(key: NotchWingWidthsKey.self, value: [false: $0.size.width]) })
         }
         .frame(height: max(24, notchHeight)).fixedSize()
+        .environment(\.agyTheme, darkTheme)
     }
 
     @ViewBuilder
@@ -155,17 +158,10 @@ struct CompactNotchView: View {
             let isError = p.reason.isError
             let bgColor = isError ? darkTheme.signalRed : darkTheme.signalAmber
             let fgColor: Color = isError ? .white : .black
-            let showSourceIcon = p.triggerSource != .antigravity || p.reason.isDelegated || store.dataSources.hasMultipleSources
             let label = alertBadgeText(presentation: p, abbreviatedTool: abbrTool)
 
             let alertPill = HStack(spacing: 4) {
-                if showSourceIcon {
-                    AgentSourceIcon(source: p.triggerSource, size: 12, color: fgColor)
-                        .equatable()
-                        .frame(width: 12, height: 12)
-                } else {
-                    monoText("▲", 8.5, weight: .bold, color: fgColor)
-                }
+                AgentSourceIcon(source: p.triggerSource, size: 12, color: fgColor)
                 monoText(label + " ↗", 9, weight: .bold, color: fgColor)
                     .lineLimit(1)
             }
@@ -195,7 +191,7 @@ struct CompactNotchView: View {
             // Aggregate TPS pill NEVER attaches an arbitrary single brand icon.
             let tps = sessionStore.liveTPS
             let tpsLabel = monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
-                                    color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
+                                    color: sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
                 .lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
             HStack(spacing: 5) {
                 TPSSparklineCanvas(samples: tps.sparkline, peak: tps.peakTPS, accent: darkTheme.accent, lineWidth: 1.25)
@@ -208,7 +204,7 @@ struct CompactNotchView: View {
             HStack(spacing: 4) {
                 Circle().fill(darkTheme.accent).frame(width: 4.5, height: 4.5)
                 monoText(count > 1 ? "THINK ×\(count)" : "THINK", 9.5, weight: .semibold,
-                         color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.accent, tracking: 0.6, tabular: true)
+                         color: sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.accent, tracking: 0.6, tabular: true)
                     .lineLimit(1).fixedSize()
             }
             .fixedSize()
@@ -249,9 +245,15 @@ struct CompactNotchView: View {
             }
 
         case .fallbackValue:
-            monoText(store.menuBarValue, 11.5, weight: .semibold,
-                     color: sessionStore.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary, tabular: true)
-                .lineLimit(1).fixedSize()
+            let status = sessionStore.keelLiveStatus
+            HStack(spacing: 0) {
+                CollapsedScopeBadgeView(badge: .resolve(activeSources: store.dataSources.activeSources,
+                                                        enabledSources: store.dataSources.enabledSources,
+                                                        sourcesWithData: store.collapsedBadgeSourcesWithData))
+                monoText(store.menuBarValue, 11.5, weight: .semibold,
+                         color: status.anyError ? darkTheme.signalRed : (status.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary),
+                         tabular: true).lineLimit(1).fixedSize()
+            }
         }
     }
 
@@ -309,8 +311,7 @@ struct NotchRootView: View {
                 PopoverView(store: store, onQuit: onQuit, onClose: { vm.onRequestClose?() })
                     .environment(\.notchViewModel, vm)
                     .environment(\.popoverHostScreenHeight, vm.screenVisibleHeight)
-                    .fixedSize().padding(.horizontal, 18)
-                    .padding(.top, max(8, vm.closedNotchSize.height - 5)).padding(.bottom, 14)
+                    .fixedSize().padding(.top, 0).padding(.bottom, 14)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .top).combined(with: .opacity))
             } else {
                 CompactNotchView(store: store, sessionStore: sessionStore, vm: vm,

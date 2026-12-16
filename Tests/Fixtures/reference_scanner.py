@@ -18,10 +18,10 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Dict, List, Optional, Set, Tuple
 
-__version__ = "3.4.0"
+__version__ = "1.0.0"
 SURFACE_NAMES: Tuple[str, ...] = ("antigravity-cli", "antigravity", "antigravity-ide")
 DEFAULT_GEMINI_ROOT = Path.home() / ".gemini"
-DEFAULT_CACHE_DIR = Path.home() / "Library" / "Caches" / "AGYMonitor"
+DEFAULT_CACHE_DIR = Path.home() / "Library" / "Caches" / "Keel"
 PRICING_CACHE_PATH = DEFAULT_CACHE_DIR / "litellm_pricing.json"
 SCAN_CACHE_PATH = DEFAULT_CACHE_DIR / "scan-cache.json"
 DEFAULT_GAP_MINUTES = 10
@@ -335,7 +335,7 @@ def _fetch_litellm_pricing(offline: bool = False) -> Optional[Dict[str, Any]]:
             if (time.time() - backoff.stat().st_mtime) < 3600: return None
     try:
         u_req = _lazy_mod("urllib").request
-        with u_req.urlopen(u_req.Request(LITELLM_PRICING_URL, headers={"User-Agent": f"AGYMonitor/{__version__}"}), timeout=5) as resp:
+        with u_req.urlopen(u_req.Request(LITELLM_PRICING_URL, headers={"User-Agent": f"Keel/{__version__}"}), timeout=5) as resp:
             data = _JSON_DECODE(resp.read(16 * 1024 * 1024).decode("utf-8"))
         if not isinstance(data, dict): return None
     except Exception:

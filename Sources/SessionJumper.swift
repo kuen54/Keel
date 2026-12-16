@@ -14,7 +14,7 @@ enum JumpReason: String, Equatable {
 
 /// Click-to-jump: focuses exact terminal pane/tab or raises Desktop/IDE app.
 final class SessionJumper {
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.jump", qos: .userInitiated, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.jump", qos: .userInitiated, attributes: .concurrent)
     private let gateLock = NSLock()
     private var requestGate = JumpRequestGate()
     private var activeOsascriptPid: pid_t = 0

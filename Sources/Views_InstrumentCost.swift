@@ -50,7 +50,10 @@ struct InstrumentUsageShell<Content: View>: View {
                 modelSourcesById: modelSources,
                 workspaceSharesAreApproximate: wsApprox,
                 workspaceKnownSourcesByName: wsKnownSources,
-                isPartialData: isPartial
+                isPartialData: isPartial,
+                splitSummary: effectiveUsageSources.count >= 2 ? sourceBreakdown.map {
+                    UsageSourceSplitSummary(metric: metric, usage: usage, breakdown: $0)
+                } : nil
             )
             .equatable()
             if let bundle, let binding = selectedScope {

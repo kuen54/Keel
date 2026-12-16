@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Pure Read-Only Codex & Claude Code Parsers, Pricing, Binary Cache & Multi-Source Combiners (AGYCore, Foundation-only)
+// MARK: - Pure Read-Only Codex & Claude Code Parsers, Pricing, Binary Cache & Multi-Source Combiners (KeelCore, Foundation-only)
 
 public struct ExternalSourceScanReport: Equatable, Sendable {
     public let source: AgentSource

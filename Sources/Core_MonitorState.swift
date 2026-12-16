@@ -727,3 +727,124 @@ extension SessionLogic {
         )
     }
 }
+
+// MARK: - Keel live indicators
+
+public enum LogoStatusDot: Equatable, Hashable, Sendable {
+    case none, errorRed, waitingAmber, doneUnseenGreen
+
+    static func resolve(error: Bool, waiting: Bool, done: Bool) -> Self {
+        if error { return .errorRed }
+        if waiting { return .waitingAmber }
+        return done ? .doneUnseenGreen : .none
+    }
+}
+
+public enum GlyphVisualKind: Equatable, Hashable, Sendable {
+    case keel, agent(AgentSource)
+}
+
+public enum GlyphMotionMode: Equatable, Hashable, Sendable {
+    case idle, keelRelayPulse, agySheen, codexSpin, claudeRadiate, reducedBreathe
+}
+
+public struct RelayEdge: Equatable, Hashable, Sendable {
+    public let from: AgentSource
+    public let to: AgentSource
+    public init(from: AgentSource, to: AgentSource) {
+        self.from = from
+        self.to = to
+    }
+}
+
+public struct AgentLiveIndicatorState: Equatable, Sendable {
+    public let source: AgentSource
+    public fileprivate(set) var isBusy: Bool
+    public fileprivate(set) var isWaiting: Bool
+    public fileprivate(set) var hasError: Bool
+    public fileprivate(set) var hasDoneUnseen: Bool
+    public fileprivate(set) var activeRelayTargets: Set<AgentSource>
+
+    public init(source: AgentSource, isBusy: Bool = false, isWaiting: Bool = false,
+                hasError: Bool = false, hasDoneUnseen: Bool = false, activeRelayTargets: Set<AgentSource> = []) {
+        self.source = source
+        self.isBusy = isBusy
+        self.isWaiting = isWaiting
+        self.hasError = hasError
+        self.hasDoneUnseen = hasDoneUnseen
+        self.activeRelayTargets = activeRelayTargets
+    }
+
+    public var dot: LogoStatusDot {
+        .resolve(error: hasError, waiting: isWaiting, done: hasDoneUnseen)
+    }
+}
+
+public struct AgentLiveStatusSnapshot: Equatable, Sendable {
+    public let indicators: [AgentSource: AgentLiveIndicatorState]
+    public let activeRelayEdges: [RelayEdge]
+    public var anyBusy: Bool { indicators.values.contains(where: \.isBusy) }
+    public var anyWaiting: Bool { indicators.values.contains(where: \.isWaiting) }
+    public var anyError: Bool { indicators.values.contains(where: \.hasError) }
+    public var anyDoneUnseen: Bool { indicators.values.contains(where: \.hasDoneUnseen) }
+    public var keelDot: LogoStatusDot {
+        .resolve(error: anyError, waiting: anyWaiting, done: anyDoneUnseen)
+    }
+}
+
+public enum AgentLiveStatusResolver {
+    public static func build(resolution: DelegationResolution, doneUnseenKeys: Set<SessionKey>,
+                             enabledSources: Set<AgentSource>) -> AgentLiveStatusSnapshot {
+        var indicators = Dictionary(uniqueKeysWithValues: enabledSources.map { ($0, AgentLiveIndicatorState(source: $0)) })
+        for root in SessionLogic.topLevelSessions(resolution.sessions) {
+            let own = resolution.rootState(for: root)
+            if own.status == .busy { indicators[root.source]?.isBusy = true }
+            if own.status == .waiting || own.isStalled { indicators[root.source]?.isWaiting = true }
+            if own.hasError { indicators[root.source]?.hasError = true }
+        }
+        for item in resolution.itemByKey.values where enabledSources.contains(item.childSource) {
+            let child = item.childSource
+            if item.isRunningOrStalled { indicators[child]?.isBusy = true }
+            if item.urgency == .waiting || item.urgency == .stalled || item.liveStatus == .waiting || item.state.needsParentInput {
+                indicators[child]?.isWaiting = true
+            }
+            if item.urgency == .error || item.state.isFault { indicators[child]?.hasError = true }
+            if let parent = item.parentSessionKey?.source, parent != child, item.state.isActive || item.isRunningOrStalled {
+                indicators[parent]?.activeRelayTargets.insert(child)
+            }
+        }
+        for key in doneUnseenKeys { indicators[key.source]?.hasDoneUnseen = true }
+        var edges: [RelayEdge] = []
+        for from in AgentSource.allCases {
+            guard let targets = indicators[from]?.activeRelayTargets else { continue }
+            for to in AgentSource.allCases where targets.contains(to) {
+                edges.append(RelayEdge(from: from, to: to))
+            }
+        }
+        return AgentLiveStatusSnapshot(indicators: indicators, activeRelayEdges: edges)
+    }
+}
+
+public struct GlyphVisualState: Equatable, Sendable {
+    public let mode: GlyphMotionMode
+    public let dot: LogoStatusDot
+    public let isDimmed: Bool
+
+    public static func resolve(kind: GlyphVisualKind, isBusy: Bool, dot: LogoStatusDot,
+                               reduceMotion: Bool, isActive: Bool = true) -> Self {
+        let mode: GlyphMotionMode
+        if !isBusy {
+            mode = .idle
+        } else if reduceMotion {
+            mode = .reducedBreathe
+        } else {
+            switch kind {
+            case .keel: mode = .keelRelayPulse
+            case .agent(.antigravity): mode = .agySheen
+            case .agent(.codex): mode = .codexSpin
+            case .agent(.claudeCode): mode = .claudeRadiate
+            }
+        }
+        return Self(mode: mode, dot: dot, isDimmed: kind != .keel && !isActive)
+    }
+}

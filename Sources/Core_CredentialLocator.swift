@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Pure Read-Only External Credential & Quota Decoders (AGYCore, Foundation-only)
+// MARK: - Pure Read-Only External Credential & Quota Decoders (KeelCore, Foundation-only)
 
 public enum CredentialLocator {
     public static let baseService = "Claude Code-credentials"

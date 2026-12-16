@@ -43,7 +43,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarModel.isVisible = presentation.isMenuBarLogoActive
 
         statusItem = NSStatusBar.system.statusItem(withLength: CGFloat(menuBarAnchor.appliedWidth))
-        statusItem.autosaveName = AGYLocator.appName
+        statusItem.autosaveName = KeelLocator.appName
         statusItem.isVisible = presentation.isStatusItemVisible
         menuBarAnchor.setMenuBarVisible(presentation.isStatusItemVisible)
         store.onRefreshTriggered = { [weak self] in self?.dispatchBrainWatcher(.refreshTriggered(at: $0)) }
@@ -148,36 +148,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             nc.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in self?.store.handleCalendarDayChanged() },
         ]
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(onWake), name: NSWorkspace.didWakeNotification, object: nil)
-        let fallbackID = AGYLocator.bundleIdentifier
+        let fallbackID = KeelLocator.bundleIdentifier
         for id in Set([Bundle.main.bundleIdentifier ?? fallbackID, fallbackID]) {
             DistributedNotificationCenter.default().addObserver(self, selector: #selector(onShowRequest), name: NSNotification.Name("\(id).show"), object: nil)
         }
 
         let liveTPS = store.sessionStore.$liveTPS.map { $0.shouldShowInMenuBar ? LiveTPSTracker.formatCompactTPS($0.currentTPS) : nil }.removeDuplicates()
-        let sessionSig = store.sessionStore.$sessions
-            .map { sessions -> String in
-                let top = SessionLogic.topLevelSessions(sessions)
-                return "\(top.count)|\(top.contains { $0.status == .busy })|\(top.contains(where: \.needsAttention))"
-            }
-            .removeDuplicates().combineLatest(liveTPS)
+        let sessionSig = store.sessionStore.$filteredLiveCount.removeDuplicates()
+            .combineLatest(store.sessionStore.$sourceLiveStatuses.removeDuplicates())
+            .combineLatest(store.sessionStore.$liveSnapshot.map { UsageStore.liveBadgeSources($0.resolution) }.removeDuplicates())
+            .combineLatest(liveTPS)
 
         let planSig = Publishers.CombineLatest4(
-            store.$dataSources.map { ($0.selectedPlanSource, $0.enabledSourcesMask) }.removeDuplicates { $0 == $1 },
+            store.$dataSources.map { ($0.selectedPlanSource, $0.enabledSourcesMask, $0.activeSourcesMask) }.removeDuplicates { $0 == $1 },
             store.$sourceQuotaStates.removeDuplicates(),
             store.$subscriptionQuota.removeDuplicates(),
-            store.$quotaClockRevision.removeDuplicates()
+            store.$quotaClockRevision.removeDuplicates().combineLatest(store.$quotaState.removeDuplicates())
         )
 
         cancellables = [
             Publishers.CombineLatest4(store.$currentMonthData, store.$selectedTab, store.$language, planSig)
-                .combineLatest(store.$today, store.$menuBarMetric, store.$timeTodaySeconds).combineLatest(sessionSig).receive(on: RunLoop.main)
+                .combineLatest(store.$today, store.$menuBarMetric, store.$timeTodaySeconds)
+                .combineLatest(store.$collapsedUsageSources, store.$sourceHasLocalData)
+                .combineLatest(sessionSig).receive(on: RunLoop.main)
                 .sink { [weak self] _, pair in
                     guard let self = self else { return }
-                    let published = self.menuBarAnchor.hasPublishedValue
-                    guard self.store.canDisplayMenuBarValue(hasPreviouslyPublished: published) else { return }
-                    let base = self.store.menuBarValue(hasPreviouslyPublished: published)
-                    self.menuBarAnchor.updateValue(pair.1.map { "\(base) · \($0)" } ?? base)
-                    if self.menuBarModel.text != self.menuBarAnchor.displayedText { self.menuBarModel.text = self.menuBarAnchor.displayedText }
+                    self.updateMenuBarLabel(tps: pair.1)
                 },
             store.sessionStore.$acousticSnapshot.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] snap in
                 guard let self = self else { return }
@@ -187,6 +183,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     else { CraftEngine.shared.resetAcousticBaseline() }
                 }
             },
+            store.$themePreset.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.menuBarModel.preset = $0 },
             store.$displayMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.displaySurfaceChanged($0 == .notch ? .notch : .menubar)) },
             store.$globalHotkeyEnabled.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.hotkeyPreferenceChanged($0)) },
             store.$dataSources.map(\.enabledSourcesMask).removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
@@ -242,7 +239,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case .setStatusItemVisible(let v):
                 menuBarAnchor.setMenuBarVisible(v)
                 if v {
-                    menuBarModel.text = menuBarAnchor.displayedText
+                    syncMenuBarLabel()
                     statusItem.length = CGFloat(menuBarAnchor.appliedWidth)
                 }
                 statusItem.isVisible = v
@@ -261,6 +258,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case .unregisterHotkey:            hotKeyManager.unregister()
             }
         }
+    }
+
+    private func updateMenuBarLabel(tps: String?) {
+        let published = menuBarAnchor.hasPublishedValue
+        guard store.canDisplayMenuBarValue(hasPreviouslyPublished: published) else { return }
+        let base = store.menuBarValue(hasPreviouslyPublished: published)
+        menuBarAnchor.updateValue(tps.map { "\(base) · \($0)" } ?? base)
+        syncMenuBarLabel()
+    }
+
+    private func syncMenuBarLabel() {
+        // Keep the badge and its value frozen together while the panel is anchored.
+        guard !menuBarAnchor.isPopoverShown else { return }
+        let badge = CollapsedScopeBadge.resolve(activeSources: store.dataSources.activeSources,
+                                               enabledSources: store.dataSources.enabledSources,
+                                               sourcesWithData: store.collapsedBadgeSourcesWithData)
+        if menuBarModel.scopeBadge != badge { menuBarModel.scopeBadge = badge }
+        if menuBarModel.text != menuBarAnchor.displayedText { menuBarModel.text = menuBarAnchor.displayedText }
     }
 
     private func updateMenuBarWidth(_ w: CGFloat) {
@@ -330,7 +345,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if activePanelActivity == nil {
                 activePanelActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                    reason: "AGYMonitor MenuBar panel active"
+                    reason: "Keel MenuBar panel active"
                 )
             }
         } else if panelState.phase == .closed {
@@ -394,7 +409,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case .syncAppPresentationClosed:
                 statusItem.button?.highlight(false)
                 menuBarAnchor.popoverClosed()
-                menuBarModel.text = menuBarAnchor.displayedText
+                syncMenuBarLabel()
                 if presentation.isStatusItemVisible { statusItem.length = CGFloat(menuBarAnchor.appliedWidth) }
                 if presentation.popoverOpen { dispatchPresentation(.popoverClosed) }
             }
@@ -486,12 +501,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func candidateBrainWatchPaths() -> [String] {
         let home = NSHomeDirectory()
-        var paths = AGYLocator.brainDirs(home: home).compactMap { brain -> String? in
-            if AppFS.isDir(brain) { return brain }
-            let surf = (brain as NSString).deletingLastPathComponent
-            return AppFS.isDir(surf) ? surf : nil
+        var paths: [String] = []
+        if store.dataSources.enabledSources.contains(.antigravity) {
+            paths = AGYLocator.brainDirs(home: home).compactMap { brain -> String? in
+                if AppFS.isDir(brain) { return brain }
+                let surf = (brain as NSString).deletingLastPathComponent
+                return AppFS.isDir(surf) ? surf : nil
+            }
+            if paths.isEmpty, AppFS.isDir(AGYLocator.geminiRoot(home: home)) { paths.append(AGYLocator.geminiRoot(home: home)) }
         }
-        if paths.isEmpty, AppFS.isDir(AGYLocator.geminiRoot(home: home)) { paths.append(AGYLocator.geminiRoot(home: home)) }
         if store.dataSources.isEnabled(.codex) {
             let envCodex = ProcessInfo.processInfo.environment["CODEX_HOME"]
             let sessDir = AGYLocator.codexSessionsDir(home: home, envCodexHome: envCodex)
@@ -526,7 +544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let ok = fsWatcher.start(paths: paths, latency: 5.0, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagNone), queue: .main) { [weak self] in
                     self?.dispatchBrainWatcher(.fsEventReceived(now: Date()))
                 }
-                if !ok && !paths.isEmpty { NSLog("AGYMonitor: FSEventStreamStart failed; falling back to timer-only refresh") }
+                if !ok && !paths.isEmpty { NSLog("Keel: FSEventStreamStart failed; falling back to timer-only refresh") }
                 dispatchBrainWatcher(.fsWatcherResult(watchedPaths: ok ? paths : [], at: Date()))
             case .stopFSWatcher: fsWatcher.stop()
             case .scheduleDebounce(let gen, let delay):
@@ -686,6 +704,8 @@ private struct MenuBarPanelRootView: View {
 
 final class MenuBarModel: ObservableObject {
     @Published var text: String
+    @Published var preset: TelemetryThemePreset = .monolith
+    @Published var scopeBadge: CollapsedScopeBadge = .none
     @Published var isVisible: Bool
     init(text: String, isVisible: Bool = true) {
         self.text = text
@@ -710,11 +730,19 @@ struct MenuBarContentView: View {
 
     var body: some View {
         let brand = colorScheme == .dark ? Color(red: 0x4F / 255.0, green: 0x7C / 255.0, blue: 1.0) : Color(red: 0x26 / 255.0, green: 0x48 / 255.0, blue: 1.0)
+        let status = sessionStore.keelLiveStatus
+        let theme = AGYTheme(preset: model.preset, colorScheme: colorScheme)
         HStack(spacing: 5) {
-            SessionAwareLogo(sessionStore: sessionStore, size: 15, color: brand, dotSize: 5, isActive: model.isVisible)
-            Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                .foregroundColor(sessionStore.anyWaiting ? .agyStatusWaiting : .primary).fixedSize()
+            AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
+                                 dot: status.keelDot, isActive: true,
+                                 size: 17, color: brand, dotSize: 5, isVisible: model.isVisible)
+            HStack(spacing: 0) {
+                CollapsedScopeBadgeView(badge: model.scopeBadge)
+                Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
+                    .foregroundColor(status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)).fixedSize()
+            }
         }
+        .environment(\.agyTheme, theme)
         .environment(\.telemetryReduceMotion, reduceMotion)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
             reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

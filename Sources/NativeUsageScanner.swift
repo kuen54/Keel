@@ -470,6 +470,21 @@ final class NativeUsageScanner: @unchecked Sendable {
         }
     }
 
+    /// Only evict files owned by the native scanner. Preserve shared pricing and external caches.
+    func purgeKeelScanFiles() {
+        let root = URL(fileURLWithPath: KeelLocator.cacheDir(home: homeDir), isDirectory: true)
+        let snapshots = root.appendingPathComponent("snapshots", isDirectory: true)
+        guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return }
+        for name in [Self.scanCacheFileName, Self.legacyV3ScanCacheFileName, Self.workspaceCacheFileName] {
+            _ = unlink(root.appendingPathComponent(name).path)
+        }
+        guard (try? snapshots.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: snapshots.path) else { return }
+        for name in names where name.hasSuffix(".json") && AppDate.isValidMonthKey(String(name.dropLast(5))) {
+            _ = unlink(snapshots.appendingPathComponent(name).path)
+        }
+    }
+
     /// Releases transient in-memory scan/pricing/workspace caches when the app sits idle in the background.
     /// Disk caches (`scan-cache-v4.bin`, `workspace-cache-v3.bin`, `litellm_pricing.json`) remain intact for ~1.5ms reload.
     func trimIdleMemory() {
@@ -1055,7 +1070,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         if let env = CoreKit.nonEmpty(ProcessInfo.processInfo.environment["AGY_CACHE_DIR"]) {
             return Self.stripTrailingSlash(expandPath(env))
         }
-        return Self.stripTrailingSlash(AGYLocator.cacheDir(home: homeDir))
+        return Self.stripTrailingSlash(KeelLocator.cacheDir(home: homeDir))
     }
 
     private static func stripTrailingSlash(_ path: String) -> String {
@@ -3358,7 +3373,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         config.timeoutIntervalForResource = 5
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.httpAdditionalHeaders = ["User-Agent": "AGYMonitor/\(appVersion)"]
+        config.httpAdditionalHeaders = ["User-Agent": "Keel/\(appVersion)"]
 
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }

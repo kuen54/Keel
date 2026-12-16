@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible performance benchmark harness for AGYMonitor (Python + Swift -O).
+"""Reproducible performance benchmark harness for Keel (Python + Swift -O).
 
 Usage:
     /usr/bin/python3 scripts/benchmark.py --save /tmp/agy_baseline.json
@@ -168,7 +168,7 @@ def generate_synthetic_dataset(root: Path, num_sessions: int = 180, seed: int = 
             "type": "USER_INPUT",
             "status": "DONE",
             "created_at": cur_dt.isoformat(),
-            "content": f"<USER_REQUEST>\nOptimize AGYMonitor session {sidx} pipeline\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+            "content": f"<USER_REQUEST>\nOptimize Keel session {sidx} pipeline\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
         }))
         step_idx += 1
 
@@ -670,7 +670,7 @@ out["swift_instruments_other_1k"] = ["median_ms": rInstruments.medianMs, "min_ms
 
 // 6. Core_Transcript: scan 1.2 MB transcript (50 iterations) + annotation/cleaned (5,000)
 var transcriptLines: [String] = []
-transcriptLines.append(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-16T08:00:00Z","content":"<USER_REQUEST>\nRefactor AGYMonitor performance critical hot paths\n</USER_REQUEST>\n<ADDITIONAL_METADATA>tz</ADDITIONAL_METADATA>"}"#)
+transcriptLines.append(#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-16T08:00:00Z","content":"<USER_REQUEST>\nRefactor Keel performance critical hot paths\n</USER_REQUEST>\n<ADDITIONAL_METADATA>tz</ADDITIONAL_METADATA>"}"#)
 let bigBlob = String(repeating: "func hotPath(x: Int) -> Int { return x &* 31 }\n", count: 60)
     .replacingOccurrences(of: "\n", with: "\\n")
 var stepI = 1
@@ -918,7 +918,7 @@ def print_comparison(base: Dict[str, Any], cur: Dict[str, Any]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AGYMonitor performance benchmark harness")
+    ap = argparse.ArgumentParser(description="Keel performance benchmark harness")
     ap.add_argument("--sessions", type=int, default=180, help="Synthetic session count (default 180)")
     ap.add_argument("--save", type=Path, default=None, help="Write JSON report to path")
     ap.add_argument("--compare", type=Path, default=None, help="Compare against saved baseline JSON")

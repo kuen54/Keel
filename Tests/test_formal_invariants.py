@@ -1,5 +1,5 @@
 """
-Executable Formal Verification & Symbolic Proof Suite for AGYMonitor.
+Executable Formal Verification & Symbolic Proof Suite for Keel.
 
 Combines:
   1. Exact symbolic algebraic & inequality proofs using SymPy (pricing positivity,
