@@ -2,18 +2,18 @@
 
 **Keel — Multi-Agent Telemetry for macOS** is a native macOS 13+ menu bar & notch instrument for usage, active time, live sessions and plan quota. Keel v1.0 treats Google Antigravity (`agy` CLI, Desktop, IDE), OpenAI Codex (`~/.codex`, `agy2codex` relays) and Claude Code (`~/.claude`) as equal-standing sources and supports optional one-time, read-only import from AGYMonitor archives.
 
-Follow [product design](docs/KEEL_V1_DESIGN_SPEC.md), [implementation phases](docs/KEEL_V1_DEV_PLAN.md) and the [state-machine registry](docs/STATE_MACHINES.md). **Phase 1** has landed in the pure Swift core and test harness. App integration and packaging still follow the AGYMonitor v3.4.0 baseline until Phases 3 and 4.
+See the [product design](docs/KEEL_V1_DESIGN_SPEC.md), [development plan](docs/KEEL_V1_DEV_PLAN.md) and [state-machine registry](docs/STATE_MACHINES.md).
 
 ## Identity, Storage & Legacy Read-Only Boundary
 
-| Contract | Phase 0 baseline | Keel v1.0 target | Switch |
-|---|---|---|---|
-| Swift Testing | `AGYCore` / `AGYCoreTests` | `KeelCore` / `KeelCoreTests` | Phase 1 (landed) |
-| Locator | `AGYLocator` in `Core_AGYLocator.swift` | `KeelLocator` in `Core_KeelLocator.swift` | Phase 1 (landed) |
-| UpdateService | `repoName = "AGYMonitor"`, `User-Agent: AGYMonitor/3.4.0` | `repoName = "Keel"`, `User-Agent: Keel/1.0.0` | Phase 1 (parser default landed) / Phase 4 (service identity) |
-| App / bundle ID / version | `AGYMonitor` / `com.kuen54.AGYMonitor` / `3.4.0` | `Keel` / `com.kuen54.Keel` / `1.0.0` | Phase 4 |
-| Local signing certificate | `"AGYMonitor Self-Signed"` | `"Keel Self-Signed"` | Phase 4 |
-| Build outputs | `build/AGYMonitor.app` / `dist/AGYMonitor.dmg` | `build/Keel.app` / `dist/Keel.dmg` | Phase 4 |
+| Contract | Keel v1.0 |
+|---|---|
+| Swift Testing | `KeelCore` / `KeelCoreTests` |
+| App locator | `KeelLocator` in `Core_KeelLocator.swift` with scanner primitives in `Core_AGYLocator.swift` |
+| UpdateService | `kuen54/Keel` · `User-Agent: Keel/1.0.0` |
+| App / bundle ID / version | `Keel` / `com.kuen54.Keel` / `1.0.0` |
+| Local signing certificate | `"Keel Self-Signed"` |
+| Build outputs | `build/Keel.app` / `dist/Keel.dmg` |
 
 - **Keel storage** — use `~/Library/Application Support/Keel/` for archives and sync identity, `~/Library/Caches/Keel/` for caches and `~/Library/Mobile Documents/com~apple~CloudDocs/Keel/` for iCloud Drive.
 - **Legacy access** — read `~/Library/Application Support/AGYMonitor/` and `com.kuen54.AGYMonitor` defaults ONLY for optional, one-time, idempotent history/preference import. Never write to, modify or delete anything in legacy AGYMonitor storage. Persist results and import status exclusively in Keel.
@@ -34,7 +34,7 @@ Follow [product design](docs/KEEL_V1_DESIGN_SPEC.md), [implementation phases](do
 
 ## Explicit State Machines (No Shadow Booleans)
 
-All non-trivial UI/lifecycle transitions are modeled as pure core state machines with thin app-layer shells. The table records existing shell ownership. Phase 1 additions are summarized below.
+All non-trivial UI/lifecycle transitions are modeled as pure core state machines with thin app-layer shells. The table records existing shell ownership.
 
 | Domain | Pure Reducer / State | App-Layer Shell |
 |---|---|---|
@@ -43,7 +43,7 @@ All non-trivial UI/lifecycle transitions are modeled as pure core state machines
 | Notch Live Wing alert priority & auto-retract | `Core_Telemetry.swift` (`NotchLiveWingMachine`) | `NotchController.swift`, `NotchView.swift` |
 | Usage scopes, snapshot completeness, month/year nav, refresh queue & archive gates | `Core_UsageState.swift` (`LoadPhase`, `RefreshQueueState`, `RefreshQueueCompletion`, `MonthNavigationState`, `HistoricalMonthLoadGate`, `YearLoadGate`, `ArchiveSweepGate`, `SnapshotFreshnessPolicy`) | `UsageStore.swift`, `UsageArchive.swift`, `Views.swift`, `Views_Time.swift` |
 | Plan quota, auth, 429 cooldown, refresh feedback, fetch generation guard, coalescing & SWR probe | `Core_QuotaState.swift` (`QuotaPhase`, `QuotaCooldownState`, `LiveQuotaHTTPOutcome`, `QuotaStateReducer`, `QuotaFetchGenerationState`, `QuotaFetchGate`, `TokenPresenceProbeState`) | `QuotaService.swift`, `UsageStore.swift`, `Views_Plan.swift` |
-| Brain FSEvents watcher, session monitor lifecycle, cadence, done-unseen, jump gate, menu bar panel, anchor & GPU logo | `Core_MonitorState.swift` (`BrainWatcherLifecycleMachine`, `SessionMonitorLifecycleMachine`, `SessionPollCadence`, `FSEventsThrottleState`, `DoneUnseenState`, `MenuBarAnchorState`, `MenuBarAnchorResolver`, `MenuBarPanelMachine`, `PopoverAnchorSessionMode`, `LogoVisualState`) & `Core_Sessions.swift` (`JumpRequestGate`, `SubagentRecord`, `SessionLogic` incl. `extractPresenceLockId`, `SurfaceConversationSummary`, `mergeConversationSummaryRows`, `parseSubagentRecordJSON`, `isSubagentActivelyGenerating`, `shouldProbeRunningSubagentMeta`, `isOrphanSubagentFresh`) | `AppDelegate.swift`, `SessionMonitor.swift`, `SessionStore.swift`, `SessionJumper.swift`, `AITitleReader.swift`, `Views_Common.swift` (`CoreAnimationLogoView`) |
+| Brain FSEvents watcher, session monitor lifecycle, cadence, done-unseen, jump gate, menu bar panel, anchor & GPU logo | `Core_MonitorState.swift` (`BrainWatcherLifecycleMachine`, `SessionMonitorLifecycleMachine`, `SessionPollCadence`, `FSEventsThrottleState`, `DoneUnseenState`, `MenuBarAnchorState`, `MenuBarAnchorResolver`, `MenuBarPanelMachine`, `PopoverAnchorSessionMode`, `AgentLiveStatusResolver`, `AgentLiveIndicatorState`, `GlyphVisualState`) & `Core_Sessions.swift` (`JumpRequestGate`, `SubagentRecord`, `SessionLogic` incl. `extractPresenceLockId`, `SurfaceConversationSummary`, `mergeConversationSummaryRows`, `parseSubagentRecordJSON`, `isSubagentActivelyGenerating`, `shouldProbeRunningSubagentMeta`, `isOrphanSubagentFresh`) | `AppDelegate.swift`, `SessionMonitor.swift`, `SessionStore.swift`, `SessionJumper.swift`, `AITitleReader.swift`, `Views_Common.swift` and `AgentGlyphMotionView.swift` |
 | Live output TPS EMA tracker, turn duration inference, sparkline throttle & Notch/MenuBar display hysteresis | `Core_LiveTelemetry.swift` (`LiveTPSTracker`, `LiveTPSSnapshot` incl. `activeSubagentCount`, `OutputTokenSample` incl. `durationSeconds`, `ContextWindowCatalog`, `SessionContextSnapshot`) & `Core_Transcript.swift` (`TranscriptParse.scan(..., fileMtime:)`) | `SessionMonitor.swift`, `SessionStore.swift`, `AITitleReader.swift`, `AppDelegate.swift`, `NotchView.swift`, `Views_Session.swift`, `Views_InstrumentSession.swift` |
 | Black Box mission replay index/timeline store & playback transport | `Core_Replay.swift` (`ReplayStoreMachine`, `ReplayPlaybackMachine`, `ReplayIndexPhase`, `ReplayTimelinePhase`, `ReplayPlayPhase`, `ReplayLogic`) | `SessionStore.swift`, `SessionReplayService.swift`, `Views_Session.swift`, `Views_SessionReplay.swift` |
 | Tactile haptics cadence, acoustic engine & trigger, blueprint wallpaper & specimen exporter | `Core_CraftState.swift` (`HapticCadenceMachine`, `AcousticEngineLifecycleMachine`, `AcousticTriggerState`, `BlueprintWallpaperMachine`, `DailyWallpaperGate`, `SpecimenExporterMachine`) | `CraftEngine.swift`, `WallpaperGenerator.swift`, `SpecimenExporter.swift`, `Views_Specimen.swift`, `Views_Menus.swift`, `AppDelegate.swift` |
@@ -56,21 +56,17 @@ All non-trivial UI/lifecycle transitions are modeled as pure core state machines
 
 Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`pollInterval`, `isPointingCursor`, `isChecking`, `displayedTab`, dead `NotchViewModel.anyBusy`, raw `NSCursor.push/pop`, or shared `isLoading`) in app shells when a state-machine transition belongs in `Core_*State.swift`. See `docs/STATE_MACHINES.md` for both the full registry and intentionally stateless/local boundaries.
 
-### Phase 1 core (landed)
+### Source selection, live sessions and import
 
 - **Selection** — `DataSourceSelectionState` in `Core_UsageState.swift` keeps a nonempty active subset of enabled sources. All sources have equal rights. Plan selection stays inside the active subset.
-- **Migration** — `LegacyImportMachine` and `UsageArchiveLogic.mergeLegacyArchive` in `Core_UsageArchive.swift` handle read-only import decisions and idempotent merging by day and source. The Phase 3 shell may seed preferences only when Keel has none.
+- **Migration** — `LegacyImportMachine` and `UsageArchiveLogic.mergeLegacyArchive` in `Core_UsageArchive.swift` handle read-only import decisions and idempotent merging by day and source. `UsageStore` can seed language, theme, display and visual mode once if all four Keel preferences are absent.
 - **Live state** — `AgentLiveStatusResolver`, `AgentLiveIndicatorState` and `GlyphVisualState` in `Core_MonitorState.swift` resolve source activity, relay edges and motion. `CollapsedScopeBadge` in `Core_Telemetry.swift` follows the active subset. Wing alerts include all enabled sources.
 - **Relay pass-through** — `LiveProjection` in `Core_UIState.swift` keeps selected parents with their trees and exposes active selected children of filtered parents with stable keys and parent provenance. `ReplayLogic.filterMissions` in `Core_Replay.swift` matches primary or delegated sources.
-
-### Remaining integration
-
-- **Phase 2 · Rendering** — add the standalone Keel mark and GPU glyph renderer specified below.
-- **Phase 3 · Integration** — wire import and source state into the stores. Apply selection consistently across all five tabs, panel height, menu bar counts and collapsed notch scope. Keep WAIT/ERR alerts visible across all sources.
+- **Rendering** — the expanded header shows `AgentCommandStrip` or `SingleSourceHeader`. Never place the Keel mark beside agent glyphs in that header. The collapsed menu bar and notch use the Keel mark. Keep the active source mask in panel height keys across all five tabs.
 
 ## Single Source of Truth (Anti-Split-Brain Rule)
 
-- **Paths & SQLite URIs**: Use `KeelLocator` for storage, sync, discovery and legacy paths in `Core_KeelLocator.swift`. Its declaration and cache path live alongside `AGYLocator` in `Core_AGYLocator.swift` for the standalone scanner. `AGYLocator` forwards storage calls until Phase 3 and owns agent-specific paths and SQLite URIs.
+- **Paths & SQLite URIs**: Use `KeelLocator` for storage, sync, discovery and legacy paths in `Core_KeelLocator.swift`. Its declaration and cache path live alongside `AGYLocator` in `Core_AGYLocator.swift` for the standalone scanner. `AGYLocator` retains compatibility forwarders for storage calls and owns agent-specific paths and SQLite URIs.
   - Use `subagentsDir`, `candidateAnnotationPaths`, `oauthCredsPaths`, `conversationSummariesDBPaths` and `sqliteReadOnlyURIs`.
   - Keep sync helpers centralized (`syncIdentityPath`, `defaultICloudDriveSyncDir`, `syncRoot`, `syncDevicesDir`, `syncDeviceDir`, `syncDeviceMetaPath`, `syncDeviceShardPath`, `icloudPlaceholderUnderlyingName`). Read legacy inputs only via `legacyAGYMonitorArchiveDir(home:)` and `legacyAGYMonitorDefaultsDomain`.
   - Never hardcode `~/.gemini/...`, `~/.codex/...`, `~/.claude/...`, `subagents/`, `annotations/*.pbtxt`, `oauth_creds.json`, `state.vscdb`, `Mobile Documents`, `com~apple~CloudDocs`, `sync-identity.json`, `devices/` or legacy AGYMonitor archive paths in app files.
@@ -78,15 +74,15 @@ Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`p
 
 ## Cross-Language & Version Lockstep
 
-- **Zero bundled Python in `.app`**: Usage/active-time scanning runs natively in Swift (`Core_NativeScanner.swift` + `NativeUsageScanner.swift` via `mmap`, SWAR UTF-8 pre-filtering, read-only `libsqlite3`, and `scan-cache-v4.bin`). `Sources/UsageScriptClient.swift` and `Resources/analyze_usage.py` are permanently removed. `scripts/check.sh --build` and CI enforce zero `.py` files inside `build/AGYMonitor.app`. In Phase 4 switch the guard and strict codesign check to `build/Keel.app`.
+- **Zero bundled Python in `.app`**: Usage/active-time scanning runs natively in Swift (`Core_NativeScanner.swift` + `NativeUsageScanner.swift` via `mmap`, SWAR UTF-8 pre-filtering, read-only `libsqlite3`, and `scan-cache-v4.bin`). `Sources/UsageScriptClient.swift` and `Resources/analyze_usage.py` are permanently removed. `scripts/check.sh --build` and CI verify that `build/Keel.app` has zero `.py` files and passes strict codesign verification.
 - **Golden Oracle (`Tests/Fixtures/reference_scanner.py`)**: Test-only Python reference scanner used by `Tests/test_native_oracle_parity.py` to verify 100% differential parity (tokens, API-equivalent cost, cache cliffs, top workspaces, DST active time, and diagnostics) against `NativeUsageScanner`. Never bundle it in `.app`.
 - **Model tier order & classification**: `ModelClass.allCases` and `ModelClass.classify(_:)` in `Sources/Core_ModelClass.swift` MUST match `MODEL_CLASSES` and `classify_model(raw)` in `Tests/Fixtures/reference_scanner.py`:
   - Tier order (high → low): `carbon`, `argon`, `neon`, `hydrogen`, `flash`, `claude`, `other`.
   - Classification precedence: `hydrogen` / `flash-worker-agy` → `argon` → `neon` (BEFORE `orchestrator`!) → `carbon` / `orchestrator` / `gemini+pro` / `ultra` → `flash` / `lite` → `claude` / `opus` / `sonnet` / `haiku` → `other`.
-- **Version lockstep**: `Info.plist` (`CFBundleShortVersionString`), `Sources/Core_NativeScanner.swift` (`NativeScannerLogic.version`), `Sources/QuotaService.swift` (`appVersion` fallback), and `Tests/Fixtures/reference_scanner.py` (`__version__`) must stay identical. Change all four together from `3.4.0` to `1.0.0` in Phase 4.
+- **Version lockstep**: `Info.plist` (`CFBundleShortVersionString` and `CFBundleVersion`), `Sources/Core_NativeScanner.swift` (`NativeScannerLogic.version`), `Sources/QuotaService.swift` (`appVersion` fallback), and `Tests/Fixtures/reference_scanner.py` (`__version__`) must stay identical. Keep all four at `1.0.0` and update them together on release.
 - **Archive & scan-cache schemas (`UsageArchiveData.currentSchema`, `NativeScannerLogic.scanCacheFormatVersion`)**: Bump whenever `ModelClass` keys or aggregation/cache semantics change so stale archive shards and `scan-cache-v4.bin` cleanly rebuild.
-- **Brand glyphs & theme parity**: `Sources/AgentSourceGlyph.swift` renders pure-vector monochrome marks for `.antigravity` (delegating to standalone `Sources/AGYLogo.swift`, which must stay dependency-free for `build.sh`), `.codex` (OpenAI 6-petal interlocking Blossom), and `.claudeCode` (radial spark). `Tests/test_agent_source_style.py` verifies glyph raster parity and all 7 Studio Theme presets × Light/Dark/Notch (`AGYTheme.bucketStyleRevision`).
-  - **Phase 2** — add dependency-free standalone `Sources/KeelLogo.swift` (Concept 2A) for the app icon and `Sources/AgentGlyphMotionView.swift` for GPU motion. Extend the same style tests to the Keel mark.
+- **Brand glyphs & theme parity**: `Sources/AgentSourceGlyph.swift` renders pure-vector monochrome marks for `.antigravity` (delegating to `Sources/AGYLogo.swift`), `.codex` (OpenAI 6-petal interlocking Blossom), and `.claudeCode` (radial spark). `Tests/test_agent_source_style.py` verifies glyph raster parity and all 7 Studio Theme presets × Light/Dark/Notch (`AGYTheme.bucketStyleRevision`).
+  - Keep `Sources/KeelLogo.swift` standalone for the icon generator in `build.sh`. Use the same mark on specimen cards and wallpapers. `Sources/AgentGlyphMotionView.swift` renders GPU motion for Keel and the three agents.
 - **Delegation manifest & read-only boundary**: See `docs/DELEGATION_MANIFEST_SPEC.md` and `docs/MULTI_HARNESS_UX_SPEC.md` for `agy2codex` `app-server` v2 fields, sandboxed `stream.jsonl` tailing (`O_NOFOLLOW`, `<= 24 KiB`), and validated read-only `codex://threads/<threadId>` deep links.
 - **Compatibility floors**: macOS 13+ for Swift; macOS system Python 3.9+ for the test-only Golden Oracle `Tests/Fixtures/reference_scanner.py` and `Tests/test_*.py` (`from __future__ import annotations`, no `match`/`case`).
 
@@ -96,6 +92,6 @@ Never add raw parallel booleans (like `preventClose`, `isStarted`+`fsHealthy`+`p
 # Fast daily check (plist + py_compile Golden Oracle & tests + Python unit/parity/oracle tests + swift test)
 bash scripts/check.sh
 
-# Full CI-equivalent check including universal app build, zero-Python bundle guard & strict codesign verify
+# Full CI-equivalent check including universal app and DMG build, zero-Python bundle guard & strict codesign verify
 bash scripts/check.sh --build
 ```

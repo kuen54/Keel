@@ -88,31 +88,28 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
         AgentSource.allCases.filter(enabledSources.contains)
     }
 
+    var scopeSources: [AgentSource] {
+        let effective = orderedEffectiveSources
+        if !effective.isEmpty { return effective }
+        return enabledSources.isEmpty ? [.antigravity] : orderedEnabledSources
+    }
+
     var exportFilenameSlug: String {
-        switch usageFilter {
-        case .all:
-            return enabledSources.count > 1 ? "all" : "agy"
-        case .antigravity:
-            return "agy"
-        case .codex:
-            return "codex"
-        case .claudeCode:
-            return "claude"
-        }
+        let sources = scopeSources
+        if sources.count == enabledSources.count && sources.count > 1 { return "all" }
+        return sources.map { $0.shortLabel.lowercased() }.joined(separator: "-")
     }
 
     func scopeDisplayLabel(_ loc: Localizer) -> String {
-        let effective = orderedEffectiveSources
         if enabledSources.count <= 1 {
-            return AgentSource.antigravity.shortLabel
+            return (orderedEffectiveSources.first ?? orderedEnabledSources.first ?? .antigravity).shortLabel
         }
-        if let single = usageFilter.agentSource {
-            return String(format: loc("specimenScopeOnlyFmt"), single.shortLabel)
+        let sources = scopeSources
+        if sources.count == 1 {
+            return String(format: loc("specimenScopeOnlyFmt"), sources[0].shortLabel)
         }
-        let joined = (effective.isEmpty ? orderedEnabledSources : effective)
-            .map(\.shortLabel)
-            .joined(separator: " · ")
-        return String(format: loc("specimenScopeAllFmt"), joined)
+        let joined = sources.map(\.shortLabel).joined(separator: " · ")
+        return sources.count == enabledSources.count ? String(format: loc("specimenScopeAllFmt"), joined) : joined
     }
 
     /// Anonymous device provenance badge distinguishing actual scoped remote contribution vs sync-enabled local-only vs local-only.
@@ -498,17 +495,17 @@ struct ArchivalSpecimenCardView: View {
     }
 
     private func masthead(compact: Bool) -> some View {
-        let activeSources = snapshot.orderedEffectiveSources.isEmpty ? [AgentSource.antigravity] : snapshot.orderedEffectiveSources
+        let activeSources = snapshot.scopeSources
         let scopeText = snapshot.scopeDisplayLabel(loc).uppercased()
         let deviceTag = snapshot.deviceScopeTag(loc).uppercased()
         let isAnyPartial = snapshot.monthCompleteness == .partial || snapshot.yearCompleteness == .partial
 
         return HStack(spacing: 12) {
             HStack(spacing: 9) {
-                LogoShape().fill(theme.accent).frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
+                KeelLogoShape().fill(theme.accent).frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
-                        monoText("AGYMONITOR // TELEMETRY SPECIMEN", compact ? 9.5 : 10.5, weight: .bold, color: theme.inkPrimary, tracking: 1.4)
+                        monoText("KEEL // TELEMETRY SPECIMEN", compact ? 9.5 : 10.5, weight: .bold, color: theme.inkPrimary, tracking: 1.4)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                         monoText(snapshot.periodLabel, compact ? 9.5 : 10.5, weight: .semibold, color: theme.accent)
@@ -610,7 +607,7 @@ struct ArchivalSpecimenCardView: View {
     }
 
     private func colophonBar(compact: Bool) -> some View {
-        let activeSources = snapshot.orderedEffectiveSources.isEmpty ? [AgentSource.antigravity] : snapshot.orderedEffectiveSources
+        let activeSources = snapshot.scopeSources
         return HStack(spacing: 8) {
             if !snapshot.topModels.isEmpty {
                 HStack(spacing: 7) {
@@ -637,7 +634,7 @@ struct ArchivalSpecimenCardView: View {
                     }
                 }
                 .fixedSize()
-                monoText("\(snapshot.scopeDisplayLabel(loc).uppercased()) · \(snapshot.themePreset.rawValue.uppercased()) · AGYMONITOR",
+                monoText("\(snapshot.scopeDisplayLabel(loc).uppercased()) · \(snapshot.themePreset.rawValue.uppercased()) · KEEL",
                          7.4, weight: .medium, color: theme.inkMuted, tracking: 0.65)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)

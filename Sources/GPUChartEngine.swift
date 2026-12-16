@@ -1510,7 +1510,7 @@ struct CoreAnimationSpinnerView: NSViewRepresentable {
 }
 
 final class CoreAnimationSpinnerNSView: NSView {
-    private static let spinKey = "agy.toolbar.spin"
+    private static let spinKey = "keel.toolbar.spin"
 
     private let iconLayer = CALayer()
     private var appliedSymbol: String = ""

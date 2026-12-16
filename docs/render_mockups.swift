@@ -1,5 +1,4 @@
-// Render real SwiftUI views to PNGs with synthetic data via ImageRenderer —
-// pixel-faithful to the live AGY // TELEMETRY V2 UI. Mock data only.
+// Render Keel SwiftUI views with synthetic data via ImageRenderer.
 import SwiftUI
 import AppKit
 
@@ -30,7 +29,7 @@ func period(_ scale: Double) -> PeriodUsage {
     let msgs = models.reduce(0) { $0 + $1.messages }
     let tk = models.reduce(0) { $0 + $1.totalTokens }
     let workspaces = [
-        WorkspaceUsage(name: "AGYMonitor", cost: cost * 0.62, tokens: Int(Double(tk) * 0.60), sessions: max(1, Int(14 * scale))),
+        WorkspaceUsage(name: "Keel", cost: cost * 0.62, tokens: Int(Double(tk) * 0.60), sessions: max(1, Int(14 * scale))),
         WorkspaceUsage(name: "hyperframes", cost: cost * 0.25, tokens: Int(Double(tk) * 0.26), sessions: max(1, Int(8 * scale))),
         WorkspaceUsage(name: "mia", cost: cost * 0.13, tokens: Int(Double(tk) * 0.14), sessions: max(1, Int(5 * scale))),
     ]
@@ -155,7 +154,7 @@ func sess(_ pid: Int, _ id: String, _ cwd: String, _ status: SessionStatus,
 func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
     let nowDate = Date()
     let nowMs = nowDate.timeIntervalSince1970 * 1000
-    let agym = "/Users/lijiakun/Developer/AGYMonitor"
+    let keelWorkspace = "/Users/lijiakun/Developer/Keel"
     let mia  = "/Users/lijiakun/Developer/mia"
     let hf   = "/Users/lijiakun/Developer/hyperframes"
 
@@ -168,20 +167,20 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
 
     let rawSessions: [SessionInfo] = [
         SessionInfo(
-            pid: 6101, sessionId: parentKey.rawId, cwd: agym, status: .busy,
+            pid: 6101, sessionId: parentKey.rawId, cwd: keelWorkspace, status: .busy,
             waitingFor: nil, startedAt: nowMs - 7_200_000, updatedAt: nowMs - 12_000, statusUpdatedAt: nowMs - 12_000,
             version: "1.6.0", kind: "cli", entrypoint: "cli", isInternal: false, parentSessionId: nil,
             swarmWorkerCount: 2, source: .antigravity,
             liveActivity: "Orchestrating Stage 2 Live & Replay verification"
         ),
         SessionInfo(
-            pid: 6108, sessionId: childKey.rawId, cwd: agym, status: .busy,
+            pid: 6108, sessionId: childKey.rawId, cwd: keelWorkspace, status: .busy,
             waitingFor: nil, startedAt: nowMs - 240_000, updatedAt: nowMs - 4_000, statusUpdatedAt: nowMs - 4_000,
             version: "0.42.0", kind: "codex-exec", entrypoint: "codex", isInternal: false, parentSessionId: nil,
             source: .codex, liveActivity: "Edit Views_InstrumentSession.swift"
         ),
         SessionInfo(
-            pid: 6109, sessionId: drainingKey.rawId, cwd: agym, status: .idle,
+            pid: 6109, sessionId: drainingKey.rawId, cwd: keelWorkspace, status: .idle,
             waitingFor: nil, startedAt: nowMs - 300_000, updatedAt: nowMs - 8_000, statusUpdatedAt: nowMs - 8_000,
             version: "0.42.0", kind: "codex-exec", entrypoint: "codex", isInternal: false, parentSessionId: nil,
             source: .codex, liveActivity: "Completed lint check"
@@ -215,7 +214,7 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             childSource: .codex,
             childThreadId: childKey.rawId,
             childPid: 6108,
-            workDir: agym,
+            workDir: keelWorkspace,
             isWorktree: false,
             title: "Radar beacon hover isolation",
             model: "gpt-5.4",
@@ -234,7 +233,7 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             parentSource: .antigravity,
             childSource: .codex,
             childThreadId: "019cf5a1-cdx-wait-0003",
-            workDir: agym,
+            workDir: keelWorkspace,
             isWorktree: true,
             title: "Confirm synthetic replay badge wording",
             model: "gpt-5.4",
@@ -254,7 +253,7 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             childSource: .codex,
             childThreadId: drainingKey.rawId,
             childPid: 6109,
-            workDir: agym,
+            workDir: keelWorkspace,
             title: "Run Swift parity checks",
             round: 1,
             state: .done,
@@ -291,7 +290,7 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
         revision: 1,
         scannedAt: nowDate.timeIntervalSince1970,
         resolution: resolution,
-        labels: [agym: "AGYMonitor", mia: "mia", hf: "hyperframes"],
+        labels: [keelWorkspace: "Keel", mia: "mia", hf: "hyperframes"],
         targetsByKey: [:],
         titlesByKey: [
             parentKey: "Swarm coordinator: Multi-Harness Stage 2",
@@ -313,12 +312,12 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
 
 @MainActor
 func populateSessions(_ s: UsageStore) {
-    let agym = "/Users/lijiakun/Developer/AGYMonitor"
+    let keelWorkspace = "/Users/lijiakun/Developer/Keel"
     let mia  = "/Users/lijiakun/Developer/mia"
     let hf   = "/Users/lijiakun/Developer/hyperframes"
     s.sessionStore.sessions = [
-        sess(6101, "a1aa0001-0000-0000-0000-000000000001", agym, .busy, swarmWorkerCount: 5, agoSec: 38, entrypoint: "cli"),
-        sess(6102, "a1aa0002-0000-0000-0000-000000000002", agym, .idle, agoSec: 5 * 60, entrypoint: "antigravity-ide",
+        sess(6101, "a1aa0001-0000-0000-0000-000000000001", keelWorkspace, .busy, swarmWorkerCount: 5, agoSec: 38, entrypoint: "cli"),
+        sess(6102, "a1aa0002-0000-0000-0000-000000000002", keelWorkspace, .idle, agoSec: 5 * 60, entrypoint: "antigravity-ide",
              parentSessionId: "a1aa0001-0000-0000-0000-000000000001"),
         sess(6201, "b2bb0001-0000-0000-0000-000000000001", hf,   .waiting,
              waitingFor: "tool confirmation", waitingToolName: "run_command", agoSec: 2 * 60, entrypoint: "cli"),
@@ -327,9 +326,9 @@ func populateSessions(_ s: UsageStore) {
         sess(6301, "c3cc0001-0000-0000-0000-000000000001", mia,  .idle, agoSec: 9 * 60, entrypoint: "cli"),
         sess(6302, "c3cc0002-0000-0000-0000-000000000002", mia,  .idle, agoSec: 2 * 3600, entrypoint: "antigravity-ide"),
     ]
-    s.sessionStore.labels = [agym: "AGYMonitor", mia: "mia", hf: "hyperframes"]
+    s.sessionStore.labels = [keelWorkspace: "Keel", mia: "mia", hf: "hyperframes"]
     s.sessionStore.titles = [
-        "a1aa0001-0000-0000-0000-000000000001": "Swarm coordinator: Deep Telemetry v2.2",
+        "a1aa0001-0000-0000-0000-000000000001": "Swarm coordinator for Keel telemetry",
         "a1aa0002-0000-0000-0000-000000000002": "SQLite WAL immutable fallback",
         "b2bb0001-0000-0000-0000-000000000001": "Launch film keyframe choreography",
         "b2bb0002-0000-0000-0000-000000000002": "Deterministic GSAP seek adapter",
@@ -464,8 +463,8 @@ func populateSessions(_ s: UsageStore) {
     ]
     let replayTL = ReplayTimeline(
         id: "a1aa0001-0000-0000-0000-000000000001",
-        title: "Swarm coordinator: Deep Telemetry v2.2",
-        workspaceLabel: "AGYMonitor",
+        title: "Swarm coordinator for Keel telemetry",
+        workspaceLabel: "Keel",
         topology: .swarm,
         dateLabel: "2026-12-02",
         totalDurationSec: 330,
@@ -563,11 +562,11 @@ func makeStore(
         )
     }
     s.setPreviewMultiSource(
-        state: DataSourceSelectionState(enabledSources: [.antigravity], usageFilter: .all, selectedPlanSource: .antigravity),
+        state: DataSourceSelectionState(enabledSources: [.antigravity], selectedPlanSource: .antigravity),
         currentAttributions: [.today: agyAttr(tPeriod), .week: agyAttr(wPeriod), .month: agyAttr(mPeriod)]
     )
     s.workspaceGitOutcomes = [
-        "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
+        "Keel": WorkspaceGitOutcome(workspaceName: "Keel", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
         "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
         "mia": WorkspaceGitOutcome(workspaceName: "mia", status: .nonGitDirectory),
     ]
@@ -625,33 +624,14 @@ struct DemoPopover: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Bare Header (pixel-identical to PopoverView)
+            // Match the app header without mixing the Keel mark into the command bar.
             HStack(alignment: .center, spacing: 8) {
-                HStack(alignment: .center, spacing: 6) {
-                    DemoAGYLogoShape()
-                        .fill(theme.accent)
-                        .frame(width: 13, height: 13)
-                    Text(loc("title").uppercased())
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .tracking(1.6)
-                        .foregroundColor(theme.inkPrimary)
-                        .lineLimit(1)
-
-                    HStack(spacing: 4) {
-                        Rectangle()
-                            .fill(theme.signalAmber)
-                            .frame(width: 4.5, height: 4.5)
-                            .rotationEffect(.degrees(45))
-                        Text(String(format: loc("waitTagFmt"), 1))
-                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                            .tracking(0.4)
-                            .foregroundColor(theme.signalAmber)
-                            .lineLimit(1)
+                Group {
+                    if store.dataSources.hasMultipleSources {
+                        AgentCommandStrip(store: store, sessionStore: store.sessionStore)
+                    } else if let source = store.dataSources.singleActiveSource {
+                        SingleSourceHeader(source: source, sessionStore: store.sessionStore)
                     }
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 2)
-                    .background(theme.signalAmber.opacity(theme.isDark ? 0.12 : 0.08))
-                    .overlay(Rectangle().strokeBorder(theme.signalAmber.opacity(0.48), lineWidth: 0.75))
                 }
                 .frame(height: 20, alignment: .leading)
 
@@ -819,7 +799,10 @@ struct DemoNotch: View {
     private var menuBar: some View {
         HStack(spacing: 16) {
             Image(systemName: "apple.logo")
-            Text("Antigravity").fontWeight(.semibold)
+            HStack(spacing: 6) {
+                KeelLogoShape().fill(.white).frame(width: 13, height: 13)
+                Text("Keel").fontWeight(.semibold)
+            }
             Spacer()
             Image(systemName: "battery.100")
             Image(systemName: "wifi")
@@ -1096,8 +1079,8 @@ struct RenderApp {
                 if Double(sz.height) > budget || sz.height <= 0 { overflow = true }
             }
             let sampleSessions: [SessionSummaryDigest] = [
-                SessionSummaryDigest(id: "s1", title: "Phase 1 v2.3.0 Cost Audit Loop", workspaceLabel: "AGYMonitor", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true),
-                SessionSummaryDigest(id: "s2", title: "Refactor SQLite step decoder & tests", workspaceLabel: "AGYMonitor", topology: .subagentTree, dominantModel: .carbon, durationSec: 510, costUSD: 38.45, totalTokens: 2_850_000, isPlayable: true),
+                SessionSummaryDigest(id: "s1", title: "Keel v1.0 cost audit", workspaceLabel: "Keel", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true),
+                SessionSummaryDigest(id: "s2", title: "Refactor SQLite step decoder & tests", workspaceLabel: "Keel", topology: .subagentTree, dominantModel: .carbon, durationSec: 510, costUSD: 38.45, totalTokens: 2_850_000, isPlayable: true),
                 SessionSummaryDigest(id: "s3", title: "Fix Topographic ridge edge alignment", workspaceLabel: "hyperframes", topology: .solo, dominantModel: .claude, durationSec: 265, costUSD: 14.80, totalTokens: 1_120_000, isPlayable: true),
             ]
             // 1. Collapsed Cost with 5 workspaces (stress worst-case height <= 820pt)
@@ -1105,7 +1088,7 @@ struct RenderApp {
             fiveWsStore.selectedPeriodScope = .month
             if let base = fiveWsStore.month {
                 let fiveWs = [
-                    WorkspaceUsage(name: "AGYMonitor", cost: 142.80, tokens: 82_000_000, sessions: 14),
+                    WorkspaceUsage(name: "Keel", cost: 142.80, tokens: 82_000_000, sessions: 14),
                     WorkspaceUsage(name: "hyperframes", cost: 48.20, tokens: 26_000_000, sessions: 8),
                     WorkspaceUsage(name: "CCCostMonitor", cost: 32.10, tokens: 18_000_000, sessions: 5),
                     WorkspaceUsage(name: "~", cost: 19.50, tokens: 11_000_000, sessions: 4),
@@ -1116,7 +1099,7 @@ struct RenderApp {
                 fiveWsStore.currentMonthData = updatedMonth
                 fiveWsStore.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: fiveWsStore.today!, week: fiveWsStore.week!, month: updatedMonth, dailyBreakdown: fiveWsStore.dailyBreakdown, time: fiveWsStore.currentTimeData))
                 fiveWsStore.workspaceGitOutcomes = [
-                    "AGYMonitor": WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
+                    "Keel": WorkspaceGitOutcome(workspaceName: "Keel", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
                     "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
                     "CCCostMonitor": WorkspaceGitOutcome(workspaceName: "CCCostMonitor", status: .gitRepo, commitCount: 5, insertions: 310, deletions: 94),
                     "~": WorkspaceGitOutcome(workspaceName: "~", status: .nonGitDirectory),
@@ -1138,7 +1121,7 @@ struct RenderApp {
             // 3. Expanded Workspace Drill-Down + Pruned Archive Notice
             let wsStore = makeStore(tab: .cost)
             wsStore.selectedPeriodScope = .month
-            let wsTarget = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 142.80)
+            let wsTarget = CostDrillDownTarget.workspace(name: "Keel", expectedCostUSD: 142.80)
             wsStore.costDrillDown = CostDrillDownState(phase: .loaded(target: wsTarget, sessions: sampleSessions), generation: 1)
             check("v23-cost-ws-drawer", DemoPopover(store: wsStore, loc: loc, dark: true), budget: mbMax)
 
@@ -1281,7 +1264,7 @@ struct RenderApp {
             ]
             let localMap: [AgentSource: Bool] = [.antigravity: true, .codex: true, .claudeCode: false]
 
-            // 1. Multi-source Cost (ALL filter + external strata GPT Sol/Astra/Opus + 5 workspaces + filter strip)
+            // 1. Multi-source Cost (ALL filter + external strata GPT Sol/Astra/Opus + 5 workspaces + command bar)
             let multiCost = makeStore(tab: .cost)
             multiCost.selectedPeriodScope = .month
             if let base = multiCost.month {
@@ -1291,7 +1274,7 @@ struct RenderApp {
                     m("claude_opus", "Claude Opus", 41.6, 54, 410_000, 38_000, 6_200_000, 120_000),
                 ]
                 let fiveWs = [
-                    WorkspaceUsage(name: "AGYMonitor", cost: 182.80, tokens: 94_000_000, sessions: 19),
+                    WorkspaceUsage(name: "Keel", cost: 182.80, tokens: 94_000_000, sessions: 19),
                     WorkspaceUsage(name: "mia", cost: 64.20, tokens: 38_000_000, sessions: 9),
                     WorkspaceUsage(name: "hyperframes", cost: 48.20, tokens: 26_000_000, sessions: 8),
                     WorkspaceUsage(name: "Yab", cost: 28.40, tokens: 15_000_000, sessions: 4),
@@ -1311,7 +1294,7 @@ struct RenderApp {
                 multiCost.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: multiCost.today!, week: multiCost.week!, month: updated, dailyBreakdown: multiCost.dailyBreakdown, time: multiCost.currentTimeData))
             }
             multiCost.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .antigravity),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
@@ -1322,16 +1305,16 @@ struct RenderApp {
             let multiDrill = makeStore(tab: .cost)
             multiDrill.selectedPeriodScope = .month
             multiDrill.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .antigravity),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
             let mixedSessions: [SessionSummaryDigest] = [
-                SessionSummaryDigest(id: "s1", title: "Phase 3 Multi-Harness Ledger", workspaceLabel: "AGYMonitor", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true, source: .antigravity),
+                SessionSummaryDigest(id: "s1", title: "Keel multi-agent usage", workspaceLabel: "Keel", topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20, totalTokens: 4_200_000, isPlayable: true, source: .antigravity),
                 SessionSummaryDigest(id: "cdx:01a23bb8", title: "Optimize rollout parser & rate_limits", workspaceLabel: "mia", topology: .solo, dominantModel: .other, durationSec: 610, costUSD: 18.40, totalTokens: 22_791_422, isPlayable: true, source: .codex),
                 SessionSummaryDigest(id: "cc:sess-09", title: "Fix Keychain mdat read-only probe", workspaceLabel: "CCCostMonitor", topology: .subagentTree, dominantModel: .claude, durationSec: 320, costUSD: 9.85, totalTokens: 1_450_000, isPlayable: true, source: .claudeCode),
             ]
-            let target = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 142.80)
+            let target = CostDrillDownTarget.workspace(name: "Keel", expectedCostUSD: 142.80)
             multiDrill.costDrillDown = CostDrillDownState(phase: .loaded(target: target, sessions: mixedSessions), generation: 1)
             check("v31-multi-cost-drilldown", DemoPopover(store: multiDrill, loc: loc, dark: true), budget: mbMax)
 
@@ -1344,7 +1327,7 @@ struct RenderApp {
             emptyExt.dailyBreakdown = []
             emptyExt.currentMonthLoadPhase = .loaded(CurrentMonthBundle(today: zero, week: zero, month: zero, dailyBreakdown: [], time: nil))
             emptyExt.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .claudeCode, selectedPlanSource: .claudeCode),
+                state: DataSourceSelectionState(enabledSources: allThree, activeSources: [.claudeCode], selectedPlanSource: .claudeCode),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
@@ -1353,7 +1336,7 @@ struct RenderApp {
             // 4. Multi-source Tokens tab
             let multiTokens = makeStore(tab: .tokens)
             multiTokens.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .antigravity),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
@@ -1363,7 +1346,7 @@ struct RenderApp {
             for planSrc in [AgentSource.antigravity, .codex, .claudeCode] {
                 let ps = makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64)
                 ps.setPreviewMultiSource(
-                    state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: planSrc),
+                    state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: planSrc),
                     hasLocalData: localMap,
                     quotas: multiQuotas
                 )
@@ -1371,7 +1354,7 @@ struct RenderApp {
             }
             let planNoTok = makeStore(tab: .subscription)
             planNoTok.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .claudeCode),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .claudeCode),
                 hasLocalData: localMap,
                 quotas: [.codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none), .claudeCode: .noAccount]
             )
@@ -1381,7 +1364,7 @@ struct RenderApp {
             for (tag, snap) in [("scoped", codexScopedQuota), ("expired", codexExpiredQuota), ("auth-only", codexAuthOnlyQuota)] {
                 let cs = makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64)
                 cs.setPreviewMultiSource(
-                    state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .codex),
+                    state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .codex),
                     hasLocalData: localMap,
                     quotas: [
                         .codex: .ready(snapshot: snap, source: .live, updatedAt: nowTs, notice: .none),
@@ -1394,7 +1377,7 @@ struct RenderApp {
             // 6. Multi-source Notch (Plan + Cost)
             let notchMultiPlan = makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64)
             notchMultiPlan.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .codex),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .codex),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
@@ -1402,7 +1385,7 @@ struct RenderApp {
 
             let notchMultiCost = makeStore(tab: .cost, notch: true)
             notchMultiCost.setPreviewMultiSource(
-                state: DataSourceSelectionState(enabledSources: allThree, usageFilter: .all, selectedPlanSource: .antigravity),
+                state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .antigravity),
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )

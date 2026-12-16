@@ -3,7 +3,7 @@ import Foundation
 import SQLite3
 
 /// App version, single-sourced from Info.plist (CFBundleShortVersionString).
-let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "3.4.0"
+let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 
 typealias QuotaError = CoreQuotaError
 
@@ -398,8 +398,8 @@ final class SubscriptionQuotaService {
     // Registered under the same lock as the authorization epoch, isolated from Claude's HTTP tasks.
     private var agyRequests: [UUID: URLSessionDataTask] = [:]
     private let lock = NSLock()
-    private let workQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.work", qos: .utility)
-    private let probeQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.probe", qos: .utility, attributes: .concurrent)
+    private let workQueue = DispatchQueue(label: "com.kuen54.Keel.quota.work", qos: .utility)
+    private let probeQueue = DispatchQueue(label: "com.kuen54.Keel.quota.probe", qos: .utility, attributes: .concurrent)
     private var activeCompletionsBySource: [AgentSource: [UInt64: [(QuotaFetchResult) -> Void]]] = [:]
     private var queuedForcedCompletionsBySource: [AgentSource: [UInt64: [(QuotaFetchResult) -> Void]]] = [:]
     private var tokenPresence = TokenPresenceProbeState(ttl: 60)
@@ -719,7 +719,7 @@ final class SubscriptionQuotaService {
             req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
             req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("AGYMonitor/\(appVersion)", forHTTPHeaderField: "User-Agent")
+            req.setValue("Keel/\(appVersion)", forHTTPHeaderField: "User-Agent")
 
             guard self.isEpochCurrent(epoch, for: .claudeCode) else { return }
             Self.ephemeralSession.dataTask(with: req) { [weak self] data, resp, _ in

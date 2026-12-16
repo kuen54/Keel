@@ -1277,9 +1277,9 @@ struct BugPropsSessionsAndSecurity {
             trials: 200,
             generate: { rng -> String in rng.nextSafeId(lengthRange: 3...12) }
         ) { suffix in
-            let dir = "/Users/test/Library/Application Support/AGYMonitor/wallpapers"
-            let validFile = "\(dir)/agy-blueprint-\(suffix).png"
-            let siblingDirFile = "\(dir)-\(suffix)/agy-blueprint-1.png"
+            let dir = "/Users/test/Library/Application Support/Keel/wallpapers"
+            let validFile = "\(dir)/keel-blueprint-\(suffix).png"
+            let siblingDirFile = "\(dir)-\(suffix)/keel-blueprint-1.png"
             let nonPrefixFile = "\(dir)/user-\(suffix).png"
             guard BlueprintWallpaperPath.isManagedPath(validFile, directoryPath: dir),
                   !BlueprintWallpaperPath.isManagedPath(siblingDirFile, directoryPath: dir),

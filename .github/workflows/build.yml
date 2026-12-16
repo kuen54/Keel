@@ -22,7 +22,7 @@ jobs:
             python3 -m unittest discover -s Tests -p "test_*.py"
           fi
 
-      - name: Run core unit tests (swift test)
+      - name: Run KeelCore unit tests (swift test)
         run: |
           # Tests use swift-testing (import Testing), which needs a Swift 6
           # toolchain. Prefer the newest installed Xcode 16+ on the runner.
@@ -38,12 +38,12 @@ jobs:
 
       - name: Verify zero-Python app bundle & code signature
         run: |
-          [ -z "$(find build/AGYMonitor.app -name '*.py')" ]
-          codesign --verify --deep --strict build/AGYMonitor.app
+          [ -z "$(find build/Keel.app -name '*.py')" ]
+          codesign --verify --deep --strict build/Keel.app
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AGYMonitor-dmg
-          path: dist/AGYMonitor.dmg
+          name: Keel-dmg
+          path: dist/Keel.dmg
           if-no-files-found: error

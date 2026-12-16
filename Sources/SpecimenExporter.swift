@@ -229,7 +229,7 @@ final class SpecimenExporterModel: ObservableObject {
             dispatch(.saveCompleted(succeeded: false))
             return
         }
-        let suggestedFilename = String(format: "AGY-Specimen-%04d-%02d-%@.png", snapshot.year, snapshot.month, snapshot.exportFilenameSlug)
+        let suggestedFilename = String(format: "Keel-Specimen-%04d-%02d-%@.png", snapshot.year, snapshot.month, snapshot.exportFilenameSlug)
         PointingCursorCoordinator.shared.setPointing(false, token: "specimen-save")
 
         let pngData = rendered.pngData
@@ -434,7 +434,7 @@ private struct SpecimenExporterHostView: View {
             HStack(spacing: 10) {
                 Spacer().frame(width: 62)
                 HStack(spacing: 6) {
-                    LogoShape().fill(theme.accent).frame(width: 11, height: 11)
+                    KeelLogoShape().fill(theme.accent).frame(width: 11, height: 11)
                     mono(loc("specimenWindowTitle"), size: 10, weight: .semibold, tracking: 1.3, color: theme.inkPrimary)
                 }
                 Spacer(minLength: 8)

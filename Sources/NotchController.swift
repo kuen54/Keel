@@ -461,7 +461,7 @@ final class NotchController: NSObject {
             if activePanelActivity == nil {
                 activePanelActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                    reason: "AGYMonitor Notch panel active"
+                    reason: "Keel Notch panel active"
                 )
             }
         } else {

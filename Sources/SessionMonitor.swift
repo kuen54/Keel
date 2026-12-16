@@ -45,7 +45,7 @@ final class SessionMonitor {
 
     private let onChange: (SessionScan) -> Void
     private let homeDir: String, envDataDir: String?
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.sessions", qos: .utility)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.sessions", qos: .utility)
 
     private struct SourceAuthSnapshot: Equatable {
         var enabledSources: Set<AgentSource>
@@ -351,7 +351,7 @@ final class SessionMonitor {
     private func startFSWatcher(dirs explicitDirs: [String]? = nil) {
         let now = Date(), dirs = explicitDirs ?? existingWatchCandidateDirs()
         let ok = fsWatcher.start(paths: dirs, latency: 0.3, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot), queue: queue) { [weak self] in self?.dispatchLifecycle(.fsEventReceived) }
-        if !ok && !dirs.isEmpty { NSLog("AGYMonitor: session FSEventStreamStart failed; poll-only") }
+        if !ok && !dirs.isEmpty { NSLog("Keel: session FSEventStreamStart failed; poll-only") }
         dispatchLifecycle(.fsWatcherAttempted(healthy: ok, watchedDirs: dirs, at: now))
     }
 

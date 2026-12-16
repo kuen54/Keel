@@ -4571,10 +4571,10 @@ struct FormalAlgorithmicProofTests {
             #expect(AGYLocator.candidateConversationDBPaths(home: "/Users/test", conversationId: bad).isEmpty)
         }
         // BlueprintWallpaperPath strictly rejects sibling-prefix & traversal escapes
-        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir2/agy-blueprint-1.png", directoryPath: "/tmp/dir"))
-        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir/sub/agy-blueprint-1.png", directoryPath: "/tmp/dir"))
-        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir/../other/agy-blueprint-1.png", directoryPath: "/tmp/dir"))
-        #expect(BlueprintWallpaperPath.isManagedPath("/tmp/dir/agy-blueprint-2026.png", directoryPath: "/tmp/dir"))
+        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir2/keel-blueprint-1.png", directoryPath: "/tmp/dir"))
+        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir/sub/keel-blueprint-1.png", directoryPath: "/tmp/dir"))
+        #expect(!BlueprintWallpaperPath.isManagedPath("/tmp/dir/../other/keel-blueprint-1.png", directoryPath: "/tmp/dir"))
+        #expect(BlueprintWallpaperPath.isManagedPath("/tmp/dir/keel-blueprint-2026.png", directoryPath: "/tmp/dir"))
 
         // UpdateReleaseParser URL security allowlist
         let evilURLs = [

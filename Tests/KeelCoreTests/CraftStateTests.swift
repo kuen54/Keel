@@ -231,21 +231,21 @@ struct CraftStateTests {
 
     @Test("BlueprintWallpaperPath enforces strict trailing slash boundary and filename prefix")
     func blueprintWallpaperPathBoundary() {
-        let dir = "/Users/test/Library/Application Support/AGYMonitor/wallpapers"
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/agy-blueprint-2026-11-22-darkMonolith.png", directoryPath: dir) == true)
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/agy-blueprint-2026-11-22-darkMonolith.png", directoryPath: dir + "/") == true)
+        let dir = "/Users/test/Library/Application Support/Keel/wallpapers"
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/keel-blueprint-2026-11-22-darkMonolith.png", directoryPath: dir) == true)
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/keel-blueprint-2026-11-22-darkMonolith.png", directoryPath: dir + "/") == true)
 
         // Sibling directory with matching prefix MUST be rejected
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)-backup/agy-blueprint-2026-11-22.png", directoryPath: dir) == false)
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)-backup/keel-blueprint-2026-11-22.png", directoryPath: dir) == false)
         // Non-blueprint file inside managed dir rejected
         #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/my-photo.png", directoryPath: dir) == false)
         // Nested subdirectory rejected
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/sub/agy-blueprint-2026-11-22.png", directoryPath: dir) == false)
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/sub/keel-blueprint-2026-11-22.png", directoryPath: dir) == false)
         // Parent traversal rejected
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/../wallpapers-backup/agy-blueprint-2026-11-22.png", directoryPath: dir) == false)
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/../wallpapers-backup/keel-blueprint-2026-11-22.png", directoryPath: dir) == false)
         // Empty inputs rejected
         #expect(BlueprintWallpaperPath.isManagedPath("", directoryPath: dir) == false)
-        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/agy-blueprint-a.png", directoryPath: "") == false)
+        #expect(BlueprintWallpaperPath.isManagedPath("\(dir)/keel-blueprint-a.png", directoryPath: "") == false)
     }
 
     @Test("BlueprintWallpaperMachine handles manual apply without cache, backoff, and restore cleanup")

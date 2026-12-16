@@ -341,7 +341,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if activePanelActivity == nil {
                 activePanelActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                    reason: "AGYMonitor MenuBar panel active"
+                    reason: "Keel MenuBar panel active"
                 )
             }
         } else if panelState.phase == .closed {
@@ -540,7 +540,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let ok = fsWatcher.start(paths: paths, latency: 5.0, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagNone), queue: .main) { [weak self] in
                     self?.dispatchBrainWatcher(.fsEventReceived(now: Date()))
                 }
-                if !ok && !paths.isEmpty { NSLog("AGYMonitor: FSEventStreamStart failed; falling back to timer-only refresh") }
+                if !ok && !paths.isEmpty { NSLog("Keel: FSEventStreamStart failed; falling back to timer-only refresh") }
                 dispatchBrainWatcher(.fsWatcherResult(watchedPaths: ok ? paths : [], at: Date()))
             case .stopFSWatcher: fsWatcher.stop()
             case .scheduleDebounce(let gen, let delay):

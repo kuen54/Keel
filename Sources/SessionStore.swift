@@ -998,7 +998,7 @@ final class SessionStore: ObservableObject {
 
 /// One cache per drawer. Only the serial queue accesses cached file metadata and entries.
 private final class DelegationTailReader: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.delegation-tail", qos: .utility)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.delegation-tail", qos: .utility)
     private struct Stamp: Equatable {
         let key: DelegationKey
         let device: dev_t

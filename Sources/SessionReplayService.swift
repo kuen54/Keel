@@ -64,7 +64,7 @@ final class SessionReplayService {
 
     private let homeDir: String, envDataDir: String?
     private let external: ExternalUsageScanner
-    private let queue = DispatchQueue(label: "com.kuen54.AGYMonitor.replay", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.kuen54.Keel.replay", qos: .userInitiated)
     private let authBox = SourceAuthBox()
     /// Optional diagnostic/test hook invoked right after AGY indexing/manifest reads and before external discovery (nil in production).
     var onAfterAGYPhaseBeforeExternal: (() -> Void)?

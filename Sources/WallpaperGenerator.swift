@@ -64,7 +64,7 @@ enum WallpaperGenerator {
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         let msRaw = (Date().timeIntervalSince1970 * 1000.0).rounded()
         let ms: Int64 = msRaw.isFinite ? Int64(min(max(0.0, msRaw), Double(Int64.max / 2))) : 0
-        let fileURL = dirURL.appendingPathComponent("agy-blueprint-\(effectiveKey)-\(style.rawValue)-\(ms)-\(UUID().uuidString.prefix(8).lowercased()).png")
+        let fileURL = dirURL.appendingPathComponent("keel-blueprint-\(effectiveKey)-\(style.rawValue)-\(ms)-\(UUID().uuidString.prefix(8).lowercased()).png")
         guard (try? (pngData as Data).write(to: fileURL, options: .atomic)) != nil else { return nil }
         pruneOldWallpapers(in: dirURL, keepingURL: fileURL)
         return fileURL
@@ -105,24 +105,6 @@ enum WallpaperGenerator {
     private typealias RGB = (r: CGFloat, g: CGFloat, b: CGFloat)
     private static func hex(_ v: Int) -> RGB { (CGFloat((v >> 16) & 0xFF) / 255.0, CGFloat((v >> 8) & 0xFF) / 255.0, CGFloat(v & 0xFF) / 255.0) }
     private static func cgColor(_ cs: CGColorSpace, _ rgb: RGB, _ a: CGFloat) -> CGColor { CGColor(colorSpace: cs, components: [rgb.r, rgb.g, rgb.b, a])! }
-
-    private static func agyLogoCGPath(in rect: CGRect) -> CGPath {
-        let box = AGYLogo.normalizedBox
-        guard box.width > 0, box.height > 0, rect.width > 0, rect.height > 0 else { return CGMutablePath() }
-        let s = min(rect.width / box.width, rect.height / box.height)
-        let ox = rect.minX + (rect.width - box.width * s) * 0.5, oy = rect.minY + (rect.height - box.height * s) * 0.5
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + (x - box.minX) * s, y: oy + (box.maxY - y) * s) }
-        let path = CGMutablePath()
-        for cmd in AGYLogo.commands {
-            switch cmd {
-            case let .move(x, y): path.move(to: pt(x, y))
-            case let .line(x, y): path.addLine(to: pt(x, y))
-            case let .curve(x, y, c1x, c1y, c2x, c2y): path.addCurve(to: pt(x, y), control1: pt(c1x, c1y), control2: pt(c2x, c2y))
-            case .close: path.closeSubpath()
-            }
-        }
-        return path
-    }
 
     private static func renderWallpaperCGImage(
         width: Int, height: Int, field: ContourFieldResult,
@@ -278,8 +260,8 @@ enum WallpaperGenerator {
             }
         }
 
-        // 6. Archival bottom-right stamp & AGY logo
-        let stamp = String(format: "AGY // %04d TOPOGRAPHY · DAY %03d · %d HRS", year, dayOfYear, totalHours)
+        // 6. Archival bottom-right stamp & Keel logo
+        let stamp = String(format: "KEEL // %04d TOPOGRAPHY · DAY %03d · %d HRS", year, dayOfYear, totalHours)
         let fontSize = max(12.0, 14.5 * scale)
         let font = CTFontCreateUIFontForLanguage(.userFixedPitch, fontSize, nil) ?? CTFontCreateWithName("Menlo-Regular" as CFString, fontSize, nil)
         let attrs: [CFString: Any] = [
@@ -298,9 +280,7 @@ enum WallpaperGenerator {
             CTLineDraw(line, ctx)
             let logoSize = fontSize * 1.15
             let logoRect = CGRect(x: textX - logoSize - 10.0 * scale, y: marginB + (asc + desc - logoSize) * 0.5, width: logoSize, height: logoSize)
-            ctx.setFillColor(cgColor(cs, peak, dark ? 0.72 : 0.68))
-            ctx.addPath(agyLogoCGPath(in: logoRect))
-            ctx.fillPath()
+            KeelLogo.draw(in: ctx, rect: logoRect, color: cgColor(cs, peak, dark ? 0.72 : 0.68), flippedForCoreAnimation: true)
             stroke(cgColor(cs, dark ? (0.58, 0.63, 0.74) : (0.34, 0.37, 0.44), dark ? 0.42 : 0.45), width: max(1.0, scale)) {
                 addLine(CGPoint(x: logoRect.minX, y: marginB - 7.0 * scale), CGPoint(x: w - marginR, y: marginB - 7.0 * scale))
             }

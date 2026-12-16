@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>AGY Monitor</string>
+	<string>Keel</string>
 	<key>CFBundleExecutable</key>
-	<string>AGYMonitor</string>
+	<string>Keel</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.kuen54.AGYMonitor</string>
+	<string>com.kuen54.Keel</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>en</string>
@@ -18,13 +18,13 @@
 		<string>ja</string>
 	</array>
 	<key>CFBundleName</key>
-	<string>AGYMonitor</string>
+	<string>Keel</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.4.0</string>
+	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>3.4.0</string>
+	<string>1.0.0</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
@@ -32,10 +32,10 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>AGYMonitor uses Automation to focus the terminal or Antigravity window hosting a live session when you click it.</string>
+	<string>Keel uses Automation to focus the terminal, IDE, or agent window hosting a live session when you click it.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2025–2026 AGYMonitor Contributors. Apache License 2.0.</string>
+	<string>Copyright © 2025–2026 Keel Contributors. Apache License 2.0.</string>
 </dict>
 </plist>

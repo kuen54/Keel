@@ -3373,7 +3373,7 @@ final class NativeUsageScanner: @unchecked Sendable {
         config.timeoutIntervalForResource = 5
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.httpAdditionalHeaders = ["User-Agent": "AGYMonitor/\(appVersion)"]
+        config.httpAdditionalHeaders = ["User-Agent": "Keel/\(appVersion)"]
 
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
