@@ -600,6 +600,13 @@ final class NotchController: NSObject {
             // P0-08: Dismiss ONLY if this exact presentation is still active; only switch/reveal if ownership & round still match!
             applyWingEvent(.dismissedExactPresentation(presentation))
             if store.sessionStore.requestRevealDelegation(ownerSessionKey: ownerKey, delegationKey: delegationKey) {
+                if !store.dataSources.isActive(ownerKey.source) && !store.dataSources.isActive(delegationKey.childSource) {
+                    if store.dataSources.isEnabled(delegationKey.childSource) {
+                        store.toggleActiveSource(delegationKey.childSource)
+                    } else if store.dataSources.isEnabled(ownerKey.source) {
+                        store.toggleActiveSource(ownerKey.source)
+                    }
+                }
                 store.selectedTab = .session
                 dispatch(inst, event: .explicitReveal)
             }

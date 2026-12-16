@@ -1492,6 +1492,10 @@ class UsageStore: ObservableObject {
     }
 
     private static func seedLegacyPreferencesIfNeeded(in defaults: UserDefaults) {
+        let seededKey = "legacyPreferencesSeeded"
+        guard !defaults.bool(forKey: seededKey) else { return }
+        defer { defaults.set(true, forKey: seededKey) }
+
         let keys = ["appLanguage", "themePreset", "displayMode", "visualMode"]
         guard keys.allSatisfy({ defaults.object(forKey: $0) == nil }),
               let legacy = UserDefaults(suiteName: KeelLocator.legacyAGYMonitorDefaultsDomain) else { return }
@@ -6206,10 +6210,10 @@ class UsageStore: ObservableObject {
                     .appendingPathComponent("conversation_metadata.json")
                 guard addStat(metaJSON, 8) else { return nil }
             }
-            let pricingPath = (KeelLocator.cacheDir(home: home) as NSString)
-                .appendingPathComponent(NativeUsageScanner.pricingCacheFileName)
-            guard addStat(pricingPath, 9) else { return nil }
         }
+        let pricingPath = (KeelLocator.cacheDir(home: home) as NSString)
+            .appendingPathComponent(NativeUsageScanner.pricingCacheFileName)
+        guard addStat(pricingPath, 9) else { return nil }
         var extFPs: [String] = []
         for src in enabledSources where src != .antigravity {
             // Re-verify per-source authorization RIGHT BEFORE and THROUGHOUT touching any external directory (S1 + P0-A)!

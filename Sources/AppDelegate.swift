@@ -726,17 +726,19 @@ struct MenuBarContentView: View {
 
     var body: some View {
         let brand = colorScheme == .dark ? Color(red: 0x4F / 255.0, green: 0x7C / 255.0, blue: 1.0) : Color(red: 0x26 / 255.0, green: 0x48 / 255.0, blue: 1.0)
+        let status = sessionStore.keelLiveStatus
+        let theme = AGYTheme(preset: model.preset, colorScheme: colorScheme)
         HStack(spacing: 5) {
-            AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
-                                 dot: sessionStore.keelLiveStatus.keelDot, isActive: true,
+            AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
+                                 dot: status.keelDot, isActive: true,
                                  size: 15, color: brand, glowColor: brand, dotSize: 5, isVisible: model.isVisible)
             HStack(spacing: 0) {
                 CollapsedScopeBadgeView(badge: model.scopeBadge)
                 Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                    .foregroundColor(sessionStore.keelLiveStatus.anyWaiting ? .agyStatusWaiting : .primary).fixedSize()
+                    .foregroundColor(status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)).fixedSize()
             }
         }
-        .environment(\.agyTheme, AGYTheme(preset: model.preset, colorScheme: colorScheme))
+        .environment(\.agyTheme, theme)
         .environment(\.telemetryReduceMotion, reduceMotion)
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)) { _ in
             reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
