@@ -1065,9 +1065,11 @@ public enum CollapsedScopeBadge: Equatable, Hashable, Sendable {
     case fraction(selected: Int, total: Int)
 
     public static func resolve(activeSources: Set<AgentSource>, enabledSources: Set<AgentSource>,
-                               maxInlineIcons: Int = 2) -> Self {
+                               maxInlineIcons: Int = 2, sourcesWithData: Set<AgentSource>? = nil) -> Self {
         let effective = activeSources.intersection(enabledSources)
         guard enabledSources.count > 1, !effective.isEmpty, effective != enabledSources else { return .none }
+        if let dataSources = sourcesWithData?.intersection(enabledSources),
+           !dataSources.isEmpty, effective.isSuperset(of: dataSources) { return .none }
         let ordered = AgentSource.allCases.filter(effective.contains)
         if maxInlineIcons > 0 && ordered.count <= maxInlineIcons { return .icons(ordered) }
         return .fraction(selected: ordered.count, total: enabledSources.count)

@@ -1356,12 +1356,13 @@ public enum PanelHeightBudget {
 
     public static func maxContentHeight(hostAvailableHeight: Double, isNotch: Bool, notchClosedHeight: Double = 0, hasUpdateBanner: Bool = false) -> Double {
         let safeHost = (hostAvailableHeight.isFinite && hostAvailableHeight > 0) ? hostAvailableHeight : 900.0
-        let chrome = 132.0 + (hasUpdateBanner ? 36.0 : 0.0)
+        let nonHeaderChrome = 94.0 + (hasUpdateBanner ? 36.0 : 0.0)
         if isNotch {
-            let notchTop = max(8.0, ((notchClosedHeight.isFinite && notchClosedHeight > 0) ? notchClosedHeight : 0) - 5.0)
-            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - (notchTop + 14.0 + chrome)))
+            let rowHeight = max(28.0, notchClosedHeight.isFinite ? notchClosedHeight : 0)
+            let chrome = rowHeight + 4.0 + 14.0 + nonHeaderChrome
+            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - chrome))
         }
-        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - chrome))
+        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - (38.0 + nonHeaderChrome)))
     }
 }
 

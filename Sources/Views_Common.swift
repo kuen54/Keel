@@ -131,6 +131,8 @@ struct LogoShape: Shape {
 struct AgentCommandStrip: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var sessionStore: SessionStore
+    var iconSize: CGFloat = 13.5
+    var bridgeWidth: CGFloat = 10
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var isStaticRender
@@ -149,8 +151,7 @@ struct AgentCommandStrip: View {
                 let ink = selected ? theme.inkPrimary : (hovered == source ? theme.inkSecondary : theme.inkMuted.opacity(0.42))
                 let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, statusLabel(status, summary: summary))
                 AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
-                                     isActive: selected, size: 13.5, color: ink,
-                                     glowColor: selected ? theme.accent : theme.inkMuted, dotSize: 4.5)
+                                     isActive: selected, size: iconSize, color: ink, dotSize: 4.5)
                     .frame(height: 20)
                     .modifier(TelemetryStaticSafeActionModifier(
                         isStaticRender: isStaticRender, cursorToken: "source-\(source.rawValue)", enabled: true,
@@ -203,7 +204,7 @@ struct AgentCommandStrip: View {
             let help = String(format: loc(count == 1 ? "relayHelpOneFmt" : "relayHelpFmt"),
                               edge.from.shortLabel, edge.to.displayName, count)
             RelayMicroBridgeView(forward: edge.from == left)
-                .frame(width: 10, height: 20)
+                .frame(width: bridgeWidth, height: 20)
                 .modifier(TelemetryStaticSafeActionModifier(
                     isStaticRender: isStaticRender, cursorToken: "relay-\(edge.from.rawValue)-\(edge.to.rawValue)",
                     enabled: true, helpText: help, a11yLabel: help, isSelected: false,
@@ -217,7 +218,7 @@ struct AgentCommandStrip: View {
                         store.sessionStore.requestRevealRelayEdge(edge)
                     }))
         } else {
-            Color.clear.frame(width: 10)
+            Color.clear.frame(width: bridgeWidth)
         }
     }
 }

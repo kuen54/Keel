@@ -498,6 +498,7 @@ struct UsageSourceSplitFootnote: View {
 /// Selects the honest API-equivalent rate footnote strictly from `effectiveUsageSources`.
 /// Never mentions Codex/OpenAI rates when viewing AGY-only or Claude-only filters.
 func costRateFootnoteKey(for effectiveSources: Set<AgentSource>) -> String {
+    if effectiveSources == [.codex] { return "costApiEquivCodexOnlyNote" }
     let hasAGY = effectiveSources.contains(.antigravity)
     let hasCodex = effectiveSources.contains(.codex)
     let hasClaude = effectiveSources.contains(.claudeCode)

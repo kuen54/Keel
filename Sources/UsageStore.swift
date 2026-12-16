@@ -1321,6 +1321,73 @@ class UsageStore: ObservableObject {
         }
     }
 
+    struct CollapsedUsageSources: Equatable {
+        var month = Set<AgentSource>()
+        var today = Set<AgentSource>()
+        var time = Set<AgentSource>()
+
+        mutating func include(_ days: [DailyUsage], from source: AgentSource, todayKey: String) {
+            for day in days where day.cost > 0 || day.totalTokens > 0 {
+                month.insert(source)
+                if day.dateString == todayKey { today.insert(source) }
+            }
+        }
+    }
+
+    // Publish independently of the active totals: an excluded source can gain
+    // data without changing any of the values currently shown in the panel.
+    @Published private(set) var collapsedUsageSources: CollapsedUsageSources?
+
+    private var badgeUsage: CollapsedUsageSources {
+        if let collapsedUsageSources { return collapsedUsageSources }
+        let cal = currentCalendarIdentity()
+        var sources = CollapsedUsageSources()
+        for src in dataSources.enabledSources {
+            if archiveHistoryLocally {
+                let overlay = archive.readOverlay(sources: [src], yearMonth: cal.yearMonthKey)
+                sources.include(overlay.daily, from: src, todayKey: cal.localDayKey)
+                if (overlay.timeDays[cal.localDayKey]?.totalSeconds ?? 0) > 0 { sources.time.insert(src) }
+            }
+            if sourceHasLocalData[src] == true { sources.month.insert(src) }
+        }
+        return sources
+    }
+
+    static func liveBadgeSources(_ resolution: DelegationResolution) -> Set<AgentSource> {
+        var sources = Set(SessionLogic.topLevelSessions(resolution.sessions).map(\.source))
+        for item in resolution.itemByKey.values where item.state.isActive || item.isRunningOrStalled {
+            sources.insert(item.childSource)
+        }
+        return sources
+    }
+
+    var collapsedBadgeSourcesWithData: Set<AgentSource> {
+        let enabled = dataSources.enabledSources
+        var live: Set<AgentSource> {
+            var sources = Self.liveBadgeSources(sessionStore.liveSnapshot.resolution)
+            for (src, status) in sessionStore.sourceLiveStatuses where status.isBusy || status.isWaiting || status.hasError {
+                sources.insert(src)
+            }
+            return sources.intersection(enabled)
+        }
+        var quota: Set<AgentSource> {
+            enabled.filter { effectiveQuotaPhase(for: $0).snapshot != nil }
+        }
+        switch menuBarMetric {
+        case .followTab:
+            switch selectedTab {
+            case .cost, .tokens: return badgeUsage.month
+            case .time: return badgeUsage.time
+            case .session: return live
+            case .subscription: return quota
+            }
+        case .todayCost: return badgeUsage.today
+        case .liveSessions: return live
+        case .quota5h: return quota
+        case .costAndQuota: return badgeUsage.today.union(quota)
+        }
+    }
+
     var canDisplayMenuBarValue: Bool {
         canDisplayMenuBarValue(hasPreviouslyPublished: false)
     }
@@ -1851,6 +1918,7 @@ class UsageStore: ObservableObject {
     private func dropCurrentDisplayedState(to phase: LoadPhase<CurrentMonthBundle> = .loading(cached: nil)) {
         currentMonthNeighborWeekFallback = nil
         assign(\.currentMonthResult, nil)
+        assign(\.collapsedUsageSources, nil)
         assign(\.currentMonthAttributions, [:])
         assign(\.currentDailyModelSources, [:])
         assign(\.currentTimeHasMergedOverlaps, false)
@@ -4660,9 +4728,70 @@ class UsageStore: ObservableObject {
         var failedMonth = Set<AgentSource>()
         var failedTimeRangesBySource: [AgentSource: [DateRangeSpan]] = [:]
 
-        for src in usageSources {
+        var badgeSources = CollapsedUsageSources()
+        for src in dataSources.orderedEnabledSources {
+            let selected = usageSources.contains(src)
             let localOpt = batch.bySource[src]
             let srcMainFailed = batch.failedSources.contains(src)
+            let remoteMonthDays = includeRemote
+                ? MultiDeviceArchiveLogic.remoteDailyBreakdown(remoteDevices: remoteDevices, yearMonth: ym, sources: [src], excludingDeviceIds: excluded)
+                : []
+
+            badgeSources.include(remoteMonthDays, from: src, todayKey: todayKey)
+            if let localOpt {
+                if localOpt.month.cost > 0 || localOpt.month.totalTokens > 0 { badgeSources.month.insert(src) }
+                if localOpt.today.cost > 0 || localOpt.today.totalTokens > 0 { badgeSources.today.insert(src) }
+            } else {
+                if archiveHistoryLocally {
+                    let overlay = archive.readOverlay(sources: [src], yearMonth: ym)
+                    badgeSources.include(overlay.daily, from: src, todayKey: todayKey)
+                }
+                if !batch.scanCompleted && sourceHasLocalData[src] == true { badgeSources.month.insert(src) }
+            }
+
+            // Unified timezone-aware per-(source, localDevice, dayKey) scan-vs-archive selection matching Year identically (M3 + P0-01 + P0-06 + M2)!
+            let archSpanTime: [String: ArchivedDayTimeEntry]? = archiveHistoryLocally
+                ? archive.readTimeDaysDetailedPadded(source: src, startDayKey: timeSpanStart, endDayKey: timeSpanEnd)
+                : nil
+            let partialDayKeysForSrc = Self.expandDateRangeSpans(localOpt?.failedDateRanges ?? [])
+            let localSelectedTime = ExternalParsersLogic.selectAuthoritativeLocalTimeDaysDetailed(
+                scanned: localOpt?.time?.days,
+                archived: archSpanTime,
+                currentTimeZoneId: cal.timeZoneId,
+                scanStatus: localOpt?.monthStatus ?? (srcMainFailed ? .failed : .complete),
+                partialDayKeys: partialDayKeysForSrc,
+                dayFilter: { key in
+                    key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
+                }
+            )
+            if (localSelectedTime.days[todayKey]?.totalSeconds ?? 0) > 0 { badgeSources.time.insert(src) }
+            if selected { localEstimatedDayKeys.formUnion(localSelectedTime.estimatedDayKeys) }
+            if selected && !localSelectedTime.days.isEmpty {
+                hasAnyLocalTime = true
+                timeContributions.append(localSelectedTime.days)
+            }
+            if includeRemote {
+                let remoteTime = remoteTimeDayMaps(
+                    remoteDevices: remoteDevices,
+                    source: src,
+                    excludingDeviceIds: excluded,
+                    targetTimeZoneId: cal.timeZoneId,
+                    targetMonthPrefix: monthPrefix,
+                    dayFilter: { key in
+                        localSelectedTime.days[key] != nil || key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
+                    }
+                )
+                if remoteTime.maps.contains(where: { ($0[todayKey]?.totalSeconds ?? 0) > 0 }) {
+                    badgeSources.time.insert(src)
+                }
+                guard selected else { continue }
+                localEstimatedDayKeys.formUnion(remoteTime.estimatedDayKeys)
+                timeContributions.append(contentsOf: remoteTime.maps)
+                remoteIdsMonth.formUnion(remoteTime.targetMonthDeviceIds)
+            }
+
+            // Only the active subset contributes to the displayed totals.
+            guard selected else { continue }
             if let lt = localOpt?.time {
                 hasAnyLocalTime = true
                 gapMinutes = lt.gapMinutes
@@ -4696,10 +4825,6 @@ class UsageStore: ObservableObject {
             let remoteWeekDays = includeRemote
                 ? MultiDeviceArchiveLogic.remoteDailyInRange(remoteDevices: remoteDevices, startDayKey: weekStartKey, endDayKey: weekEndKey, sources: [src], excludingDeviceIds: excluded)
                 : []
-            let remoteMonthDays = includeRemote
-                ? MultiDeviceArchiveLogic.remoteDailyBreakdown(remoteDevices: remoteDevices, yearMonth: ym, sources: [src], excludingDeviceIds: excluded)
-                : []
-
             let tPair = combineSourcePeriod(local: localOpt?.today, remoteDays: remoteTodayDays, remoteCov: covToday)
             let wPair = combineSourcePeriod(local: localOpt?.week, remoteDays: remoteWeekDays, remoteCov: covWeek)
             let mPair = combineSourcePeriod(local: localOpt?.month, remoteDays: remoteMonthDays, remoteCov: covMonth)
@@ -4794,43 +4919,8 @@ class UsageStore: ObservableObject {
             } else if let ld = localOpt?.daily, !ld.isEmpty {
                 perSourceDailyLists.append((src, ld))
             }
-
-            // Unified timezone-aware per-(source, localDevice, dayKey) scan-vs-archive selection matching Year identically (M3 + P0-01 + P0-06 + M2)!
-            let archSpanTime: [String: ArchivedDayTimeEntry]? = archiveHistoryLocally
-                ? archive.readTimeDaysDetailedPadded(source: src, startDayKey: timeSpanStart, endDayKey: timeSpanEnd)
-                : nil
-            let partialDayKeysForSrc = Self.expandDateRangeSpans(localOpt?.failedDateRanges ?? [])
-            let localSelectedTime = ExternalParsersLogic.selectAuthoritativeLocalTimeDaysDetailed(
-                scanned: localOpt?.time?.days,
-                archived: archSpanTime,
-                currentTimeZoneId: cal.timeZoneId,
-                scanStatus: localOpt?.monthStatus ?? (srcMainFailed ? .failed : .complete),
-                partialDayKeys: partialDayKeysForSrc,
-                dayFilter: { key in
-                    key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
-                }
-            )
-            localEstimatedDayKeys.formUnion(localSelectedTime.estimatedDayKeys)
-            if !localSelectedTime.days.isEmpty {
-                hasAnyLocalTime = true
-                timeContributions.append(localSelectedTime.days)
-            }
-            if includeRemote {
-                let remoteTime = remoteTimeDayMaps(
-                    remoteDevices: remoteDevices,
-                    source: src,
-                    excludingDeviceIds: excluded,
-                    targetTimeZoneId: cal.timeZoneId,
-                    targetMonthPrefix: monthPrefix,
-                    dayFilter: { key in
-                        localSelectedTime.days[key] != nil || key.hasPrefix(monthPrefix) || (key >= timeSpanStart && key <= timeSpanEnd)
-                    }
-                )
-                localEstimatedDayKeys.formUnion(remoteTime.estimatedDayKeys)
-                timeContributions.append(contentsOf: remoteTime.maps)
-                remoteIdsMonth.formUnion(remoteTime.targetMonthDeviceIds)
-            }
         }
+        assign(\.collapsedUsageSources, badgeSources)
 
         let (todayVal, todayRawBreakdown) = ExternalParsersLogic.combineAttributedPeriodUsages(todayInputs)
         let (weekVal, weekRawBreakdown) = ExternalParsersLogic.combineAttributedPeriodUsages(weekInputs)

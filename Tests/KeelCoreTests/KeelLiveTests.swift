@@ -148,6 +148,26 @@ struct KeelLiveTests {
         #expect(deck.mode == .live)
     }
 
+    @Test func collapsedScopeUsesOnlyEnabledSourcesWithData() {
+        let pair: Set<AgentSource> = [.antigravity, .codex]
+        func badge(_ active: Set<AgentSource>, data: Set<AgentSource>?,
+                   limit: Int = 2) -> CollapsedScopeBadge {
+            .resolve(activeSources: active, enabledSources: all, maxInlineIcons: limit, sourcesWithData: data)
+        }
+        #expect(badge(pair, data: nil) == .icons([.antigravity, .codex]))
+        #expect(badge(pair, data: []) == .icons([.antigravity, .codex]))
+        #expect(CollapsedScopeBadge.resolve(activeSources: [.codex], enabledSources: pair,
+                                            sourcesWithData: [.claudeCode]) == .icons([.codex]))
+        #expect(CollapsedScopeBadge.resolve(activeSources: [.codex], enabledSources: pair,
+                                            sourcesWithData: [.codex, .claudeCode]) == .none)
+        #expect(badge(pair, data: pair) == .none)
+        #expect(badge(pair, data: [.codex], limit: 1) == .none)
+        #expect(badge([.codex], data: [.codex]) == .none)
+        #expect(badge([.codex], data: pair) == .icons([.codex]))
+        #expect(badge([.claudeCode], data: pair) == .icons([.claudeCode]))
+        #expect(badge(pair, data: all, limit: 1) == .fraction(selected: 2, total: 3))
+    }
+
     @Test func alertsAndScope() {
         func badge(_ active: Set<AgentSource>, limit: Int = 2) -> CollapsedScopeBadge {
             .resolve(activeSources: active, enabledSources: all, maxInlineIcons: limit)

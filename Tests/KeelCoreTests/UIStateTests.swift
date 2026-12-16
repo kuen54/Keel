@@ -675,9 +675,9 @@ struct UIStateTests {
             notchClosedHeight: 38,
             hasUpdateBanner: false
         )
-        // Actual total height = top(33) + header/tabs/footer(116) + content + bottom(14) must be <= 860
-        #expect(notchTall + 33 + 116 + 14 <= PanelHeightBudget.notchMaxWindowHeight)
-        #expect(notchTall >= 600)
+        // Inline header replaces both the old top padding and the menu bar header.
+        #expect(notchTall == 710)
+        #expect(notchTall + 38 + 4 + 94 + 14 == PanelHeightBudget.notchMaxWindowHeight)
 
         // 2. Update banner reduces content budget so footer never clips
         let notchWithBanner = PanelHeightBudget.maxContentHeight(
@@ -695,7 +695,8 @@ struct UIStateTests {
             notchClosedHeight: 32,
             hasUpdateBanner: false
         )
-        #expect(notchSmall + 27 + 116 + 14 <= 772)
+        #expect(notchSmall == 628)
+        #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: 772, isNotch: true, notchClosedHeight: 24) == 632)
 
         // 4. Floating MenuBarPanel on 5K monitor caps cleanly below menuBarMaxPanelHeight
         let menuBar5K = PanelHeightBudget.maxContentHeight(
@@ -703,7 +704,7 @@ struct UIStateTests {
             isNotch: false,
             hasUpdateBanner: false
         )
-        #expect(menuBar5K + 132 <= PanelHeightBudget.menuBarMaxPanelHeight)
+        #expect(menuBar5K + 132 == PanelHeightBudget.menuBarMaxPanelHeight)
 
         // 5. Degenerate / non-finite heights fall back cleanly without trapping
         #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: .nan, isNotch: true) >= PanelHeightBudget.minContentHeight)

@@ -295,29 +295,33 @@ struct PopoverView: View {
         let rawH = min(max(CGFloat(heightState.currentHeight), 1), maxContentHeight)
 
         VStack(spacing: 0) {
-            header.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
+            header
+            VStack(spacing: 0) {
+                TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
 
-            ZStack(alignment: .top) {
-                ScrollViewReader { scrollProxy in
-                    ScrollView(showsIndicators: scrollable) {
-                        tabContent(for: activeTab, key: activeKey, scrollProxy: scrollProxy)
-                            .frame(maxWidth: .infinity, alignment: .top)
+                ZStack(alignment: .top) {
+                    ScrollViewReader { scrollProxy in
+                        ScrollView(showsIndicators: scrollable) {
+                            tabContent(for: activeTab, key: activeKey, scrollProxy: scrollProxy)
+                                .frame(maxWidth: .infinity, alignment: .top)
+                        }
                     }
+                    .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
+                    .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
                 }
-                .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
-                .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
-            }
-            .frame(maxWidth: .infinity, alignment: .top).animation(tabContentAnimation, value: tabTransition)
-            .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
-            .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
+                .frame(maxWidth: .infinity, alignment: .top).animation(tabContentAnimation, value: tabTransition)
+                .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
+                .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
 
-            if store.legacyImportState.showsBanner { LegacyImportBannerStrip(store: store) }
-            UpdateBannerStrip(updateService: updateService)
-            HairlineRule(showCrosshairs: true)
-            footer
+                if store.legacyImportState.showsBanner { LegacyImportBannerStrip(store: store) }
+                UpdateBannerStrip(updateService: updateService)
+                HairlineRule(showCrosshairs: true)
+                footer
+            }
+            .frame(width: AGYTheme.panelWidth)
+            .padding(.horizontal, isNotch ? Self.notchBodyInset : 0)
         }
-        .frame(width: AGYTheme.panelWidth)
+        .frame(width: isNotch ? Self.notchWidth : AGYTheme.panelWidth)
         .background(ZStack {
             isNotch ? Color.clear : theme.canvas
             ArchivalGrainOverlay()
@@ -489,24 +493,68 @@ struct PopoverView: View {
         .environment(\.telemetryPanelVisible, store.isPanelVisible && store.selectedTab == tab)
     }
 
+    private static let notchBodyInset: CGFloat = 22
+    private static let notchWidth = AGYTheme.panelWidth + 2 * notchBodyInset
+    private static let notchHeaderInset: CGFloat = 12
+
+    private var notchCameraWidth: CGFloat {
+        guard isNotch, let notchVM, !notchVM.isSynthetic else { return 0 }
+        return notchVM.closedNotchSize.width
+    }
+
+    private var earWidth: CGFloat {
+        guard notchCameraWidth > 0 else { return 160 }
+        return max(0, (Self.notchWidth - (notchCameraWidth + 12)) * 0.5 - Self.notchHeaderInset)
+    }
+
+    private var headerAccessory: some View {
+        ZStack(alignment: .trailing) {
+            contextHeaderAccessory.id(headerAccessoryTransitionId)
+                .transition(TelemetryMotion.headerAccessoryTransition(reduceMotion: reduceMotion))
+        }
+        .frame(height: 20, alignment: .trailing).clipped().animation(tabContentAnimation, value: headerAccessoryTransitionId)
+    }
+
+    @ViewBuilder
     private var header: some View {
-        HStack(spacing: 8) {
-            Group {
-                if store.dataSources.enabledSources.count >= 2 {
-                    AgentCommandStrip(store: store, sessionStore: store.sessionStore)
-                } else if let source = store.dataSources.singleActiveSource {
-                    SingleSourceHeader(source: source, sessionStore: store.sessionStore)
+        if isNotch {
+            let width = earWidth
+            HStack(spacing: 0) {
+                NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= 112)
+                    .fixedSize()
+                    .scaleEffect(min(1, width / 82), anchor: .leading)
+                    .frame(width: width, alignment: .leading)
+                if notchCameraWidth > 0 {
+                    Color.clear.frame(width: notchCameraWidth + 12)
+                } else {
+                    Spacer(minLength: 8)
+                }
+                headerAccessory
+                    .frame(width: max(96, width), alignment: .trailing)
+                    .scaleEffect(min(1, width / 96), anchor: .trailing)
+                    .frame(width: width, alignment: .trailing)
+            }
+            .frame(height: max(28, notchVM?.closedNotchSize.height ?? 32))
+            .padding(.horizontal, Self.notchHeaderInset).padding(.top, 0).padding(.bottom, 4)
+        } else {
+            let multiple = store.dataSources.enabledSources.count >= 2
+            ZStack {
+                HStack(spacing: 8) {
+                    if multiple {
+                        AgentCommandStrip(store: store, sessionStore: store.sessionStore)
+                    } else if let source = store.dataSources.singleActiveSource {
+                        SingleSourceHeader(source: source, sessionStore: store.sessionStore)
+                    }
+                    Spacer(minLength: 4)
+                    headerAccessory
+                }
+                if multiple {
+                    monoText("KEEL", 10, weight: .semibold, color: theme.inkSecondary, tracking: 2.2)
+                        .allowsHitTesting(false)
                 }
             }
-            .frame(height: 20, alignment: .leading)
-            Spacer(minLength: 4)
-            ZStack(alignment: .trailing) {
-                contextHeaderAccessory.id(headerAccessoryTransitionId)
-                    .transition(TelemetryMotion.headerAccessoryTransition(reduceMotion: reduceMotion))
-            }
-            .frame(height: 20, alignment: .trailing).clipped().animation(tabContentAnimation, value: headerAccessoryTransitionId)
+            .frame(height: 20).padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
         }
-        .frame(height: 20)
     }
 
     @ViewBuilder
@@ -541,6 +589,9 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
+            if isNotch && earWidth < 112 {
+                monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
+            }
             statusText.lineLimit(1)
             Spacer()
             HStack(spacing: 4) {
@@ -682,6 +733,36 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
 }
 
 // MARK: - Live Header Session Subviews & In-App Update Strip
+
+private struct NotchHeaderSources: View {
+    @ObservedObject var store: UsageStore
+    @ObservedObject var sessionStore: SessionStore
+    let showsWordmark: Bool
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 4) {
+                AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
+                                     dot: .none, isActive: true, size: 17, color: theme.accent,
+                                     isVisible: store.isPanelVisible)
+                if showsWordmark {
+                    monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
+                        .lineLimit(1).minimumScaleFactor(0.9).frame(width: 26)
+                }
+            }
+            Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
+            if store.dataSources.enabledSources.count >= 2 {
+                AgentCommandStrip(store: store, sessionStore: sessionStore, iconSize: 13, bridgeWidth: 7)
+            } else if let source = store.dataSources.singleActiveSource {
+                let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
+                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+                                     size: 13, color: theme.inkPrimary, isVisible: store.isPanelVisible)
+            }
+        }
+    }
+}
 
 private struct LiveHeaderCountView: View {
     @ObservedObject var sessionStore: SessionStore

@@ -156,18 +156,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let liveTPS = store.sessionStore.$liveTPS.map { $0.shouldShowInMenuBar ? LiveTPSTracker.formatCompactTPS($0.currentTPS) : nil }.removeDuplicates()
         let sessionSig = store.sessionStore.$filteredLiveCount.removeDuplicates()
             .combineLatest(store.sessionStore.$sourceLiveStatuses.removeDuplicates())
+            .combineLatest(store.sessionStore.$liveSnapshot.map { UsageStore.liveBadgeSources($0.resolution) }.removeDuplicates())
             .combineLatest(liveTPS)
 
         let planSig = Publishers.CombineLatest4(
             store.$dataSources.map { ($0.selectedPlanSource, $0.enabledSourcesMask, $0.activeSourcesMask) }.removeDuplicates { $0 == $1 },
             store.$sourceQuotaStates.removeDuplicates(),
             store.$subscriptionQuota.removeDuplicates(),
-            store.$quotaClockRevision.removeDuplicates()
+            store.$quotaClockRevision.removeDuplicates().combineLatest(store.$quotaState.removeDuplicates())
         )
 
         cancellables = [
             Publishers.CombineLatest4(store.$currentMonthData, store.$selectedTab, store.$language, planSig)
-                .combineLatest(store.$today, store.$menuBarMetric, store.$timeTodaySeconds).combineLatest(sessionSig).receive(on: RunLoop.main)
+                .combineLatest(store.$today, store.$menuBarMetric, store.$timeTodaySeconds)
+                .combineLatest(store.$collapsedUsageSources, store.$sourceHasLocalData)
+                .combineLatest(sessionSig).receive(on: RunLoop.main)
                 .sink { [weak self] _, pair in
                     guard let self = self else { return }
                     self.updateMenuBarLabel(tps: pair.1)
@@ -269,7 +272,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Keep the badge and its value frozen together while the panel is anchored.
         guard !menuBarAnchor.isPopoverShown else { return }
         let badge = CollapsedScopeBadge.resolve(activeSources: store.dataSources.activeSources,
-                                               enabledSources: store.dataSources.enabledSources, maxInlineIcons: 2)
+                                               enabledSources: store.dataSources.enabledSources,
+                                               sourcesWithData: store.collapsedBadgeSourcesWithData)
         if menuBarModel.scopeBadge != badge { menuBarModel.scopeBadge = badge }
         if menuBarModel.text != menuBarAnchor.displayedText { menuBarModel.text = menuBarAnchor.displayedText }
     }
@@ -731,7 +735,7 @@ struct MenuBarContentView: View {
         HStack(spacing: 5) {
             AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
                                  dot: status.keelDot, isActive: true,
-                                 size: 15, color: brand, glowColor: brand, dotSize: 5, isVisible: model.isVisible)
+                                 size: 17, color: brand, dotSize: 5, isVisible: model.isVisible)
             HStack(spacing: 0) {
                 CollapsedScopeBadgeView(badge: model.scopeBadge)
                 Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()

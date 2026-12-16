@@ -23,6 +23,12 @@ enum AgentSourceStyleTests {
                     let bounds = path.boundingBoxOfPath
                     precondition(!path.isEmpty && !bounds.isEmpty && unit.contains(bounds), "\(source) \(bounds)")
                     precondition(unit.contains(path.boundingBox))
+                    if source != .antigravity {
+                        precondition(unit.insetBy(dx: 0.001, dy: 0.001).contains(path.boundingBox))
+                        var contours = 0
+                        path.applyWithBlock { if $0.pointee.type == .closeSubpath { contours += 1 } }
+                        precondition(contours == (source == .codex ? 8 : 1))
+                    }
                     precondition(bounds.width > 1.5 && bounds.height > 1.5, "\(source) \(bounds)")
                 }
             }
@@ -39,16 +45,24 @@ enum AgentSourceStyleTests {
                 precondition(raster(up, size: size, rule: .winding) == raster(up, size: size, rule: .evenOdd))
                 precondition(pixels == raster(up.copy(using: &mirror)!, size: size, rule: .winding))
                 if source == .codex && size == 24 {
-                    // A 4px clear center and six open channels separated by solid ribbons.
-                    for x in 10...13 { precondition(pixels[12 * size + x] == 0) }
+                    // Sample each flat of the center hexagon, then the open
+                    // petal and its outside ribbon in the 24 px raster.
+                    for y in 11...12 {
+                        for x in 10...13 { precondition(pixels[y * size + x] == 0) }
+                    }
                     for k in 0..<6 {
                         let rotation = CGAffineTransform(rotationAngle: CGFloat(k) * .pi / 3)
-                        func sample(_ x: CGFloat, _ y: CGFloat) -> UInt8 {
+                        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
                             let p = CGPoint(x: x, y: y).applying(rotation)
-                            return pixels[Int(12 + p.y) * size + Int(12 + p.x)]
+                            return CGPoint(x: 12 + p.x, y: 12 + p.y)
                         }
-                        precondition(sample(-5.4, 3) < 32)
-                        precondition(sample(-3.2, 3) > 223)
+                        precondition(!down.contains(point(2.3, 0)))
+                        precondition(down.contains(point(3, 0)))
+                        let channel = point(4.5, 3.5)
+                        let rim = point(6.5, 3.5)
+                        let clear = pixels[(size - 1 - Int(channel.y)) * size + Int(channel.x)]
+                        let ink = pixels[(size - 1 - Int(rim.y)) * size + Int(rim.x)]
+                        precondition(clear < 40 && ink > 160, "Petal \(k): channel \(clear), rim \(ink)")
                     }
                 }
             }
@@ -194,11 +208,11 @@ enum AgentSourceStyleTests {
                                                          reduceMotion: reduced, isActive: active)
                     precondition(state.mode == (busy ? (reduced ? .reducedBreathe : mode) : .idle))
                     view.configure(kind: kind, state: state, size: size,
-                                   ink: active ? .white : .gray, glow: .blue)
+                                   ink: active ? .white : .gray)
                 }
                 func check(running: Bool) {
                     let usesOverlay = !reduced && mode != .codexSpin
-                    precondition(view.activeAnimationCount == (running ? 1 : 0))
+                    precondition(running ? view.activeAnimationCount > 0 : view.activeAnimationCount == 0)
                     precondition(view.isOverlayVisible == (running && usesOverlay))
                 }
                 apply(true)

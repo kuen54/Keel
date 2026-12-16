@@ -131,14 +131,14 @@ struct CompactNotchView: View {
             HStack(spacing: 6) {
                 AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
                                      dot: sessionStore.keelLiveStatus.keelDot, isActive: true,
-                                     size: 14.5, color: darkTheme.accent, glowColor: darkTheme.accent,
-                                     dotSize: 5, isVisible: vm.isPanelShown && !vm.isOpen)
+                                     size: 19.5, color: darkTheme.accent,
+                                     dotSize: 5.5, isVisible: vm.isPanelShown && !vm.isOpen)
                 if let ws = mode.leftWorkspace {
                     monoText(ws, 10, weight: .semibold, color: darkTheme.inkPrimary)
                         .lineLimit(1).frame(maxWidth: 108, alignment: .leading)
                 }
             }
-            .padding(.leading, 14).padding(.trailing, 10)
+            .padding(.leading, 12).padding(.trailing, 9)
             .background(GeometryReader { Color.clear.preference(key: NotchWingWidthsKey.self, value: [true: $0.size.width]) })
 
             Color.clear.frame(width: max(8, notchWidth))
@@ -248,7 +248,8 @@ struct CompactNotchView: View {
             let status = sessionStore.keelLiveStatus
             HStack(spacing: 0) {
                 CollapsedScopeBadgeView(badge: .resolve(activeSources: store.dataSources.activeSources,
-                                                        enabledSources: store.dataSources.enabledSources, maxInlineIcons: 2))
+                                                        enabledSources: store.dataSources.enabledSources,
+                                                        sourcesWithData: store.collapsedBadgeSourcesWithData))
                 monoText(store.menuBarValue, 11.5, weight: .semibold,
                          color: status.anyError ? darkTheme.signalRed : (status.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary),
                          tabular: true).lineLimit(1).fixedSize()
@@ -310,8 +311,7 @@ struct NotchRootView: View {
                 PopoverView(store: store, onQuit: onQuit, onClose: { vm.onRequestClose?() })
                     .environment(\.notchViewModel, vm)
                     .environment(\.popoverHostScreenHeight, vm.screenVisibleHeight)
-                    .fixedSize().padding(.horizontal, 18)
-                    .padding(.top, max(8, vm.closedNotchSize.height - 5)).padding(.bottom, 14)
+                    .fixedSize().padding(.top, 0).padding(.bottom, 14)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .top).combined(with: .opacity))
             } else {
                 CompactNotchView(store: store, sessionStore: sessionStore, vm: vm,
