@@ -331,6 +331,7 @@ final class AgentGlyphMotionNSView: NSView {
             animation.timingFunctions = Array(repeating: timing ?? linear, count: values.count - 1)
             animation.duration = duration
             animation.repeatCount = .infinity
+            animation.isRemovedOnCompletion = false
             animation.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             target.add(animation, forKey: key)
         }

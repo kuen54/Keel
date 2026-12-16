@@ -495,7 +495,7 @@ struct PopoverView: View {
 
     private static let notchBodyInset: CGFloat = 22
     private static let notchWidth = AGYTheme.panelWidth + 2 * notchBodyInset
-    private static let notchHeaderInset: CGFloat = 12
+    private static let notchHeaderInset: CGFloat = 18
 
     private var notchCameraWidth: CGFloat {
         guard isNotch, let notchVM, !notchVM.isSynthetic else { return 0 }
@@ -520,7 +520,7 @@ struct PopoverView: View {
         if isNotch {
             let width = earWidth
             HStack(spacing: 0) {
-                NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= 112)
+                NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= 114)
                     .fixedSize()
                     .scaleEffect(min(1, width / 82), anchor: .leading)
                     .frame(width: width, alignment: .leading)
@@ -589,7 +589,7 @@ struct PopoverView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            if isNotch && earWidth < 112 {
+            if isNotch && earWidth < 114 {
                 monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
             }
             statusText.lineLimit(1)
@@ -749,7 +749,7 @@ private struct NotchHeaderSources: View {
                                      isVisible: store.isPanelVisible)
                 if showsWordmark {
                     monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
-                        .lineLimit(1).minimumScaleFactor(0.9).frame(width: 26)
+                        .lineLimit(1).fixedSize()
                 }
             }
             Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
