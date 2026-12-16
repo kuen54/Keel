@@ -203,14 +203,17 @@ enum AgentSourceStyleTests {
             (.agent(.codex), .codexSpin), (.agent(.claudeCode), .claudeRadiate)
         ]
         let center = CGPoint(x: 0.5, y: 0.5)
-        let fulcrum = CGPoint(x: 0.45, y: 1 - KeelLogo.fulcrumYRatio)
         func checkMode(_ mode: GlyphMotionMode) {
             let running = mode != .idle
+            let keel = mode == .keelRelayPulse
             precondition(running ? view.activeAnimationCount > 0 : view.activeAnimationCount == 0)
             precondition(view.allInstalledAnimationsPersistOnCompletion)
-            precondition(view.armsAnchorPoint == (mode == .keelRelayPulse ? fulcrum : center))
-            precondition(view.isRevealLayerVisible == (mode == .agySheen || mode == .claudeRadiate))
+            precondition(view.armsAnchorPoint == center)
+            precondition(view.isRevealLayerVisible == (keel || mode == .agySheen || mode == .claudeRadiate))
+            precondition(view.isArmsRevealVisible == keel)
+            precondition(view.armsMaskAnchorPoint == (keel ? CGPoint(x: 0, y: 0.5) : nil))
             switch mode {
+            case .keelRelayPulse: precondition(view.revealMaskAnchorPoint == CGPoint(x: 0.5, y: 0))
             case .agySheen: precondition(view.revealMaskAnchorPoint == CGPoint(x: 0.5, y: 1))
             case .claudeRadiate: precondition(view.revealMaskAnchorPoint == center)
             default: precondition(view.revealMaskAnchorPoint == nil)
@@ -265,8 +268,57 @@ enum AgentSourceStyleTests {
             }
         }
 
-        // Switch directly on a mounted view, including Keel → reduced Keel without changing geometry.
+        func checkTrack(_ layer: CALayer, _ key: String, _ values: [NSNumber], _ times: [NSNumber],
+                        _ timings: [CAMediaTimingFunctionName]) -> CAKeyframeAnimation {
+            guard let track = layer.animation(forKey: key) as? CAKeyframeAnimation else {
+                preconditionFailure("Missing Keel animation for \(key)")
+            }
+            precondition(track.keyPath == key && track.values as? [NSNumber] == values && track.keyTimes == times)
+            precondition(track.timingFunctions == timings.map { CAMediaTimingFunction(name: $0) })
+            precondition(track.duration == 1.8 && track.repeatCount == .infinity)
+            let rate = track.preferredFrameRateRange
+            precondition(rate.minimum == 60 && rate.maximum == 120 && rate.preferred == 120)
+            return track
+        }
+
         window.contentView!.addSubview(view)
+        let container = view.layer!.sublayers!.first!
+        let layers = container.sublayers!.compactMap { $0 as? CAShapeLayer }
+        // The resolver keeps Keel active. Exercise dimming directly without changing geometry or mode.
+        for size: CGFloat in [17, 19.5] {
+            let full = CGRect(x: 0, y: 0, width: size, height: size)
+            var previousTracks: [CAKeyframeAnimation] = []
+            for dimmed in [false, true, false] {
+                let state = GlyphVisualState(mode: .keelRelayPulse, dot: .none, isDimmed: dimmed)
+                view.configure(kind: .keel, state: state, size: size, ink: dimmed ? .gray : .white)
+                checkMode(.keelRelayPulse)
+                let ghost: Float = dimmed ? 0.16 : 0.24
+                precondition(layers.map(\.opacity) == [ghost, ghost, 1, 1])
+                precondition(layers.allSatisfy { !$0.isHidden && $0.anchorPoint == center && $0.bounds == full })
+                precondition(layers[0].path == KeelLogo.spineCGPath(in: full, flippedForCoreAnimation: true))
+                precondition(layers[1].path == KeelLogo.armsCGPath(in: full, flippedForCoreAnimation: true))
+                precondition(layers[2].path == layers[0].path && layers[3].path == layers[1].path)
+                let spine = layers[2].mask!, arms = layers[3].mask!
+                precondition(spine.backgroundColor == NSColor.white.cgColor && arms.backgroundColor == NSColor.white.cgColor)
+                precondition(spine.bounds == full && spine.position == CGPoint(x: full.midX, y: 0))
+                precondition(arms.bounds == CGRect(x: 0, y: 0, width: size * 0.55, height: size))
+                precondition(arms.position == CGPoint(x: size * 0.45, y: full.midY))
+                precondition(view.activeAnimationCount == 4)
+                let rise = checkTrack(spine, "transform.scale.y", [0, 1, 1], [0, 0.40, 1], [.easeOut, .linear])
+                let sweep = checkTrack(arms, "transform.scale.x", [0, 0, 1, 1], [0, 0.30, 0.70, 1],
+                                       [.linear, .easeOut, .linear])
+                let tracks = [rise, sweep] + layers.suffix(2).map { shape in
+                    checkTrack(shape, "opacity", [1, 1, 0], [0, 0.84, 1], [.linear, .easeInEaseOut])
+                }
+                precondition(previousTracks.isEmpty || previousTracks.elementsEqual(tracks, by: { $0 === $1 }))
+                previousTracks = tracks
+            }
+        }
+        view.stopAllAnimations()
+        checkMode(.idle)
+        precondition(layers.allSatisfy { $0.opacity == 1 && $0.mask == nil && CATransform3DIsIdentity($0.transform) })
+
+        // Switch directly on a mounted view, including Keel → reduced Keel without changing geometry.
         for preset in TelemetryThemePreset.allCases {
             for (scheme, notch) in [(ColorScheme.light, false), (.dark, false), (.dark, true)] {
                 let theme = AGYTheme(preset: preset, colorScheme: scheme, isNotch: notch)
@@ -278,12 +330,15 @@ enum AgentSourceStyleTests {
                             let ink = state.isDimmed ? theme.inkMuted.opacity(0.42) : theme.inkPrimary
                             view.configure(kind: kind, state: state, size: 13.5, ink: ink)
                             checkMode(reduced ? .reducedBreathe : mode)
-                            let container = view.layer!.sublayers!.first!
-                            let shapes = container.sublayers!.compactMap { $0 as? CAShapeLayer }.filter { !$0.isHidden }
-                            precondition(shapes.count == (kind == .keel || view.isRevealLayerVisible ? 2 : 1))
+                            let shapes = layers.filter { !$0.isHidden }
                             let ghost: Float = state.isDimmed ? 0.16 : 0.24
-                            precondition(shapes[0].opacity == (view.isRevealLayerVisible ? ghost : 1))
-                            precondition(shapes.last?.opacity == 1)
+                            let expected: [Float]
+                            if kind == .keel {
+                                expected = reduced ? [1, 1] : [ghost, ghost, 1, 1]
+                            } else {
+                                expected = view.isRevealLayerVisible ? [ghost, 1] : [1]
+                            }
+                            precondition(shapes.map(\.opacity) == expected)
                             for shape in shapes {
                                 precondition(shape.fillColor == NSColor(ink).cgColor)
                                 precondition(shape.position == CGPoint(x: shape.anchorPoint.x * 13.5,

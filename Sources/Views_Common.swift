@@ -251,21 +251,21 @@ struct RelayMicroBridgeView: View {
         if visible && !isStatic && !reduced && !systemReduced {
             AnimatedRelayChevron(chevron: chevron, ink: theme.inkSecondary)
         } else {
-            chevron.stroke(theme.inkSecondary.opacity(0.72), style: RelayChevron.strokeStyle)
+            chevron.stroke(theme.inkSecondary.opacity(0.55), style: RelayChevron.strokeStyle)
         }
     }
 }
 
 private struct RelayChevron: Shape {
-    static let strokeStyle = StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+    static let strokeStyle = StrokeStyle(lineWidth: 0.85, lineCap: .round, lineJoin: .round)
     let forward: Bool
 
     func path(in rect: CGRect) -> Path {
-        let dx: CGFloat = forward ? 2 : -2
+        let dx: CGFloat = forward ? 1.1 : -1.1
         var path = Path()
-        path.move(to: CGPoint(x: rect.midX - dx, y: rect.midY - 3.25))
+        path.move(to: CGPoint(x: rect.midX - dx, y: rect.midY - 1.9))
         path.addLine(to: CGPoint(x: rect.midX + dx, y: rect.midY))
-        path.addLine(to: CGPoint(x: rect.midX - dx, y: rect.midY + 3.25))
+        path.addLine(to: CGPoint(x: rect.midX - dx, y: rect.midY + 1.9))
         return path
     }
 }
@@ -297,7 +297,7 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
             stroke.lineWidth = RelayChevron.strokeStyle.lineWidth
             stroke.lineCap = .round
             stroke.lineJoin = .round
-            stroke.opacity = 0.72
+            stroke.opacity = 0.55
             layer?.addSublayer(stroke)
             syncScale()
         }
@@ -375,7 +375,7 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
             guard window != nil, !isHiddenOrHasHiddenAncestor, !bounds.isEmpty else { stop(); return }
             guard stroke.animation(forKey: "relay") == nil else { return }
             let breathe = CAKeyframeAnimation(keyPath: "opacity")
-            breathe.values = [0.26, 0.90, 0.26]
+            breathe.values = [0.22, 0.72, 0.22]
             breathe.keyTimes = [0, 0.5, 1]
             let smooth = CAMediaTimingFunction(name: .easeInEaseOut)
             breathe.timingFunctions = [smooth, smooth]

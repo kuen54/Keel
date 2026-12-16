@@ -107,8 +107,12 @@ final class AgentGlyphMotionNSView: NSView {
     private let armsBase = CAShapeLayer()
     private let revealLayer = CAShapeLayer()
     private let revealMask = CALayer()
+    private let armsReveal = CAShapeLayer()
+    private let armsMask = CALayer()
     private let radialMask = CAShapeLayer()
-    private var layers: [CALayer] { [container, base, armsBase, revealLayer, revealMask, radialMask] }
+    private var layers: [CALayer] {
+        [container, base, armsBase, revealLayer, revealMask, armsReveal, armsMask, radialMask]
+    }
     private var glyphSize: CGFloat
     private var kind: GlyphVisualKind?
     private var appliedMode: GlyphMotionMode = .idle
@@ -123,7 +127,9 @@ final class AgentGlyphMotionNSView: NSView {
         }
     }
     var isRevealLayerVisible: Bool { !revealLayer.isHidden }
+    var isArmsRevealVisible: Bool { !armsReveal.isHidden }
     var revealMaskAnchorPoint: CGPoint? { revealLayer.mask?.anchorPoint }
+    var armsMaskAnchorPoint: CGPoint? { armsReveal.mask?.anchorPoint }
     var armsAnchorPoint: CGPoint { armsBase.anchorPoint }
 
     override var isFlipped: Bool { false }
@@ -143,9 +149,12 @@ final class AgentGlyphMotionNSView: NSView {
             container.addSublayer(base)
             container.addSublayer(armsBase)
             container.addSublayer(revealLayer)
+            container.addSublayer(armsReveal)
             revealMask.backgroundColor = NSColor.white.cgColor
+            armsMask.backgroundColor = NSColor.white.cgColor
             radialMask.fillColor = NSColor.white.cgColor
             revealLayer.isHidden = true
+            armsReveal.isHidden = true
             armsBase.isHidden = true
         }
         syncScale()
@@ -158,6 +167,8 @@ final class AgentGlyphMotionNSView: NSView {
         withoutImplicitActions {
             revealLayer.isHidden = true
             revealLayer.mask = nil
+            armsReveal.isHidden = true
+            armsReveal.mask = nil
             let full = CGRect(x: 0, y: 0, width: glyphSize, height: glyphSize)
             for item in layers {
                 item.removeAllAnimations()
@@ -233,6 +244,7 @@ final class AgentGlyphMotionNSView: NSView {
                 case .keel:
                     base.path = KeelLogo.spineCGPath(in: full, flippedForCoreAnimation: true)
                     armsBase.path = KeelLogo.armsCGPath(in: full, flippedForCoreAnimation: true)
+                    armsReveal.path = armsBase.path
                 case .agent(let source):
                     base.path = AgentSourceGlyph.cgPath(for: source, in: full, flippedForCoreAnimation: true)
                 }
@@ -251,6 +263,7 @@ final class AgentGlyphMotionNSView: NSView {
             base.fillColor = NSColor(ink).cgColor
             armsBase.fillColor = base.fillColor
             revealLayer.fillColor = base.fillColor
+            armsReveal.fillColor = base.fillColor
         }
     }
 
@@ -266,6 +279,7 @@ final class AgentGlyphMotionNSView: NSView {
             }
             // Selection can change without restarting the running reveal.
             if isRevealLayerVisible { base.opacity = dimmed ? 0.16 : 0.24 }
+            if isArmsRevealVisible { armsBase.opacity = base.opacity }
         }
     }
 
@@ -276,11 +290,12 @@ final class AgentGlyphMotionNSView: NSView {
 
         // Install all tracks in one transaction so their phase boundaries agree.
         func track(_ target: CALayer, _ key: String, _ values: [CGFloat], _ times: [NSNumber],
-                   duration: Double = 1.8, timing: CAMediaTimingFunction? = nil) {
+                   duration: Double = 1.8, timing: CAMediaTimingFunction? = nil,
+                   segmentTimings: [CAMediaTimingFunction]? = nil) {
             let animation = CAKeyframeAnimation(keyPath: key)
             animation.values = values
             animation.keyTimes = times
-            animation.timingFunctions = Array(repeating: timing ?? linear, count: values.count - 1)
+            animation.timingFunctions = segmentTimings ?? Array(repeating: timing ?? linear, count: values.count - 1)
             animation.duration = duration
             animation.repeatCount = .infinity
             animation.isRemovedOnCompletion = false
@@ -291,15 +306,26 @@ final class AgentGlyphMotionNSView: NSView {
         switch appliedMode {
         case .idle: return
         case .keelRelayPulse:
-            let pivot = CGPoint(x: 0.45, y: 1 - KeelLogo.fulcrumYRatio)
-            armsBase.anchorPoint = pivot
-            armsBase.position = CGPoint(x: pivot.x * size, y: pivot.y * size)
-            let times = (0...32).map { NSNumber(value: Double($0) / 32) }
-            let angles = times.map { 2 * CGFloat.pi * CGFloat($0.doubleValue) }
-            let sine = angles.map { sin($0) }
-            track(base, "transform.translation.y", sine.map { 0.016 * size * $0 }, times)
-            track(armsBase, "transform.translation.x", angles.map { -0.042 * size * (0.5 - 0.5 * cos($0)) }, times)
-            track(armsBase, "transform.rotation.z", sine.map { 0.044 * $0 }, times)
+            let easeOut = CAMediaTimingFunction(name: .easeOut)
+            // Only the masks grow, from the bottom of the spine and the left edge of the arms.
+            revealMask.anchorPoint = CGPoint(x: 0.5, y: 0)
+            revealMask.position = CGPoint(x: size * 0.5, y: 0)
+            revealLayer.mask = revealMask
+            revealLayer.isHidden = false
+            track(revealMask, "transform.scale.y", [0, 1, 1], [0, 0.40, 1],
+                  segmentTimings: [easeOut, linear])
+
+            armsMask.bounds = CGRect(x: 0, y: 0, width: size * 0.55, height: size)
+            armsMask.anchorPoint = CGPoint(x: 0, y: 0.5)
+            armsMask.position = CGPoint(x: size * 0.45, y: size * 0.5)
+            armsReveal.mask = armsMask
+            armsReveal.isHidden = false
+            track(armsMask, "transform.scale.x", [0, 0, 1, 1], [0, 0.30, 0.70, 1],
+                  segmentTimings: [linear, easeOut, linear])
+
+            for shape in [revealLayer, armsReveal] {
+                track(shape, "opacity", [1, 1, 0], [0, 0.84, 1], segmentTimings: [linear, smooth])
+            }
         case .agySheen, .claudeRadiate:
             revealLayer.isHidden = false
             let times: [NSNumber] = [0, 0.62, 0.82, 1]
