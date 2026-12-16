@@ -1,9 +1,60 @@
-# Keel v1.0
+<h1 align="center">Keel</h1>
 
-**Multi-agent telemetry for the macOS menu bar and notch**<br>
-**在 macOS 菜单栏和刘海查看多个 AI 编程工具的用量与会话**
+<p align="center">
+  <b>Multi-agent telemetry for the macOS menu bar and notch</b><br/>
+  在 macOS 菜单栏和刘海查看 Antigravity、Codex 和 Claude Code 的用量与会话
+</p>
 
-[English](#english) · [中文](#中文) · [Keel releases](https://github.com/kuen54/Keel/releases) · [Apache 2.0](LICENSE)
+<p align="center">
+  <a href="https://github.com/kuen54/Keel/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-1D4ED8?style=flat-square" alt="Release v1.0.0"/></a>
+  <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
+  <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python at runtime"/>
+  <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero extra tokens"/>
+  <img src="https://img.shields.io/badge/busy%20CPU-0%25%20idle-111111?style=flat-square" alt="Busy CPU · 0% idle"/>
+  <a href="https://github.com/kuen54/Keel/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-555555?style=flat-square" alt="Apache License 2.0"/></a>
+</p>
+
+<p align="center">
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/Keel/releases/tag/v1.0.0">Download v1.0.0</a>
+</p>
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%"><img src="docs/cost.png" width="250" alt="Cost by source, model and workspace"/><br/><sub><b>01 Cost</b> · Trace daily spending peaks to models and workspaces.</sub></td>
+    <td align="center" valign="top" width="33%"><img src="docs/tokens.png" width="250" alt="Token flows from models to input, output and cache channels"/><br/><sub><b>02 Tokens</b> · See how much each model reads, writes and caches.</sub></td>
+    <td align="center" valign="top" width="33%"><img src="docs/plan.png" width="250" alt="Stacked orbital gauges for Google AI Ultra, ChatGPT Plus and Claude Max"/><br/><sub><b>05 Plan</b> · Compare remaining quota and reset times across all three plans.</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="docs/time-week.png" width="250" alt="Seven days of activity plotted on a 24-hour dial"/><br/><sub><b>03 Time · Week</b> · Each ring traces one day, Monday through Sunday.</sub></td>
+    <td align="center" valign="top"><img src="docs/time-month.png" width="250" alt="Daily active hours and activity by time of day"/><br/><sub><b>03 Time · Month</b> · Find the busiest days and hours.</sub></td>
+    <td align="center" valign="top"><img src="docs/time-year.png" width="250" alt="Annual activity contours and monthly totals"/><br/><sub><b>03 Time · Year</b> · Follow weekday patterns and compare monthly totals.</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="3"><img src="docs/session.png" width="360" alt="Live session radar and a delegation tree with two Codex tasks under Antigravity"/><br/><sub><b>04 Live</b> · Follow an Antigravity → Codex relay, spot a tool waiting for approval and check context remaining.</sub></td>
+  </tr>
+</table>
+
+<sub>All eight screenshots use Keel’s SwiftUI views and synthetic data from <a href="docs/render_mockups.swift"><code>docs/render_mockups.swift</code></a>. No personal usage or account data is shown.</sub>
+
+### ✳ Notch mode
+
+<table>
+  <tr>
+    <td align="center" width="320"><img src="docs/notch.png" width="320" alt="Expanded Keel panel around the camera, with a bare reading and a WAIT alert below"/></td>
+    <td valign="middle">
+      Choose <b>⋯ → Display location → Notch</b>.
+      <ul>
+        <li>The <b>456 pt</b> panel lines up with the camera cutout. The left ear holds <code>KEEL | [AGY][CDX][CC]</code>. The right holds the date stepper or live count.</li>
+        <li>The bold <b>19.5 pt Keel 2A</b> mark on the left wing reveals its spine from the bottom up, then its arms. The monochrome GPU animation uses only the mark’s geometry.</li>
+        <li>The smart <b>ALL</b> rule keeps the reading bare when all sources with data are included. Otherwise, compact glyphs show the active subset.</li>
+        <li>The <b>Live Activity Wing</b> passes through WAIT and ERR from every enabled source. Here, <code>WAIT · CMD</code> means <code>run_command</code> needs approval.</li>
+        <li>Hover or press <code>⌥⇧A</code> to expand. External displays get a synthetic notch. In fullscreen, move the pointer to the top edge to slide it into view.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
 
 ## English
 
@@ -28,7 +79,9 @@ With two or more sources enabled, the **multi-agent command bar** controls the v
 | `⌥1–3` | Toggle the first, second or third enabled source in display order. |
 | `⌥0` | Restore all enabled sources. |
 
-Each glyph has independent GPU motion. Antigravity shimmers, Codex rotates and Claude Code radiates. A small animated bridge marks an active relay. When filtered, the collapsed notch or menu bar shows a scope badge beside the reading. **WAIT/ERR alerts still pass through from every enabled source.**
+The GPU animates each monochrome glyph using only its geometry. Antigravity appears from top to bottom, Codex rotates smoothly, and Claude Code radiates outward from the center. The Keel mark appears in two phases, first up the spine from the bottom, then out along the arms. A subtle chevron (`›`) between agents points toward the agent receiving an active delegation.
+
+The collapsed notch and menu bar treat a selection as **ALL** when it includes every source with data for the current metric. Excluding a source with no data leaves the reading bare. Excluding one with data adds compact glyphs for the sources still selected. **WAIT/ERR alerts still pass through from every enabled source.**
 
 ### Read the five tabs
 
@@ -102,7 +155,9 @@ Keel 在同一个面板里展示 **Antigravity、Codex 和 Claude Code** 的 API
 | `⌥1–3` | 按显示顺序切换第一个、第二个或第三个已启用来源 |
 | `⌥0` | 恢复全部已启用来源 |
 
-各来源的 GPU 动效独立运行。Antigravity 显示扫光，Codex 旋转，Claude Code 向外发散。发生跨来源委派时，图标之间会出现动态连线。面板收起后，刘海或菜单栏的微标会注明当前筛选范围。**所有已启用来源的 WAIT/ERR 提醒都会保留。**
+GPU 只用单色图标自身的几何形状呈现动效。Antigravity 从上到下显现，Codex 平滑旋转，Claude Code 从中心向外展开。Keel 标志分两步显现，先沿主干自下而上，再沿分支向外展开。跨来源委派进行时，图标之间的小箭头（`›`）指向接收任务的一方。
+
+面板收起后，刘海和菜单栏会根据当前指标判断是否显示范围标记。如果选中的来源已覆盖全部有数据的来源，就按「ALL」处理，只显示读数。排除有数据的来源后，读数旁会显示当前选中来源的小图标。**所有已启用来源的 WAIT/ERR 提醒都会保留。**
 
 ### 五个标签页
 

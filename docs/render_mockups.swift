@@ -1,13 +1,11 @@
 // Render Keel SwiftUI views with synthetic data via ImageRenderer.
+// From the repository root (zsh):
+//   sources=(Sources/*.swift)
+//   swiftc -target "$(uname -m)-apple-macosx13.0" -warnings-as-errors ${sources:#Sources/main.swift} docs/render_mockups.swift \
+//     -framework Cocoa -framework Carbon -framework Security -framework UserNotifications -lsqlite3 -o /tmp/keel-render-mockups
+//   /tmp/keel-render-mockups docs && rm -f /tmp/keel-render-mockups
 import SwiftUI
 import AppKit
-
-// ── Antigravity logo wrapper using AGYLogo's optically-centered rect path ──
-private struct DemoAGYLogoShape: Shape {
-    func path(in rect: CGRect) -> SwiftUI.Path {
-        AGYLogo.swiftUIPath(in: rect)
-    }
-}
 
 // ── synthetic data builders ──
 func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
@@ -16,147 +14,95 @@ func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
                inputTokens: i, outputTokens: o, cacheRead: cr, cacheWrite: cw)
 }
 
-func period(_ scale: Double) -> PeriodUsage {
-    let models = [
-        m("carbon",   "Carbon",   108.6 * scale, max(1, Int(390 * scale)), Int(9_200_000 * scale), Int(510_000 * scale), Int(64_200_000 * scale)),
-        m("argon",    "Argon",     24.2 * scale, max(1, Int(112 * scale)), Int(2_250_000 * scale), Int(145_000 * scale), Int(12_800_000 * scale)),
-        m("neon",     "Neon",      31.4 * scale, max(1, Int(148 * scale)), Int(2_850_000 * scale), Int(210_000 * scale), Int(16_400_000 * scale)),
-        m("hydrogen", "Hydrogen",  56.8 * scale, max(1, Int(135 * scale)), Int(3_200_000 * scale), Int(310_000 * scale), Int(24_600_000 * scale)),
-        m("flash",    "Flash",      4.2 * scale, max(1, Int(164 * scale)), Int(2_400_000 * scale), Int(140_000 * scale), Int(9_800_000 * scale)),
-        m("claude",   "Claude",    34.8 * scale, max(1, Int(118 * scale)), Int(2_100_000 * scale), Int(190_000 * scale), Int(18_500_000 * scale)),
-    ]
-    let cost = models.reduce(0) { $0 + $1.cost }
-    let msgs = models.reduce(0) { $0 + $1.messages }
-    let tk = models.reduce(0) { $0 + $1.totalTokens }
-    let workspaces = [
-        WorkspaceUsage(name: "Keel", cost: cost * 0.62, tokens: Int(Double(tk) * 0.60), sessions: max(1, Int(14 * scale))),
-        WorkspaceUsage(name: "hyperframes", cost: cost * 0.25, tokens: Int(Double(tk) * 0.26), sessions: max(1, Int(8 * scale))),
-        WorkspaceUsage(name: "mia", cost: cost * 0.13, tokens: Int(Double(tk) * 0.14), sessions: max(1, Int(5 * scale))),
-    ]
-    return PeriodUsage(
-        cost: cost, models: models, totalMessages: msgs, totalTokens: tk,
-        cacheCliffs: max(1, Int(14 * scale)), cacheCliffCost: 11.42 * scale, workspaces: workspaces
-    )
-}
+// Keep the gallery on a single reporting date, with a complete week available for Time.
+private let demoDate = AppDate.gregorian.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 22))!
+private let demoSources: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
 
-func dailyMock(year: Int, month: Int) -> [DailyUsage] {
-    let vals: [Double] = [4, 7, 15, 42, 19, 11, 28, 165, 138, 192, 98, 84, 224, 248, 210, 56, 132, 74,
-                          96, 52, 34, 41, 29, 48, 24, 33, 118, 176, 129, 38, 154]
-    let cal = Calendar(identifier: .gregorian)
-    let comps = DateComponents(year: year, month: month, day: 1)
-    let daysInMonth = cal.date(from: comps).flatMap { cal.range(of: .day, in: .month, for: $0)?.count } ?? 30
-    return (0..<min(vals.count, daysInMonth)).map { i in
-        let v = vals[i]
-        func tk(_ s: Double) -> (Int, Int, Int) {
-            (Int(v * s * 6_500), Int(v * s * 1_200), Int(v * s * 520_000))
-        }
-        let c = tk(0.42), a = tk(0.09), n = tk(0.13), h = tk(0.21), fl = tk(0.03), cl = tk(0.12)
-        let mm = [
-            m("carbon",   "Carbon",   v * 0.42, 0, c.0,  c.1,  c.2),
-            m("argon",    "Argon",    v * 0.09, 0, a.0,  a.1,  a.2),
-            m("neon",     "Neon",     v * 0.13, 0, n.0,  n.1,  n.2),
-            m("hydrogen", "Hydrogen", v * 0.21, 0, h.0,  h.1,  h.2),
-            m("flash",    "Flash",    v * 0.03, 0, fl.0, fl.1, fl.2),
-            m("claude",   "Claude",   v * 0.12, 0, cl.0, cl.1, cl.2),
+private func dailyMock(_ source: AgentSource, codexWorkspace: String) -> [DailyUsage] {
+    let models: [ModelUsage]
+    let workspaces: [(String, Double)]
+    switch source {
+    case .antigravity:
+        models = [
+            m("carbon", "Carbon", 108.6, 390, 9_200_000, 510_000, 64_200_000),
+            m("hydrogen", "Hydrogen", 56.8, 135, 3_200_000, 310_000, 24_600_000),
+            m("neon", "Neon", 31.4, 148, 2_850_000, 210_000, 16_400_000),
+            m("argon", "Argon", 24.2, 112, 2_250_000, 145_000, 12_800_000),
+            m("flash", "Flash", 4.2, 164, 2_400_000, 140_000, 9_800_000),
         ]
-        let tot = mm.reduce(0) { $0 + $1.totalTokens }
-        let cliffs = (i % 4 == 0) ? 2 : (i % 3 == 0 ? 1 : 0)
-        return DailyUsage(dateString: String(format: "%04d-%02d-%02d", year, month, i + 1),
-                          day: i + 1, cost: v, totalTokens: tot, models: mm,
-                          cacheCliffs: cliffs, cacheCliffCost: Double(cliffs) * 0.85)
+        workspaces = [("Keel", 0.55), ("hyperframes", 0.32), ("mia", 0.13)]
+    case .codex:
+        models = [
+            m("gpt_sol", "GPT Sol", 68.4, 186, 3_204_061, 344_513, 42_542_848),
+            m("gpt_astra", "GPT Astra", 18.2, 51, 863_834, 95_342, 11_531_264),
+        ]
+        workspaces = [("Keel", 0.68), (codexWorkspace, 0.32)]
+    case .claudeCode:
+        models = [m("claude_opus", "Claude Opus", 48.6, 94, 1_410_000, 238_000, 23_200_000, 420_000)]
+        workspaces = [("mia", 0.72), ("hyperframes", 0.28)]
+    }
+    let weights = [42, 88, 124, 76, 35, 16, 118, 84, 143, 94, 168, 46, 23, 132, 85, 108]
+    return weights.enumerated().map { index, weight in
+        let scale = Double(weight) / 200
+        let rows = models.enumerated().map { offset, model in
+            let factor = scale * (0.7 + Double((index * 5 + offset * 3 + source.maskBit) % 7) / 10)
+            func scaled(_ n: Int) -> Int { Int((Double(n) * factor).rounded()) }
+            return m(model.id, model.name, model.cost * factor, scaled(model.messages), scaled(model.inputTokens),
+                     scaled(model.outputTokens), scaled(model.cacheRead), scaled(model.cacheWrite))
+        }
+        let cost = rows.reduce(0) { $0 + $1.cost }
+        let tokens = rows.reduce(0) { $0 + $1.totalTokens }
+        var remaining = tokens
+        let usage = workspaces.enumerated().map { offset, item in
+            let count = offset == workspaces.count - 1 ? remaining : Int(Double(tokens) * item.1)
+            remaining -= count
+            return WorkspaceUsage(name: item.0, cost: cost * item.1, tokens: count, sessions: max(1, Int(item.1 * scale * 10)))
+        }
+        let cliffs = source == .antigravity && index % 3 == 0 ? 2 : 0
+        return DailyUsage(dateString: String(format: "2026-12-%02d", index + 1), day: index + 1, cost: cost,
+                          totalTokens: tokens, models: rows, cacheCliffs: cliffs,
+                          cacheCliffCost: Double(cliffs) * 0.85, workspaces: usage)
     }
 }
 
 func iv(_ sh: Double, _ eh: Double, _ model: String?) -> ActiveInterval {
     ActiveInterval(startSec: Int(sh * 3600), endSec: Int(eh * 3600), model: model)
 }
-func day(_ ivs: [ActiveInterval]) -> DayTimeUsage {
-    DayTimeUsage(intervals: ivs, totalSeconds: ivs.reduce(0) { $0 + $1.durationSeconds })
-}
 
-func dayKey(_ d: Date) -> String {
-    let c = Calendar(identifier: .gregorian)
-    let p = c.dateComponents([.year, .month, .day], from: d)
-    return String(format: "%04d-%02d-%02d", p.year!, p.month!, p.day!)
-}
-
-func timeMock() -> (TimeData, [String: Int]) {
-    let cal = Calendar(identifier: .gregorian)
-    let today = Date()
-    let wd = cal.component(.weekday, from: today)
-    let backToMon = (wd + 5) % 7
-    let monday = cal.date(byAdding: .day, value: -backToMon, to: today)!
-    let C = "carbon", A = "argon", N = "neon", H = "hydrogen", F = "flash", CL = "claude"
-    let patterns: [[ActiveInterval]] = [
-        [iv(9.2, 10.4, C), iv(10.8, 12.2, N), iv(14.1, 16.4, C), iv(21.0, 22.3, CL)],
-        [iv(8.9, 9.4, F), iv(9.7, 12.5, C), iv(13.6, 14.3, A), iv(15.0, 18.0, H), iv(20.4, 21.2, N)],
-        [iv(10.0, 10.6, A), iv(11.1, 13.0, C), iv(14.2, 17.6, H), iv(21.8, 23.0, CL)],
-        [iv(9.1, 9.5, F), iv(9.8, 12.1, C), iv(13.1, 13.7, N), iv(14.3, 18.8, C)],
-        [iv(8.6, 9.2, CL), iv(9.5, 11.7, H), iv(13.2, 16.9, C), iv(17.3, 17.9, F), iv(21.4, 23.2, N)],
-        [iv(10.8, 12.4, C), iv(15.2, 16.3, H)],
-        [iv(19.8, 20.5, A), iv(21.0, 22.7, C)],
-    ]
-    var days: [String: DayTimeUsage] = [:]
-    for i in 0..<7 {
-        let d = cal.date(byAdding: .day, value: i, to: monday)!
-        days[dayKey(d)] = day(patterns[i])
+private func timeMock() -> (time: TimeData, year: [String: Int], overlaps: Bool) {
+    let cal = AppDate.gregorian
+    var bySource: [AgentSource: [String: DayTimeUsage]] = [:]
+    let yearStart = cal.date(from: DateComponents(year: 2026, month: 1, day: 1))!
+    for offset in 0..<cal.ordinality(of: .day, in: .year, for: demoDate)! {
+        let date = cal.date(byAdding: .day, value: offset, to: yearStart)!
+        let key = AppDate.dayKey(date)
+        let weekday = cal.component(.weekday, from: date)
+        let weekend = weekday == 1 || weekday == 7
+        let noise = Double((offset * 53 + offset / 7 * 17) % 100) / 100
+        if key < "2026-12-01" && ((weekend && noise < 0.45) || offset % 31 == 0) { continue }
+        let load = (0.25 + 0.75 * Double(offset) / 350) * (0.36 + noise * 0.69) * (weekend ? 0.42 : 1)
+        let start = (weekend ? 10.5 : 8.5) + noise * 1.6
+        let afternoon = 13.1 + noise
+        let morning = iv(start, start + 2.7 * load, offset % 3 == 0 ? "neon" : "carbon")
+        let coding = iv(afternoon, afternoon + 2.3 * load, "hydrogen")
+        let relay = iv(afternoon + 1.8 * load, afternoon + 4.9 * load, offset % 2 == 0 ? "gpt_sol" : "gpt_astra")
+        let review = iv(19.7 + noise, 19.7 + noise + 1.5 * load, "claude_opus")
+        bySource[.antigravity, default: [:]][key] = ExternalParsersLogic.unionDayIntervals([morning, coding])
+        bySource[.codex, default: [:]][key] = ExternalParsersLogic.unionDayIntervals([relay])
+        bySource[.claudeCode, default: [:]][key] = ExternalParsersLogic.unionDayIntervals([review])
     }
-    let comps = cal.dateComponents([.year, .month], from: today)
-    let monthStart = cal.date(from: comps)!
-    let range = cal.range(of: .day, in: .month, for: today)!
-    for dnum in range {
-        let d = cal.date(byAdding: .day, value: dnum - 1, to: monthStart)!
-        let k = dayKey(d)
-        if days[k] == nil {
-            let r = Double((dnum * 37) % 11) / 11.0
-            if r > 0.3 {
-                days[k] = day([iv(9 + r * 2, 11 + r * 4, C), iv(15 + r, 16 + r * 2, r > 0.65 ? H : CL)])
-            }
-        }
-    }
-    var year: [String: Int] = [:]
-    let y = comps.year!
-    for mo in 1...12 {
-        let mc = DateComponents(year: y, month: mo)
-        let md = cal.date(from: mc)!
-        let mr = cal.range(of: .day, in: .month, for: md)!
-        for dnum in mr {
-            let d = cal.date(from: DateComponents(year: y, month: mo, day: dnum))!
-            if d > today { continue }
-            let weekday = cal.component(.weekday, from: d)
-            let weekend = (weekday == 1 || weekday == 7)
-            let base = 0.22 + 0.68 * (Double(mo) / 12.0)
-            let noise = Double((dnum * 53 + mo * 17) % 100) / 100.0
-            var hrs = base * noise * (weekend ? 0.4 : 1.0) * 8
-            if mo < 4 { hrs *= 0.35 }
-            year[dayKey(d)] = Int(hrs * 3600)
-        }
-    }
-    return (TimeData(gapMinutes: 10, days: days), year)
-}
-
-func sess(_ pid: Int, _ id: String, _ cwd: String, _ status: SessionStatus,
-          waitingFor: String? = nil, waitingToolName: String? = nil,
-          hasError: Bool = false, faultReason: String? = nil, swarmWorkerCount: Int = 0,
-          agoSec: Double, entrypoint: String = "cli",
-          parentSessionId: String? = nil) -> SessionInfo {
-    let now = Date().timeIntervalSince1970 * 1000
-    return SessionInfo(pid: pid, sessionId: id, cwd: cwd, status: status,
-                       waitingFor: waitingFor, startedAt: now - agoSec * 1000 - 7_200_000,
-                       updatedAt: now - agoSec * 1000, statusUpdatedAt: now - agoSec * 1000,
-                       version: "1.5.9", kind: nil, entrypoint: entrypoint,
-                       isInternal: parentSessionId != nil, parentSessionId: parentSessionId,
-                       waitingToolName: waitingToolName, hasError: hasError,
-                       faultReason: faultReason, swarmWorkerCount: swarmWorkerCount)
+    let merged = ExternalParsersLogic.combineAttributedTimeDays(AgentSource.allCases.compactMap { bySource[$0] })
+    let month = merged.days.filter { $0.key.hasPrefix("2026-12-") }
+    return (TimeData(gapMinutes: 10, days: month), merged.days.mapValues(\.totalSeconds), merged.hasMergedOverlaps)
 }
 
 @MainActor
-func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
+private func makeDemoScan(epoch: UInt64) -> SessionScan {
     let nowDate = Date()
     let nowMs = nowDate.timeIntervalSince1970 * 1000
-    let keelWorkspace = "/Users/lijiakun/Developer/Keel"
-    let mia  = "/Users/lijiakun/Developer/mia"
-    let hf   = "/Users/lijiakun/Developer/hyperframes"
+    let keelWorkspace = "/Users/demo/Developer/Keel"
+    let mia  = "/Users/demo/Developer/mia"
+    let hf   = "/Users/demo/Developer/hyperframes"
 
     let parentKey = SessionKey(source: .antigravity, rawId: "a1aa0001-0000-0000-0000-000000000001")
     let childKey = SessionKey(source: .codex, rawId: "019cf5a1-cdx-run-0001")
@@ -171,13 +117,13 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             waitingFor: nil, startedAt: nowMs - 7_200_000, updatedAt: nowMs - 12_000, statusUpdatedAt: nowMs - 12_000,
             version: "1.6.0", kind: "cli", entrypoint: "cli", isInternal: false, parentSessionId: nil,
             swarmWorkerCount: 2, source: .antigravity,
-            liveActivity: "Orchestrating Stage 2 Live & Replay verification"
+            liveActivity: "Checking session replay and live telemetry"
         ),
         SessionInfo(
             pid: 6108, sessionId: childKey.rawId, cwd: keelWorkspace, status: .busy,
             waitingFor: nil, startedAt: nowMs - 240_000, updatedAt: nowMs - 4_000, statusUpdatedAt: nowMs - 4_000,
             version: "0.42.0", kind: "codex-exec", entrypoint: "codex", isInternal: false, parentSessionId: nil,
-            source: .codex, liveActivity: "Edit Views_InstrumentSession.swift"
+            source: .codex, liveActivity: "Edit the radar layout"
         ),
         SessionInfo(
             pid: 6109, sessionId: drainingKey.rawId, cwd: keelWorkspace, status: .idle,
@@ -235,7 +181,7 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             childThreadId: "019cf5a1-cdx-wait-0003",
             workDir: keelWorkspace,
             isWorktree: true,
-            title: "Confirm synthetic replay badge wording",
+            title: "Review replay badge wording",
             model: "gpt-5.4",
             effort: "medium",
             round: 2,
@@ -264,11 +210,11 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
         ),
     ]
 
-    let enabled: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
+    let pids = Set(rawSessions.map(\.pid))
     let resolution = SessionLogic.reconcileDelegationsDetailed(
         sessions: rawSessions,
         manifests: manifests,
-        alivePids: [6101, 6108, 6109, 6201, 6202, 6301],
+        alivePids: pids,
         authorizedOrphanSources: [.codex, .claudeCode],
         now: nowDate.timeIntervalSince1970
     )
@@ -286,101 +232,55 @@ func makeDemoLiveSnapshot() -> LiveSessionSnapshot {
             model: "claude-sonnet-4-6", usedTokens: 165_000, cacheHitRatio: 0.88,
             runtimeContextLimit: 200_000, lastPlannerTurnAt: nowDate.addingTimeInterval(-40), now: nowDate),
     ]
-    return LiveSessionSnapshot(
-        revision: 1,
+    return SessionScan(
         scannedAt: nowDate.timeIntervalSince1970,
+        sessions: resolution.sessions,
         resolution: resolution,
         labels: [keelWorkspace: "Keel", mia: "mia", hf: "hyperframes"],
-        targetsByKey: [:],
+        anyDoneUnseen: true, doneUnseenIds: [miaClaudeKey.rawId], doneUnseenKeys: [miaClaudeKey],
         titlesByKey: [
-            parentKey: "Swarm coordinator: Multi-Harness Stage 2",
-            hfWaitKey: "Launch film keyframe choreography",
+            parentKey: "Verify session replay",
+            hfWaitKey: "Review motion keyframes",
             hfErrKey: "Deterministic GSAP seek adapter",
-            miaClaudeKey: "Gemini 4 Carbon nutrition pipeline",
+            miaClaudeKey: "Compare recipe nutrition estimates",
         ],
         instructionsByKey: [
-            parentKey: "Orchestrating Stage 2 Live & Replay verification",
-            hfWaitKey: "Confirm target aspect ratio and 60fps render preset before exporting",
-            hfErrKey: "Audit frame-0 initial transforms across sub-compositions",
-            miaClaudeKey: "Benchmark structured output latency across Carbon vs Flash",
+            parentKey: "Checking session replay and live telemetry",
+            hfWaitKey: "Approve export",
+            hfErrKey: "Check frame zero",
+            miaClaudeKey: "Benchmark structured output latency",
         ],
         contextSnapshotsByKey: ctxByKey,
-        doneUnseenKeys: [miaClaudeKey],
-        enabledSources: enabled
+        enabledSources: demoSources, sourceAuthEpoch: epoch,
+        rawObservedSessions: rawSessions, delegationManifests: manifests, alivePids: pids
     )
 }
 
 @MainActor
 func populateSessions(_ s: UsageStore) {
-    let keelWorkspace = "/Users/lijiakun/Developer/Keel"
-    let mia  = "/Users/lijiakun/Developer/mia"
-    let hf   = "/Users/lijiakun/Developer/hyperframes"
-    s.sessionStore.sessions = [
-        sess(6101, "a1aa0001-0000-0000-0000-000000000001", keelWorkspace, .busy, swarmWorkerCount: 5, agoSec: 38, entrypoint: "cli"),
-        sess(6102, "a1aa0002-0000-0000-0000-000000000002", keelWorkspace, .idle, agoSec: 5 * 60, entrypoint: "antigravity-ide",
-             parentSessionId: "a1aa0001-0000-0000-0000-000000000001"),
-        sess(6201, "b2bb0001-0000-0000-0000-000000000001", hf,   .waiting,
-             waitingFor: "tool confirmation", waitingToolName: "run_command", agoSec: 2 * 60, entrypoint: "cli"),
-        sess(6202, "b2bb0002-0000-0000-0000-000000000002", hf,   .idle,
-             hasError: true, faultReason: "429 RATE LIMIT", agoSec: 44 * 60, entrypoint: "antigravity"),
-        sess(6301, "c3cc0001-0000-0000-0000-000000000001", mia,  .idle, agoSec: 9 * 60, entrypoint: "cli"),
-        sess(6302, "c3cc0002-0000-0000-0000-000000000002", mia,  .idle, agoSec: 2 * 3600, entrypoint: "antigravity-ide"),
-    ]
-    s.sessionStore.labels = [keelWorkspace: "Keel", mia: "mia", hf: "hyperframes"]
-    s.sessionStore.titles = [
-        "a1aa0001-0000-0000-0000-000000000001": "Swarm coordinator for Keel telemetry",
-        "a1aa0002-0000-0000-0000-000000000002": "SQLite WAL immutable fallback",
-        "b2bb0001-0000-0000-0000-000000000001": "Launch film keyframe choreography",
-        "b2bb0002-0000-0000-0000-000000000002": "Deterministic GSAP seek adapter",
-        "c3cc0001-0000-0000-0000-000000000001": "Gemini 4 Carbon nutrition pipeline",
-        "c3cc0002-0000-0000-0000-000000000002": "Multi-agent verification workflow",
-    ]
-    s.sessionStore.instructions = [
-        "a1aa0001-0000-0000-0000-000000000001": "Sync live waiting gates, cache cliffs, burn ETA, and SQLite replay anatomy",
-        "a1aa0002-0000-0000-0000-000000000002": "Add unit tests for conversation_summaries.db read-only fallback",
-        "b2bb0001-0000-0000-0000-000000000001": "Confirm target aspect ratio and 60fps render preset before exporting",
-        "b2bb0002-0000-0000-0000-000000000002": "Audit frame-0 initial transforms across sub-compositions",
-        "c3cc0001-0000-0000-0000-000000000001": "Benchmark structured output latency across Carbon vs Flash",
-        "c3cc0002-0000-0000-0000-000000000002": "Run parallel review workflow on PR #42",
-    ]
-    s.sessionStore.doneUnseen = [
-        "a1aa0002-0000-0000-0000-000000000002",
-        "c3cc0001-0000-0000-0000-000000000001",
-    ]
-    s.sessionStore.anyDoneUnseen = true
+    let sessions = s.sessionStore
+    // SessionStore has no public preview setter for its atomic snapshot. Feed the
+    // synthetic scan through the existing monitor callback without starting it.
+    guard let monitor = Mirror(reflecting: sessions).children.compactMap({ $0.value as? SessionMonitor }).first,
+          let publish = Mirror(reflecting: monitor).descendant("onChange") as? (SessionScan) -> Void else {
+        fatalError("SessionMonitor preview callback unavailable")
+    }
+    publish(makeDemoScan(epoch: sessions.liveSnapshot.sourceAuthEpoch))
+    precondition(sessions.activeRelayEdges.contains { $0.from == .antigravity && $0.to == .codex })
+    precondition(sessions.filteredLiveCount > 0 && sessions.sourceLiveStatuses.count == demoSources.count)
     let now = Date()
-    s.sessionStore.contextSnapshots = [
-        "a1aa0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "gemini-4-carbon", usedTokens: 340_000, cacheHitRatio: 0.84,
-            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-55), now: now, compactionCount: 1),
-        "a1aa0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-4-neon", usedTokens: 185_000, cacheHitRatio: 0.78,
-            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-90), now: now),
-        "b2bb0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "claude-opus-5-5-high", usedTokens: 690_000, cacheHitRatio: 0.72,
-            runtimeContextLimit: 840_000, lastPlannerTurnAt: now.addingTimeInterval(-225), now: now),
-        "b2bb0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-4-hydrogen", usedTokens: 472_000, cacheHitRatio: 0.81,
-            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-420), now: now),
-        "c3cc0001-0000-0000-0000-000000000001": SessionContextSnapshot.make(
-            model: "gemini-4-carbon", usedTokens: 410_000, cacheHitRatio: 0.88,
-            runtimeContextLimit: 512_000, lastPlannerTurnAt: now.addingTimeInterval(-40), now: now),
-        "c3cc0002-0000-0000-0000-000000000002": SessionContextSnapshot.make(
-            model: "gemini-3.8-flash", usedTokens: 120_000, cacheHitRatio: 0.75,
-            runtimeContextLimit: 256_000, lastPlannerTurnAt: now.addingTimeInterval(-120), now: now),
-    ]
     s.sessionStore.liveTPS = LiveTPSSnapshot(
         currentTPS: 142.6,
         peakTPS: 168.4,
         perSessionTPS: [
             "a1aa0001-0000-0000-0000-000000000001": 94.2,
-            "a1aa0002-0000-0000-0000-000000000002": 48.4,
+            "019cf5a1-cdx-run-0001": 48.4,
         ],
         sparkline: [52, 68, 84, 79, 96, 118, 134, 152, 168.4, 156, 138, 146, 142.6],
         isWorking: true,
         shouldShowInNotch: true,
         shouldShowInMenuBar: true,
-        activeSubagentCount: 5,
+        activeSubagentCount: 2,
         activeGeneratingCount: 2,
         thinkingSessionCount: 0
     )
@@ -504,6 +404,48 @@ func scopedCap(_ id: String?, _ model: String, used: Double, resetHours: Double)
                     is_active: true)
 }
 
+private func externalQuotas(_ nowTs: Date) -> (codex: OAuthUsage, claude: OAuthUsage) {
+    let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
+        rateLimits: [
+            "codex": CodexRateLimitEntry(
+                limitId: "codex", planType: "plus",
+                primary: .init(usedPercent: 34, windowMinutes: 300, resetsAtEpoch: nowTs.timeIntervalSince1970 + 3.1 * 3600),
+                secondary: .init(usedPercent: 19, windowMinutes: 10080, resetsAtEpoch: nowTs.timeIntervalSince1970 + 112 * 3600),
+                eventTimestamp: nowTs.timeIntervalSince1970 - 120
+            ),
+        ],
+        authPlanTier: "ChatGPT Plus",
+        authEmail: "demo@openai.demo",
+        hasAuth: true,
+        now: nowTs
+    )!
+    let codexQuota = OAuthUsage(
+        codex: codexObservedUsage,
+        five_hour: OAuthUsageWindow(utilization: 0),
+        planTier: codexObservedUsage.planTier,
+        planSnapshot: PlanQuotaSnapshot(codex: codexObservedUsage, planTier: codexObservedUsage.planTier)
+    )
+    let claudePlanSnap = PlanQuotaSnapshot(
+        fiveHour: PlanQuotaWindowInput(label: "Claude · 5h", utilization: 58, resetsAt: nowTs.addingTimeInterval(1.7 * 3600), durationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, durationTag: "5H"),
+        sevenDay: PlanQuotaWindowInput(label: "Claude · 7d", utilization: 41, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
+        sevenDaySonnet: PlanQuotaWindowInput(label: "Sonnet · 7d", utilization: 29, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
+        planTier: "Claude Max",
+        accountEmail: "demo@anthropic.demo",
+        hasExtraUsageEnabled: true
+    )
+    let claudeQuota = OAuthUsage(
+        five_hour: OAuthUsageWindow(utilization: 58, resets_at: resetIn(1.7), label: "Claude · 5h"),
+        seven_day: OAuthUsageWindow(utilization: 41, resets_at: resetIn(96), label: "Claude · Weekly"),
+        extra_usage: OAuthExtraUsage(is_enabled: true, used_credits: 4850, monthly_limit: 20000),
+        seven_day_sonnet: OAuthUsageWindow(utilization: 29, resets_at: resetIn(96), label: "Sonnet · Weekly"),
+        limits: nil,
+        accountEmail: "demo@anthropic.demo",
+        planTier: "Claude Max",
+        planSnapshot: claudePlanSnap
+    )
+    return (codexQuota, claudeQuota)
+}
+
 @MainActor
 func makeStore(
     tab: DisplayTab,
@@ -512,63 +454,72 @@ func makeStore(
     preset: TelemetryThemePreset = .monolith,
     visualMode: TelemetryVisualMode = .instrument,
     geminiUsed: Double = 22,
-    claudeUsed: Double = 64
+    claudeUsed: Double = 64,
+    codexWorkspace: String = "Yab"
 ) -> UsageStore {
-    let s = UsageStore()
-    let cal = Calendar(identifier: .gregorian)
-    let now = cal.dateComponents([.year, .month], from: Date())
+    let s = UsageStore(nowProvider: { demoDate }, enabledExternalSourcesOverride: [],
+                       syncEnabledOverride: false, skipInitialSystemProbes: true)
+    s.menuBarMetric = .followTab
+    s.selectedPeriodScope = .month
+    s.updateService.setPreviewState(UpdateCheckerState(currentVersion: SemanticVersion(major: 1, minor: 0, patch: 0)))
     s.language = .en
     s.themePreset = preset
     s.visualMode = visualMode
     s.displayMode = notch ? .notch : .menubar
     s.hasOAuthToken = true
     s.selectedTab = tab
-    s.viewingYear = now.year!
-    s.viewingMonth = now.month!
-    s.viewingTimeYear = now.year!
-    s.isLoading = false
-    let tPeriod = period(0.14)
-    let wPeriod = period(0.68)
-    let mPeriod = period(1.0)
-    let daily = dailyMock(year: now.year!, month: now.month!)
-    let (td, year) = timeMock()
-    s.today = tPeriod
-    s.week = wPeriod
-    s.month = mPeriod
-    s.currentMonthData = mPeriod
-    s.dailyBreakdown = daily
-    s.lastUpdate = Date()
-    s.currentTimeData = td
-    s.viewingTimeData = td
-    s.yearTimeDays = year
-    s.timeRange = range
-    s.currentMonthLoadPhase = .loaded(CurrentMonthBundle(
-        today: tPeriod,
-        week: wPeriod,
-        month: mPeriod,
-        dailyBreakdown: daily,
-        time: td
-    ))
-    s.yearLoadPhase = .loaded(year)
-    func agyAttr(_ p: PeriodUsage) -> UsageSourceBreakdown {
-        UsageSourceBreakdown(
-            requestedSources: [.antigravity],
-            entries: [SourceUsageShare(source: .antigravity, costUSD: p.cost, totalTokens: p.totalTokens, isAvailable: true, isPartial: false)],
-            totalCostUSD: p.cost,
-            totalTokens: p.totalTokens,
-            workspaceKnownSourcesByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, Set([AgentSource.antigravity])) }),
-            workspaceSharesAreApproximate: false,
-            localWorkspaceCostByName: Dictionary(uniqueKeysWithValues: p.workspaces.map { ($0.name, $0.cost) })
-        )
+    let dailyBySource = AgentSource.allCases.map { (source: $0, daily: dailyMock($0, codexWorkspace: codexWorkspace)) }
+    let merged = ExternalParsersLogic.combineAttributedDailyBreakdowns(dailyBySource)
+    func period(from firstKey: String) -> (PeriodUsage, UsageSourceBreakdown) {
+        let inputs = dailyBySource.map { item in
+            let days = item.daily.filter { $0.dateString >= firstKey }
+            let usage = ExternalParsersLogic.periodUsageFromDailyPreservingWorkspaces(days)
+            return ExternalParsersLogic.SourcePeriodInput(source: item.source, period: usage, isAvailable: true)
+        }
+        let result = ExternalParsersLogic.combineAttributedPeriodUsages(inputs)
+        precondition(result.breakdown.isConserved(against: result.period))
+        return (result.period, result.breakdown)
     }
+    let calendar = s.currentCalendarIdentity()
+    let (today, todaySplit) = period(from: calendar.localDayKey)
+    let (week, weekSplit) = period(from: calendar.weekStartDayKey)
+    let (month, monthSplit) = period(from: calendar.yearMonthKey)
+    let activity = timeMock()
+    precondition(activity.overlaps && month.models.count == 8 && month.workspaces.count == (codexWorkspace == "Yab" ? 4 : 3))
+    s.today = today
+    s.week = week
+    s.month = month
+    s.currentMonthData = month
+    s.dailyBreakdown = merged.daily
+    s.lastUpdate = Date()
+    s.currentTimeData = activity.time
+    s.viewingTimeData = activity.time
+    s.yearTimeDays = activity.year
+    s.timeRange = range
+    s.selectedWeekMonday = TimeLogic.date(fromDayKey: "2026-12-07")
+    s.currentMonthLoadPhase = .loaded(CurrentMonthBundle(
+        today: today, week: week, month: month, dailyBreakdown: merged.daily, time: activity.time
+    ))
+    s.yearLoadPhase = .loaded(activity.year)
+    let nowTs = Date()
+    let quotas = externalQuotas(nowTs)
     s.setPreviewMultiSource(
-        state: DataSourceSelectionState(enabledSources: [.antigravity], selectedPlanSource: .antigravity),
-        currentAttributions: [.today: agyAttr(tPeriod), .week: agyAttr(wPeriod), .month: agyAttr(mPeriod)]
+        state: DataSourceSelectionState(enabledSources: demoSources, activeSources: demoSources),
+        hasLocalData: [.antigravity: true, .codex: true, .claudeCode: true],
+        quotas: [
+            .codex: .ready(snapshot: quotas.codex, source: .live, updatedAt: nowTs, notice: .none),
+            .claudeCode: .ready(snapshot: quotas.claude, source: .live, updatedAt: nowTs, notice: .none),
+        ],
+        currentAttributions: [.today: todaySplit, .week: weekSplit, .month: monthSplit.withDailyModelSources(merged.dailyModelSources)],
+        currentTimeHasMergedOverlaps: activity.overlaps,
+        currentDailyModelSources: merged.dailyModelSources
     )
+    s.isLoading = false
     s.workspaceGitOutcomes = [
         "Keel": WorkspaceGitOutcome(workspaceName: "Keel", status: .gitRepo, commitCount: 18, insertions: 2420, deletions: 680),
         "hyperframes": WorkspaceGitOutcome(workspaceName: "hyperframes", status: .gitRepo, commitCount: 0, insertions: 0, deletions: 0, hasUncommittedChanges: true),
         "mia": WorkspaceGitOutcome(workspaceName: "mia", status: .nonGitDirectory),
+        "Yab": WorkspaceGitOutcome(workspaceName: "Yab", status: .gitRepo, commitCount: 4, insertions: 214, deletions: 82),
     ]
     let quotaPrev = OAuthUsage(
         five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - 18), resets_at: resetIn(2.4), label: "Gemini Models"),
@@ -579,7 +530,7 @@ func makeStore(
             scopedCap("gemini_weekly", "Gemini · Weekly", used: 38, resetHours: 120),
             scopedCap("claude_partner_weekly", "Claude & GPT · Weekly", used: 11, resetHours: 144),
         ]),
-        accountEmail: "jiakun@google-one.demo",
+        accountEmail: "demo@google-one.demo",
         planTier: "Google AI Ultra",
         promptCredits: 1850,
         flowCredits: 4200,
@@ -594,17 +545,17 @@ func makeStore(
             scopedCap("gemini_weekly", "Gemini · Weekly", used: 41, resetHours: 120),
             scopedCap("claude_partner_weekly", "Claude & GPT · Weekly", used: 12, resetHours: 144),
         ]),
-        accountEmail: "jiakun@google-one.demo",
+        accountEmail: "demo@google-one.demo",
         planTier: "Google AI Ultra",
         promptCredits: 1850,
         flowCredits: 4200,
         flexCredits: 950
     )
-    let nowTs = Date()
     s.subscriptionQuota = quota
     s.quotaState = .ready(snapshot: quota, source: .live, updatedAt: nowTs, notice: .none)
     s.recordLiveQuotaBurnSamples(quotaPrev, at: nowTs.addingTimeInterval(-15 * 60))
     s.recordLiveQuotaBurnSamples(quota, at: nowTs)
+    precondition(demoSources.allSatisfy { s.effectiveQuotaPhase(for: $0).snapshot != nil })
     populateSessions(s)
     return s
 }
@@ -624,27 +575,64 @@ struct DemoPopover: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Match the app header without mixing the Keel mark into the command bar.
-            HStack(alignment: .center, spacing: 8) {
-                Group {
-                    if store.dataSources.hasMultipleSources {
+            header
+            panelBody
+                .frame(width: AGYTheme.panelWidth)
+                .padding(.horizontal, notch ? 18 : 0)
+        }
+        .frame(width: notch ? AGYTheme.panelWidth + 36 : AGYTheme.panelWidth)
+        .background(ZStack {
+            notch ? Color.clear : theme.canvas
+            ArchivalGrainOverlay()
+        })
+        .environment(\.localizer, loc)
+        .environment(\.agyTheme, theme)
+        .environment(\.telemetryStaticRender, true)
+        .environment(\.colorScheme, (dark || notch) ? .dark : .light)
+    }
+
+    @Environment(\.displayScale) private var displayScale
+
+    @ViewBuilder
+    private var header: some View {
+        let multiple = store.dataSources.enabledSources.count >= 2
+        if notch {
+            HStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    if multiple {
+                        monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
+                        Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
+                        AgentCommandStrip(store: store, sessionStore: store.sessionStore, iconSize: 13, bridgeWidth: 7)
+                    } else if let source = store.dataSources.singleActiveSource {
+                        SingleSourceHeader(source: source, sessionStore: store.sessionStore)
+                    }
+                }.fixedSize().frame(width: 112, alignment: .leading)
+                Color.clear.frame(width: DemoNotch.cameraWidth + 12)
+                headerAccessory.frame(width: 112, height: 20, alignment: .trailing)
+            }
+            .frame(height: 32)
+            .padding(.horizontal, 18).padding(.bottom, 4)
+        } else {
+            ZStack {
+                HStack(spacing: 8) {
+                    if multiple {
                         AgentCommandStrip(store: store, sessionStore: store.sessionStore)
                     } else if let source = store.dataSources.singleActiveSource {
                         SingleSourceHeader(source: source, sessionStore: store.sessionStore)
                     }
+                    Spacer(minLength: 4)
+                    headerAccessory.frame(height: 20, alignment: .trailing)
                 }
-                .frame(height: 20, alignment: .leading)
-
-                Spacer(minLength: 4)
-
-                headerAccessory
-                    .frame(height: 20, alignment: .trailing)
+                if multiple {
+                    monoText("KEEL", 10, weight: .semibold, color: theme.inkSecondary, tracking: 2.2)
+                }
             }
-            .frame(height: 20)
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
+            .frame(height: 20).padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
+        }
+    }
 
+    private var panelBody: some View {
+        VStack(spacing: 0) {
             // Full-bleed Grid Tab Bar
             TelemetryTabBar(
                 items: visibleTabs,
@@ -673,7 +661,7 @@ struct DemoPopover: View {
                         sessionStore: store.sessionStore,
                         visualMode: store.visualMode,
                         showSourceBadges: true,
-                        previewSnapshot: makeDemoLiveSnapshot()
+                        previewSnapshot: store.sessionStore.liveSnapshot
                     )
                 case .subscription:
                     SubscriptionView(store: store)
@@ -719,17 +707,6 @@ struct DemoPopover: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
         }
-        .frame(width: AGYTheme.panelWidth)
-        .background(
-            ZStack {
-                notch ? Color.clear : theme.canvas
-                ArchivalGrainOverlay()
-            }
-        )
-        .environment(\.localizer, loc)
-        .environment(\.agyTheme, theme)
-        .environment(\.telemetryStaticRender, true)
-        .environment(\.colorScheme, (dark || notch) ? .dark : .light)
     }
 
     @ViewBuilder
@@ -752,16 +729,16 @@ struct DemoPopover: View {
                 onIncrement: {}
             )
         case .session:
-            Text(String(format: loc("liveTagFmt"), store.sessionStore.liveCount))
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(theme.inkSecondary)
+            let sessions = store.sessionStore
+            let count = sessions.hasCompletedInitialScan ? sessions.filteredLiveCount : sessions.liveCount
+            monoText(String(format: loc("liveTagFmt"), count), 9.5, weight: .semibold, color: theme.inkSecondary)
         case .subscription:
-            if !store.dataSources.hasMultipleSources {
-                let tier = store.effectiveQuotaPhase(for: .antigravity).snapshot?.planTier ?? store.subscriptionQuota?.planTier ?? "GOOGLE AI ULTRA"
+            if let source = store.dataSources.singleActiveSource {
+                let tier = store.planSourceSummary(for: source).planTier
                 if let badge = formatPlanTierBadge(tier) {
                     let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
-                        DemoAGYLogoShape().fill(badgeColor).frame(width: 8, height: 8)
+                        AgentSourceIcon(source: source, size: 8, color: badgeColor)
                         Text(badge)
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundColor(badgeColor)
@@ -784,7 +761,8 @@ struct DemoNotch: View {
     @ObservedObject var store: UsageStore
     let loc: Localizer
 
-    private let menuBarHeight: CGFloat = 28
+    static let cameraWidth: CGFloat = 185
+    private let menuBarHeight: CGFloat = 32
 
     private var wallpaper: some View {
         LinearGradient(
@@ -806,19 +784,39 @@ struct DemoNotch: View {
             Spacer()
             Image(systemName: "battery.100")
             Image(systemName: "wifi")
-            Text("Mon 16:30")
+            Text("Wed 22:00")
         }
         .font(.system(size: 12))
         .foregroundColor(.white.opacity(0.9))
         .padding(.horizontal, 16)
         .frame(height: menuBarHeight)
         .background(Color.black.opacity(0.28))
-        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var camera: some View {
+        NotchShape().fill(Color.black)
+            .overlay(NotchShape().stroke(.white.opacity(0.10), lineWidth: 0.5))
+            .frame(width: Self.cameraWidth, height: menuBarHeight)
+            .overlay(Circle().fill(Color(white: 0.08)).frame(width: 8, height: 8)
+                .overlay(Circle().fill(Color.indigo.opacity(0.36)).frame(width: 4, height: 4)))
+    }
+
+    private func pill(_ label: String, sessions: SessionStore, vm: NotchViewModel) -> some View {
+        VStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .tracking(0.8)
+                .foregroundColor(.white.opacity(0.88))
+            CompactNotchView(store: store, sessionStore: sessions, vm: vm,
+                             notchWidth: Self.cameraWidth, notchHeight: menuBarHeight)
+                .background(NotchShape().fill(.black))
+                .overlay(NotchShape().stroke(.white.opacity(0.18), lineWidth: 1))
+        }.fixedSize()
     }
 
     private var liveWingPreview: some View {
         let vm = NotchViewModel()
-        vm.closedNotchSize = CGSize(width: 185, height: 28)
+        vm.closedNotchSize = CGSize(width: Self.cameraWidth, height: menuBarHeight)
         vm.activeWing = .waiting(
             sessionId: "b2bb0001-0000-0000-0000-000000000001",
             workspace: "hyperframes",
@@ -838,97 +836,57 @@ struct DemoNotch: View {
         )
         vm.waitingToolName = "run_command"
 
-        let thinkStore = makeStore(tab: .session, notch: true)
-        thinkStore.sessionStore.liveTPS = LiveTPSSnapshot(
-            currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [],
-            isWorking: true, shouldShowInNotch: false, shouldShowInMenuBar: false,
-            activeSubagentCount: 2, activeGeneratingCount: 2, thinkingSessionCount: 2
-        )
-        let thinkVM = NotchViewModel()
-        thinkVM.closedNotchSize = CGSize(width: 185, height: 28)
-        thinkVM.activeWing = nil
-
-        return HStack(spacing: 16) {
-            VStack(spacing: 5) {
-                Text("LIVE WING // WAITING TOOL GATE")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundColor(.white.opacity(0.75))
-                CompactNotchView(
-                    store: store,
-                    sessionStore: store.sessionStore,
-                    vm: vm,
-                    notchWidth: 185,
-                    notchHeight: 28
-                )
-                .environment(\.telemetryStaticRender, true)
-                .background(Color.black)
-                .overlay(
-                    NotchShape(topCornerRadius: 6, bottomCornerRadius: 11)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                )
-                .clipShape(NotchShape(topCornerRadius: 6, bottomCornerRadius: 11))
-            }
-
-            VStack(spacing: 5) {
-                Text("LIVE WING // PREFILL THINKING")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundColor(.white.opacity(0.75))
-                CompactNotchView(
-                    store: thinkStore,
-                    sessionStore: thinkStore.sessionStore,
-                    vm: thinkVM,
-                    notchWidth: 185,
-                    notchHeight: 28
-                )
-                .environment(\.telemetryStaticRender, true)
-                .background(Color.black)
-                .overlay(
-                    NotchShape(topCornerRadius: 6, bottomCornerRadius: 11)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                )
-                .clipShape(NotchShape(topCornerRadius: 6, bottomCornerRadius: 11))
-            }
+        // An idle session store lets the real fallback reading surface instead of live TPS.
+        let idle = SessionStore()
+        idle.setEnabledSources(store.dataSources.enabledSources)
+        idle.setActiveSources(store.dataSources.activeSources)
+        return HStack(spacing: 18) {
+            pill("COLLAPSED // KEEL 2A + BARE READING", sessions: idle, vm: NotchViewModel())
+            pill("LIVE WING // WAITING TOOL GATE", sessions: store.sessionStore, vm: vm)
         }
     }
 
-    var body: some View {
-        let shape = NotchShape(topCornerRadius: 11, bottomCornerRadius: 20)
-        ZStack(alignment: .top) {
-            wallpaper
-            menuBar
-            VStack(spacing: 10) {
-                DemoPopover(store: store, loc: loc, dark: true, notch: true)
-                    .padding(.horizontal, 18)
-                    .padding(.top, menuBarHeight + 4)
-                    .padding(.bottom, 12)
-                    .background(Color.black)
-                    .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 1))
-                    .clipShape(shape)
-                    .environment(\.colorScheme, .dark)
+    // Height checks measure the app window without the gallery's two captioned pills.
+    var expandedPanel: some View {
+        let shape = NotchShape(topCornerRadius: NotchShape.open.top, bottomCornerRadius: NotchShape.open.bottom)
+        return DemoPopover(store: store, loc: loc, dark: true, notch: true)
+            .fixedSize()
+            .padding(.bottom, 14)
+            .background(shape.fill(.black))
+            .overlay(shape.stroke(.white.opacity(0.14), lineWidth: 1))
+            .clipShape(shape)
+            .overlay(alignment: .top) { camera }
+    }
 
-                liveWingPreview
-                    .environment(\.colorScheme, .dark)
-            }
+    var body: some View {
+        VStack(spacing: 22) {
+            expandedPanel
+            liveWingPreview.padding(.bottom, 24)
         }
-        .frame(width: 720, height: 848, alignment: .top)
+        .frame(width: 760)
+        .background(alignment: .top) { menuBar }
+        .background(wallpaper)
+        .environment(\.telemetryStaticRender, true)
+        .environment(\.colorScheme, .dark)
     }
 }
 
 @MainActor
 @discardableResult
 func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 2, maxHeightBudget: Double? = nil) -> CGSize {
-    let r = ImageRenderer(content: view)
+    let r = ImageRenderer(content: view.environment(\.displayScale, scale))
     r.scale = scale
     guard let img = r.nsImage,
           let tiff = img.tiffRepresentation,
           let rep = NSBitmapImageRep(data: tiff),
           let png = rep.representation(using: .png, properties: [:]) else {
-        print("FAILED \(name)"); return .zero
+        fatalError("Failed to render \(name)")
     }
     let out = URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")
-    try? png.write(to: out)
+    precondition(!png.isEmpty && rep.pixelsWide == Int((img.size.width * scale).rounded())
+                 && rep.pixelsHigh == Int((img.size.height * scale).rounded()), "Invalid bitmap dimensions for \(name)")
+    do { try png.write(to: out, options: .atomic) }
+    catch { fatalError("Cannot write \(out.path): \(error)") }
     let budgetNote: String
     if let budget = maxHeightBudget {
         let ok = Double(img.size.height) <= budget
@@ -936,7 +894,7 @@ func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 
     } else {
         budgetNote = ""
     }
-    print("wrote \(name).png \(Int(img.size.width))x\(Int(img.size.height))pt\(budgetNote)")
+    print("wrote \(name).png \(rep.pixelsWide)x\(rep.pixelsHigh)px @\(Int(scale))x\(budgetNote)")
     return img.size
 }
 
@@ -1063,7 +1021,7 @@ struct RenderApp {
             let replayStore = makeStore(tab: .session)
             replayStore.sessionStore.deckMode = .blackBox
             check("v22-session-replay", DemoPopover(store: replayStore, loc: loc), budget: mbMax)
-            check("v22-notch", DemoNotch(store: makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64), loc: loc), budget: notchMax)
+            check("v22-notch", DemoNotch(store: makeStore(tab: .subscription, notch: true, geminiUsed: 42, claudeUsed: 64), loc: loc).expandedPanel, budget: notchMax)
             if overflow { exit(2) }
             return
         }
@@ -1110,7 +1068,7 @@ struct RenderApp {
             check("v23-cost-5ws-light", DemoPopover(store: fiveWsStore, loc: loc, dark: false), budget: mbMax)
 
             // 2. Expanded Day Drill-Down (zh-Hans + en) — note live PopoverView wraps in ScrollView capped to maxContentHeight (<= 820pt)
-            let dayStore = makeStore(tab: .cost)
+            let dayStore = makeStore(tab: .cost, codexWorkspace: "mia")
             dayStore.selectedPeriodScope = .month
             let dayTarget = CostDrillDownTarget.day(dateString: String(format: "%04d-%02d-14", dayStore.viewingYear, dayStore.viewingMonth), day: 14, expectedCostUSD: 248.0)
             dayStore.costDrillDown = CostDrillDownState(phase: .loaded(target: dayTarget, sessions: sampleSessions), generation: 1)
@@ -1119,13 +1077,13 @@ struct RenderApp {
             check("v23-cost-day-drawer-zh", DemoPopover(store: dayStore, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
 
             // 3. Expanded Workspace Drill-Down + Pruned Archive Notice
-            let wsStore = makeStore(tab: .cost)
+            let wsStore = makeStore(tab: .cost, codexWorkspace: "mia")
             wsStore.selectedPeriodScope = .month
             let wsTarget = CostDrillDownTarget.workspace(name: "Keel", expectedCostUSD: 142.80)
             wsStore.costDrillDown = CostDrillDownState(phase: .loaded(target: wsTarget, sessions: sampleSessions), generation: 1)
             check("v23-cost-ws-drawer", DemoPopover(store: wsStore, loc: loc, dark: true), budget: mbMax)
 
-            let prunedStore = makeStore(tab: .cost)
+            let prunedStore = makeStore(tab: .cost, codexWorkspace: "mia")
             prunedStore.selectedPeriodScope = .month
             let prunedTarget = CostDrillDownTarget.day(dateString: "2026-08-12", day: 12, expectedCostUSD: 84.50)
             prunedStore.costDrillDown = CostDrillDownState(phase: .prunedArchiveOnly(target: prunedTarget), generation: 1)
@@ -1144,9 +1102,9 @@ struct RenderApp {
             replayStore.language = .zhHans
             check("v23-replay-digest-zh", DemoPopover(store: replayStore, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
 
-            // 6. Notch dark Cost + 3 workspaces w/ Git outcomes
+            // 6. Notch dark Cost + 4 workspaces w/ Git outcomes
             let notchStore = makeStore(tab: .cost, notch: true)
-            check("v23-notch-cost", DemoNotch(store: notchStore, loc: loc), budget: notchMax)
+            check("v23-notch-cost", DemoNotch(store: notchStore, loc: loc).expandedPanel, budget: notchMax)
             if overflow { exit(2) }
             return
         }
@@ -1164,31 +1122,7 @@ struct RenderApp {
 
             let allThree: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
             let nowTs = Date()
-            let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
-                rateLimits: [
-                    "codex": CodexRateLimitEntry(
-                        limitId: "codex", planType: "plus",
-                        primary: .init(usedPercent: 34, windowMinutes: 300, resetsAtEpoch: nowTs.timeIntervalSince1970 + 3.1 * 3600),
-                        secondary: .init(usedPercent: 19, windowMinutes: 10080, resetsAtEpoch: nowTs.timeIntervalSince1970 + 112 * 3600),
-                        eventTimestamp: nowTs.timeIntervalSince1970 - 120
-                    ),
-                    "codex_premium": CodexRateLimitEntry(
-                        limitId: "codex_premium", limitName: "Premium", planType: "plus",
-                        primary: .init(usedPercent: 22, windowMinutes: 10080, resetsAtEpoch: nowTs.timeIntervalSince1970 + 96 * 3600),
-                        eventTimestamp: nowTs.timeIntervalSince1970 - 120
-                    ),
-                ],
-                authPlanTier: "ChatGPT Plus",
-                authEmail: "jiakun@openai.demo",
-                hasAuth: true,
-                now: nowTs
-            )!
-            let codexQuota = OAuthUsage(
-                codex: codexObservedUsage,
-                five_hour: OAuthUsageWindow(utilization: 0),
-                planTier: codexObservedUsage.planTier,
-                planSnapshot: PlanQuotaSnapshot(codex: codexObservedUsage, planTier: codexObservedUsage.planTier)
-            )
+            let (codexQuota, claudeQuota) = externalQuotas(nowTs)
             let codexScopedOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
                 rateLimits: [
                     "codex_premium": CodexRateLimitEntry(
@@ -1198,7 +1132,7 @@ struct RenderApp {
                     ),
                 ],
                 authPlanTier: "ChatGPT Plus",
-                authEmail: "jiakun@openai.demo",
+                authEmail: "demo@openai.demo",
                 hasAuth: true,
                 now: nowTs
             )!
@@ -1217,7 +1151,7 @@ struct RenderApp {
                     ),
                 ],
                 authPlanTier: "ChatGPT Plus",
-                authEmail: "jiakun@openai.demo",
+                authEmail: "demo@openai.demo",
                 hasAuth: true,
                 now: nowTs
             )!
@@ -1230,7 +1164,7 @@ struct RenderApp {
             let codexAuthOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
                 rateLimits: [:],
                 authPlanTier: "ChatGPT Pro",
-                authEmail: "jiakun@openai.demo",
+                authEmail: "demo@openai.demo",
                 hasAuth: true,
                 now: nowTs
             )!
@@ -1239,24 +1173,6 @@ struct RenderApp {
                 five_hour: OAuthUsageWindow(utilization: 0),
                 planTier: codexAuthOnlyUsage.planTier,
                 planSnapshot: PlanQuotaSnapshot(codex: codexAuthOnlyUsage, planTier: codexAuthOnlyUsage.planTier)
-            )
-            let claudePlanSnap = PlanQuotaSnapshot(
-                fiveHour: PlanQuotaWindowInput(label: "Claude · 5h", utilization: 58, resetsAt: nowTs.addingTimeInterval(1.7 * 3600), durationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, durationTag: "5H"),
-                sevenDay: PlanQuotaWindowInput(label: "Claude · 7d", utilization: 41, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
-                sevenDaySonnet: PlanQuotaWindowInput(label: "Sonnet · 7d", utilization: 29, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
-                planTier: "Claude Max",
-                accountEmail: "jiakun@anthropic.demo",
-                hasExtraUsageEnabled: true
-            )
-            let claudeQuota = OAuthUsage(
-                five_hour: OAuthUsageWindow(utilization: 58, resets_at: resetIn(1.7), label: "Claude · 5h"),
-                seven_day: OAuthUsageWindow(utilization: 41, resets_at: resetIn(96), label: "Claude · Weekly"),
-                extra_usage: OAuthExtraUsage(is_enabled: true, used_credits: 4850, monthly_limit: 20000),
-                seven_day_sonnet: OAuthUsageWindow(utilization: 29, resets_at: resetIn(96), label: "Sonnet · Weekly"),
-                limits: nil,
-                accountEmail: "jiakun@anthropic.demo",
-                planTier: "Claude Max",
-                planSnapshot: claudePlanSnap
             )
             let multiQuotas: [AgentSource: QuotaPhase<OAuthUsage>] = [
                 .codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none),
@@ -1268,11 +1184,7 @@ struct RenderApp {
             let multiCost = makeStore(tab: .cost)
             multiCost.selectedPeriodScope = .month
             if let base = multiCost.month {
-                let multiModels = base.models + [
-                    m("gpt_sol", "GPT Sol", 68.4, 186, 204_061, 44_513, 22_542_848),
-                    m("gpt_astra", "GPT Astra", 24.2, 31, 63_834, 5_342, 1_531_264),
-                    m("claude_opus", "Claude Opus", 41.6, 54, 410_000, 38_000, 6_200_000, 120_000),
-                ]
+                let multiModels = base.models
                 let fiveWs = [
                     WorkspaceUsage(name: "Keel", cost: 182.80, tokens: 94_000_000, sessions: 19),
                     WorkspaceUsage(name: "mia", cost: 64.20, tokens: 38_000_000, sessions: 9),
@@ -1301,8 +1213,8 @@ struct RenderApp {
             check("v31-multi-cost-all-dark", DemoPopover(store: multiCost, loc: loc, dark: true), budget: mbMax)
             check("v31-multi-cost-all-light-zh", DemoPopover(store: multiCost, loc: Localizer(language: .zhHans), dark: false), budget: mbMax)
 
-            // 2. Multi-source Cost Drill-Down with mixed [AGY]/[CDX]/[CC] session badges
-            let multiDrill = makeStore(tab: .cost)
+            // 2. Three workspaces and mixed [AGY]/[CDX]/[CC] badges in the open drawer
+            let multiDrill = makeStore(tab: .cost, codexWorkspace: "mia")
             multiDrill.selectedPeriodScope = .month
             multiDrill.setPreviewMultiSource(
                 state: DataSourceSelectionState(enabledSources: allThree, selectedPlanSource: .antigravity),
@@ -1342,7 +1254,7 @@ struct RenderApp {
             )
             check("v31-multi-tokens", DemoPopover(store: multiTokens, loc: loc, dark: true), budget: mbMax)
 
-            // 5. Multi-source Plan tab: 5H overview strip + AGY / Codex / Claude / NoToken decks (Instrument + Classic)
+            // 5. Flat stacked Plan and unavailable-account states
             for planSrc in [AgentSource.antigravity, .codex, .claudeCode] {
                 let ps = makeStore(tab: .subscription, geminiUsed: 42, claudeUsed: 64)
                 ps.setPreviewMultiSource(
@@ -1381,7 +1293,7 @@ struct RenderApp {
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
-            check("v31-notch-multi-plan", DemoNotch(store: notchMultiPlan, loc: loc), budget: notchMax)
+            check("v31-notch-multi-plan", DemoNotch(store: notchMultiPlan, loc: loc).expandedPanel, budget: notchMax)
 
             let notchMultiCost = makeStore(tab: .cost, notch: true)
             notchMultiCost.setPreviewMultiSource(
@@ -1389,7 +1301,7 @@ struct RenderApp {
                 hasLocalData: localMap,
                 quotas: multiQuotas
             )
-            check("v31-notch-multi-cost", DemoNotch(store: notchMultiCost, loc: loc), budget: notchMax)
+            check("v31-notch-multi-cost", DemoNotch(store: notchMultiCost, loc: loc).expandedPanel, budget: notchMax)
 
             if overflow { exit(2) }
             return
