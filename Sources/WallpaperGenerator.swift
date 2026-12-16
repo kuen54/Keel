@@ -11,7 +11,7 @@ enum WallpaperGenerator {
     private static let maxRetainedFiles = 5
 
     static func wallpaperDirectoryURL(home: String = NSHomeDirectory()) -> URL {
-        URL(fileURLWithPath: (AGYLocator.appSupportDir(home: home) as NSString).appendingPathComponent("wallpapers"), isDirectory: true)
+        URL(fileURLWithPath: (KeelLocator.appSupportDir(home: home) as NSString).appendingPathComponent("wallpapers"), isDirectory: true)
     }
 
     static func fileExists(atPath path: String) -> Bool {

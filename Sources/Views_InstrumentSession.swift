@@ -175,10 +175,11 @@ private enum SessionRadarDerivedCache {
         interactiveKeys: Set<SessionKey>,
         parentsWithExitedNeedInput: Set<SessionKey>
     ) -> RadarDerivedData {
-        let computedLayout = InstrumentMath.buildSessionRadarLayout(sessions: snapshot.sessions, labels: snapshot.labels)
+        let sessions = snapshot.sessions.filter { interactiveKeys.contains($0.sessionKey) }
+        let computedLayout = InstrumentMath.buildSessionRadarLayout(sessions: sessions, labels: snapshot.labels)
         let nodesByKey = Dictionary(computedLayout.nodes.map { ($0.sessionKey, $0) }, uniquingKeysWith: { _, l in l })
         let interactiveNodes = computedLayout.nodes.filter { interactiveKeys.contains($0.sessionKey) }
-        let anyBusy = snapshot.sessions.contains { $0.status == .busy }
+        let anyBusy = sessions.contains { $0.status == .busy }
         let busyTargetsBase: [(pos: Point2D, dimmed: Bool)] = computedLayout.nodes.compactMap { n in
             n.session.status == .busy ? (n.pos, !interactiveKeys.contains(n.sessionKey)) : nil
         }
@@ -279,7 +280,7 @@ struct AgentTelemetryRadarView: View, Equatable {
         onSelectRoot: @escaping (SessionInfo) -> Void,
         onSelectDelegation: @escaping (DelegationKey, SessionKey?) -> Void
     ) {
-        self.sessions = snapshot.sessions
+        self.sessions = snapshot.sessions.filter { projection.radarInteractiveKeys.contains($0.sessionKey) }
         self.sessionStore = sessionStore
         self.labels = snapshot.labels
         self.doneUnseenKeys = snapshot.doneUnseenKeys

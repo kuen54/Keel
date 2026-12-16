@@ -583,22 +583,9 @@ final class NotchController: NSObject {
         sessionWingObserver = store.sessionStore.$liveSnapshot
             .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] snapshot in
+            .sink { [weak self] _ in
                 guard let self = self, self.coordinator.isStarted else { return }
-                let res = snapshot.resolution
-                let topLevel = SessionLogic.topLevelSessions(res.sessions)
-                let snaps = topLevel.map { s -> NotchWingSessionSnapshot in
-                    let sk = s.sessionKey
-                    let ws = snapshot.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
-                    return NotchWingSessionSnapshot.make(
-                        session: s,
-                        originalParent: res.originalParentStates[sk],
-                        delegations: res.delegationsByParent[sk] ?? [],
-                        orphanDelegation: res.orphanBySessionKey[sk],
-                        workspace: ws.isEmpty ? "session" : ws,
-                        isDoneUnseen: snapshot.doneUnseenKeys.contains(sk)
-                    )
-                }
+                let snaps = self.store.sessionStore.alertSnapshotsForNotch
                 self.applyWingEvent(.sessionsUpdated(snaps, now: Date()))
             }
     }

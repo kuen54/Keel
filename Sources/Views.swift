@@ -46,7 +46,8 @@ struct PanelHeightKey: Hashable, Sendable {
     let hasReplayTargetNotice: Bool
     let hasDrillDown: Bool
     let enabledSourcesMask: Int
-    let usageFilterRaw: String
+    let activeSourcesMask: Int
+    let hasLegacyImportBanner: Bool
     let planBucket: PlanFlatLayoutBucket?
     let planDisclosureExpanded: Bool
 
@@ -61,7 +62,7 @@ struct PanelHeightKey: Hashable, Sendable {
     }
 
     static func defaultLiveLayoutSignature(
-        for snapshot: LiveSessionSnapshot,
+        for snapshot: LiveSessionSnapshot, activeSources: Set<AgentSource>,
         availableListHeightPt: Double? = nil,
         usesLargeTypeForChildren: Bool = false
     ) -> LiveLayoutSignature {
@@ -71,7 +72,7 @@ struct PanelHeightKey: Hashable, Sendable {
             doneUnseenKeys: snapshot.doneUnseenKeys,
             filter: .all,
             availableListHeightPt: availableListHeightPt,
-            usesLargeTypeForChildren: usesLargeTypeForChildren
+            usesLargeTypeForChildren: usesLargeTypeForChildren, activeSources: activeSources
         ).layoutSignature
     }
 
@@ -121,7 +122,7 @@ struct PanelHeightKey: Hashable, Sendable {
         }()
 
         let liveSig: LiveLayoutSignature? = isLive
-            ? (liveLayoutSignatureOverride ?? defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: liveUsesLargeTypeForChildren))
+            ? (liveLayoutSignatureOverride ?? defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: liveUsesLargeTypeForChildren))
             : nil
         let liveHint: Bool = isLive ? (liveHasJumpHintOverride ?? (store.sessionStore.jumpHint != nil)) : false
         let replayNotice: Bool = isBB ? (replayHasTargetNoticeOverride ?? (store.sessionStore.activeReplayTargetNotice != nil)) : false
@@ -137,9 +138,10 @@ struct PanelHeightKey: Hashable, Sendable {
             hasReplayTargetNotice: replayNotice,
             hasDrillDown: (tab == .cost || tab == .tokens) && store.costDrillDown.isExpanded,
             enabledSourcesMask: store.dataSources.enabledSourcesMask,
-            usageFilterRaw: (store.dataSources.hasMultipleSources && (tab == .cost || tab == .tokens || tab == .time)) ? store.dataSources.usageFilter.rawValue : "",
+            activeSourcesMask: store.dataSources.activeSourcesMask,
+            hasLegacyImportBanner: store.legacyImportState.showsBanner,
             planBucket: planBucket,
-            planDisclosureExpanded: tab == .subscription && store.isPlanAuthDisclosureExpanded
+            planDisclosureExpanded: tab == .subscription && store.dataSources.isActive(.codex) && store.isPlanAuthDisclosureExpanded
         )
     }
 }
@@ -217,7 +219,7 @@ struct PopoverView: View {
         self.onQuit = onQuit
         self.onClose = onClose
         let tab = store.selectedTab, deckMode = store.sessionStore.deckMode
-        let liveSig = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot)
+        let liveSig = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources)
         let liveHint = (store.sessionStore.jumpHint != nil)
         let replay = store.sessionStore.replayState, rBucket = PanelHeightKey.replayBucket(for: replay), rPhase = PanelHeightKey.replayContentPhase(for: replay)
         let rNotice = (replay.targetNotice != nil)
@@ -265,10 +267,12 @@ struct PopoverView: View {
     }
     private var panelHeightAnimation: Animation? { allowsPanelHeightAnimation ? (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.panelHeight) : nil }
     private var maxContentHeight: CGFloat {
-        CGFloat(PanelHeightBudget.maxContentHeight(
+        let budget = PanelHeightBudget.maxContentHeight(
             hostAvailableHeight: Double(popoverHostScreenHeight ?? NSScreen.main?.visibleFrame.height ?? 900),
             isNotch: isNotch, notchClosedHeight: Double(notchVM?.closedNotchSize.height ?? 32), hasUpdateBanner: updateService.state.bannerDisplay != .none
-        ))
+        )
+        let extra = store.legacyImportState.showsBanner ? LegacyImportBannerStrip.height : 0
+        return CGFloat(max(PanelHeightBudget.minContentHeight, budget - extra))
     }
     /// Available Live list viewport height after subtracting fixed filter strip (30pt) and Instrument Radar (190pt) (P1-6).
     private var liveAvailableListHeightPt: Double {
@@ -308,6 +312,7 @@ struct PopoverView: View {
             .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
             .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
 
+            if store.legacyImportState.showsBanner { LegacyImportBannerStrip(store: store) }
             UpdateBannerStrip(updateService: updateService)
             HairlineRule(showCrosshairs: true)
             footer
@@ -322,7 +327,7 @@ struct PopoverView: View {
             var next = tabTransition
             next.transition(to: nextTab, in: Self.canonicalTabOrder)
             if nextTab != .session || tabTransition.activeId != .session {
-                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
                 liveHasJumpHint = (store.sessionStore.jumpHint != nil)
             }
             tabTransition = next
@@ -340,18 +345,23 @@ struct PopoverView: View {
             applyPanelHeightSwitch(to: currentHeightKey)
             if store.isPanelVisible && store.selectedTab == .time { CraftEngine.shared.perform(.tabDetent, enabled: instrumentHapticsEnabled) }
         }
+        .onChange(of: store.dataSources.activeSourcesMask) { _ in
+            liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(
+                for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources,
+                availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+        }
         .onChange(of: currentHeightKey) { applyPanelHeightSwitch(to: $0) }
         .onReceive(store.sessionStore.$liveSnapshot.removeDuplicates()) { snap in
             // While away from Live tab, pre-seed the default .all signature with current host viewport height.
             if tabTransition.activeId != .session || sessionDeckMode != .live {
-                let sig = PanelHeightKey.defaultLiveLayoutSignature(for: snap, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                let sig = PanelHeightKey.defaultLiveLayoutSignature(for: snap, activeSources: store.dataSources.activeSources, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
                 if liveLayoutSignature != sig { liveLayoutSignature = sig }
             }
         }
         .onReceive(store.sessionStore.$deckMode.removeDuplicates()) { mode in
             sessionDeckMode = mode
             if mode != .live {
-                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
+                liveLayoutSignature = PanelHeightKey.defaultLiveLayoutSignature(for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren)
                 liveHasJumpHint = false
             }
             if tabTransition.activeId == .session {
@@ -481,12 +491,11 @@ struct PopoverView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                SessionAwareLogo(sessionStore: store.sessionStore, size: 13, color: theme.accent, dotSize: 4.5, isActive: store.isPanelVisible)
-                monoText(loc("title").uppercased(), 10.5, weight: .medium, color: theme.inkPrimary, tracking: 1.6).lineLimit(1)
-                LiveHeaderTagView(sessionStore: store.sessionStore) {
-                    store.sessionStore.deckMode = .live
-                    store.selectedTab = .session
+            Group {
+                if store.dataSources.enabledSources.count >= 2 {
+                    AgentCommandStrip(store: store, sessionStore: store.sessionStore)
+                } else if let source = store.dataSources.singleActiveSource {
+                    SingleSourceHeader(source: source, sessionStore: store.sessionStore)
                 }
             }
             .frame(height: 20, alignment: .leading)
@@ -512,12 +521,12 @@ struct PopoverView: View {
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
-            if !store.dataSources.hasMultipleSources {
-                let tier = store.effectiveQuotaPhase(for: .antigravity).snapshot?.planTier ?? store.subscriptionQuota?.planTier
+            if let source = store.dataSources.singleActiveSource {
+                let tier = store.planSourceSummary(for: source).planTier
                 if let badge = formatPlanTierBadge(tier) {
                     let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
-                        LogoShape().fill(c).frame(width: 8, height: 8)
+                        AgentSourceIcon(source: source, size: 8, color: c)
                         monoText(badge, 9.5, weight: .bold, color: c).lineLimit(1)
                     }
                 }
@@ -627,6 +636,18 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
             if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
             return true
         }
+        if mods == .option {
+            let keyCodes: [UInt16] = [29, 18, 19, 20]
+            guard let digit = keyCodes.firstIndex(of: event.keyCode) ?? Int(event.charactersIgnoringModifiers ?? ""),
+                  (0...3).contains(digit) else { return false }
+            if digit == 0 { store.resetActiveSourcesToAll() }
+            else {
+                let sources = store.dataSources.orderedEnabledSources
+                guard digit <= sources.count else { return false }
+                store.toggleActiveSource(sources[digit - 1])
+            }
+            return true
+        }
         guard mods == .command, let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
         switch key {
         case "1": selectTab(0, store: store)
@@ -662,34 +683,61 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
 
 // MARK: - Live Header Session Subviews & In-App Update Strip
 
-private struct LiveHeaderTagView: View {
-    @ObservedObject var sessionStore: SessionStore
-    let onTap: () -> Void
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let topLevel = sessionStore.topLevelSessions
-        let waiting = topLevel.filter(\.needsAttention).count
-        let busy = topLevel.filter { $0.status == .busy }.count
-        if waiting > 0 {
-            DiamondTagBadge(text: String(format: loc("waitTagFmt"), waiting), color: theme.signalAmber, fontSize: 8.5, tracking: 0.4)
-                .contentShape(Rectangle()).onTapGesture(perform: onTap)
-        } else if busy > 0 {
-            HStack(spacing: 3.5) {
-                Circle().fill(theme.accent).frame(width: 4, height: 4)
-                monoText(String(format: loc("runTagFmt"), busy), 8.5, weight: .medium, color: theme.accent).lineLimit(1)
-            }
-            .contentShape(Rectangle()).onTapGesture(perform: onTap)
-        }
-    }
-}
-
 private struct LiveHeaderCountView: View {
     @ObservedObject var sessionStore: SessionStore
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    var body: some View { monoText(String(format: loc("liveTagFmt"), sessionStore.liveCount), 9.5, weight: .semibold, color: theme.inkSecondary).lineLimit(1) }
+    var body: some View { monoText(String(format: loc("liveTagFmt"), sessionStore.filteredLiveCount), 9.5, weight: .semibold, color: theme.inkSecondary).lineLimit(1) }
+}
+
+private extension LegacyImportState {
+    var showsBanner: Bool {
+        switch phase {
+        case .importing, .failed: return true
+        default: return shouldShowStartupBanner
+        }
+    }
+}
+
+private struct LegacyImportBannerStrip: View {
+    static let height = 32.0
+    @ObservedObject var store: UsageStore
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var isStatic
+
+    var body: some View {
+        HStack(spacing: 10) {
+            switch store.legacyImportState.phase {
+            case .importing:
+                monoText(loc("legacyImporting"), 10, color: theme.inkSecondary)
+            case .failed(let message):
+                monoText(loc("legacyImportFailed"), 10, color: theme.signalAmber)
+                    .lineLimit(1).help(message)
+                Spacer(minLength: 0)
+                action("retry", color: theme.accent, perform: store.startLegacyAGYMonitorImport)
+            default:
+                monoText(String(format: loc("legacyHistoryFmt"), store.legacyImportState.detectedLegacyMonthCount),
+                         10, color: theme.inkSecondary).lineLimit(1)
+                Spacer(minLength: 0)
+                action("legacyImport", color: theme.accent, perform: store.startLegacyAGYMonitorImport)
+            }
+            if store.legacyImportState.phase != .importing {
+                action("legacyDismiss", color: theme.inkSecondary, perform: store.dismissLegacyAGYMonitorImport)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .leading)
+        .overlay(alignment: .top) { HairlineRule(showCrosshairs: false) }
+    }
+
+    private func action(_ key: String, color: Color, perform: @escaping () -> Void) -> some View {
+        monoText(loc(key), 10, weight: .medium, color: color).fixedSize().frame(height: 24)
+            .modifier(TelemetryStaticSafeActionModifier(
+                isStaticRender: isStatic, cursorToken: "legacy-\(key)", enabled: true,
+                helpText: loc(key), a11yLabel: loc(key), isSelected: false,
+                onHoverChanged: nil, onActivate: perform))
+    }
 }
 
 struct UpdateBannerStrip: View {

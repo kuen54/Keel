@@ -113,12 +113,10 @@ final class ThreadSafeLRU<Key: Hashable, Value> {
 }
 
 private struct LocalizerKey: EnvironmentKey { static let defaultValue = Localizer(language: AppLanguage.fromSystem()) }
-private struct TelemetryReduceMotionKey: EnvironmentKey { static let defaultValue = false }
 private struct PopoverHostScreenHeightKey: EnvironmentKey { static let defaultValue: CGFloat? = nil }
 
 extension EnvironmentValues {
     var localizer: Localizer { get { self[LocalizerKey.self] } set { self[LocalizerKey.self] = newValue } }
-    var telemetryReduceMotion: Bool { get { self[TelemetryReduceMotionKey.self] } set { self[TelemetryReduceMotionKey.self] = newValue } }
     var popoverHostScreenHeight: CGFloat? { get { self[PopoverHostScreenHeightKey.self] } set { self[PopoverHostScreenHeightKey.self] = newValue } }
 }
 
@@ -128,226 +126,266 @@ struct LogoShape: Shape {
     func path(in rect: CGRect) -> SwiftUI.Path { AGYLogo.swiftUIPath(in: rect) }
 }
 
-struct SessionAwareLogo: View {
+// MARK: - Source command strip
+
+struct AgentCommandStrip: View {
+    @ObservedObject var store: UsageStore
     @ObservedObject var sessionStore: SessionStore
-    var size: CGFloat = 16, color: Color = .agyBrand, dotSize: CGFloat = 5, isActive: Bool = true
-    @Environment(\.telemetryReduceMotion) private var reduceMotion
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var isStaticRender
-    fileprivate static let levitatePeriod: Double = 1.8, breathePeriod: Double = 2.6
+    @State private var hovered: AgentSource?
 
     var body: some View {
-        let state = LogoVisualState.resolve(
-            anyBusy: sessionStore.anyBusy && !isStaticRender && isActive, anyWaiting: sessionStore.anyWaiting,
-            anyDoneUnseen: sessionStore.anyDoneUnseen, reduceMotion: reduceMotion || isStaticRender || !isActive
-        )
-        let dotColor: Color? = state.dot == .waitingAmber ? .agyStatusWaiting : (state.dot == .doneUnseenGreen ? .green : nil)
-        Group {
-            if isStaticRender || state.animation == .idle { LogoShape().fill(color) }
-            else { CoreAnimationLogoView(mode: state.animation, size: size, color: color) }
-        }
-        .frame(width: size, height: size)
-        .overlay(alignment: .topTrailing) {
-            if let c = dotColor {
-                Circle().fill(c).frame(width: dotSize, height: dotSize)
-                    .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 0.7))
-                    .offset(x: dotSize * 0.3, y: -dotSize * 0.3)
+        let sources = store.dataSources.orderedEnabledSources
+        let summary = usageSplit
+        HStack(spacing: 0) {
+            ForEach(sources, id: \.self) { source in
+                if let index = sources.firstIndex(of: source), index > 0 {
+                    bridge(left: sources[index - 1], right: source)
+                }
+                let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
+                let selected = store.dataSources.isActive(source)
+                let ink = selected ? theme.inkPrimary : (hovered == source ? theme.inkSecondary : theme.inkMuted.opacity(0.42))
+                let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, statusLabel(status, summary: summary))
+                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+                                     isActive: selected, size: 13.5, color: ink,
+                                     glowColor: selected ? theme.accent : theme.inkMuted, dotSize: 4.5)
+                    .frame(height: 20)
+                    .modifier(TelemetryStaticSafeActionModifier(
+                        isStaticRender: isStaticRender, cursorToken: "source-\(source.rawValue)", enabled: true,
+                        helpText: help, a11yLabel: help, isSelected: selected,
+                        onHoverChanged: { inside in
+                            if inside { hovered = source } else if hovered == source { hovered = nil }
+                        }, onActivate: {
+                            if NSEvent.modifierFlags.contains(.option) { store.soloActiveSource(source) }
+                            else { store.toggleActiveSource(source) }
+                        }))
             }
         }
     }
+
+    private var usageSplit: UsageSourceSplitSummary? {
+        let metric = store.selectedTab
+        guard metric == .cost || metric == .tokens, store.dataSources.activeSources.count >= 2 else { return nil }
+        let current = store.isCurrentMonth
+        let scope: UsagePeriodScope = current ? store.selectedPeriodScope : .month
+        let usage: PeriodUsage
+        if current {
+            guard let bundle = store.effectiveCurrentMonthPhase.value else { return nil }
+            usage = scope == .today ? bundle.today : (scope == .week ? bundle.week : bundle.month)
+        } else {
+            guard let bundle = store.effectiveHistoricalMonthPhase.value else { return nil }
+            usage = bundle.month
+        }
+        let breakdown = store.activeUsageAttribution(for: scope, isCurrentMonth: current)
+        guard breakdown.requestedSources == store.dataSources.activeSources else { return nil }
+        return UsageSourceSplitSummary(metric: metric, usage: usage, breakdown: breakdown)
+    }
+
+    private func statusLabel(_ state: AgentLiveIndicatorState, summary: UsageSourceSplitSummary?) -> String {
+        switch state.dot {
+        case .errorRed: return loc("sourceError")
+        case .waitingAmber: return loc("sourceWaiting")
+        case .doneUnseenGreen: return loc("badgeDone")
+        case .none:
+            if state.isBusy { return loc("sourceBusy") }
+            return summary?.percentage(state.source) ?? loc("sourceIdle")
+        }
+    }
+
+    @ViewBuilder
+    private func bridge(left: AgentSource, right: AgentSource) -> some View {
+        if let edge = sessionStore.activeRelayEdges.first(where: {
+            ($0.from == left && $0.to == right) || ($0.from == right && $0.to == left)
+        }) {
+            let count = sessionStore.activeRelayCount(for: edge)
+            let help = String(format: loc(count == 1 ? "relayHelpOneFmt" : "relayHelpFmt"),
+                              edge.from.shortLabel, edge.to.displayName, count)
+            RelayMicroBridgeView(forward: edge.from == left)
+                .frame(width: 10, height: 20)
+                .modifier(TelemetryStaticSafeActionModifier(
+                    isStaticRender: isStaticRender, cursorToken: "relay-\(edge.from.rawValue)-\(edge.to.rawValue)",
+                    enabled: true, helpText: help, a11yLabel: help, isSelected: false,
+                    onHoverChanged: nil, onActivate: {
+                        // A third source may be the only selection. Include the child so the relay can be revealed.
+                        if !store.dataSources.isActive(edge.from) && !store.dataSources.isActive(edge.to) {
+                            store.toggleActiveSource(edge.to)
+                        }
+                        store.sessionStore.deckMode = .live
+                        store.selectedTab = .session
+                        store.sessionStore.requestRevealRelayEdge(edge)
+                    }))
+        } else {
+            Color.clear.frame(width: 10)
+        }
+    }
 }
 
-private struct CoreAnimationLogoView: NSViewRepresentable {
-    let mode: LogoAnimationMode, size: CGFloat, color: Color
-    func makeNSView(context: Context) -> CoreAnimationLogoNSView {
-        let v = CoreAnimationLogoNSView(size: size)
-        v.configure(mode: mode, size: size, color: color)
-        return v
+struct SingleSourceHeader: View {
+    let source: AgentSource
+    @ObservedObject var sessionStore: SessionStore
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
+        HStack(spacing: 6) {
+            AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+                                 size: 13.5, color: theme.inkPrimary, dotSize: 4.5)
+            monoText("KEEL", 10.5, weight: .medium, color: theme.inkPrimary, tracking: 1.6)
+        }
     }
-    func updateNSView(_ nsView: CoreAnimationLogoNSView, context: Context) { nsView.configure(mode: mode, size: size, color: color) }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CoreAnimationLogoNSView, context: Context) -> CGSize? { CGSize(width: size, height: size) }
-    static func dismantleNSView(_ nsView: CoreAnimationLogoNSView, coordinator: ()) { nsView.stopAllAnimations() }
 }
 
-private final class CoreAnimationLogoNSView: NSView {
-    private static let sheenColors: [CGColor] = [
-        (1, 1, 1, 0.0), (0.45, 0.88, 1, 0.85), (1, 1, 1, 0.95), (0.45, 0.88, 1, 0.85), (1, 1, 1, 0.0),
-    ].map { NSColor(srgbRed: $0.0, green: $0.1, blue: $0.2, alpha: $0.3).cgColor }
+struct RelayMicroBridgeView: View {
+    let forward: Bool
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.displayScale) private var scale
+    @Environment(\.telemetryPanelVisible) private var visible
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @Environment(\.telemetryReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceMotion) private var systemReduced
 
-    private let shadowLayer = CAShapeLayer(), containerLayer = CALayer(), baseLayer = CAShapeLayer()
-    private let sheenHost = CALayer(), sheenMask = CAShapeLayer(), sheenGrad = CAGradientLayer()
-    private var logoSize: CGFloat, appliedMode: LogoAnimationMode = .idle, appliedSize: CGFloat = 0
-    private var appliedColor: Color?, appliedCGColor: CGColor?, animationsInstalled = false
+    var body: some View {
+        Rectangle().fill(theme.accent.opacity(0.28))
+            .frame(height: 1 / max(1, scale))
+            .overlay {
+                if visible && !isStatic && !reduced && !systemReduced {
+                    RelayShimmer(forward: forward, tint: theme.accent)
+                }
+            }
+    }
+}
 
-    override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: logoSize, height: logoSize) }
-    private var allLayers: [CALayer] { [shadowLayer, containerLayer, baseLayer, sheenHost, sheenMask, sheenGrad] }
+private struct RelayShimmer: NSViewRepresentable {
+    let forward: Bool
+    let tint: Color
+    func makeNSView(context: Context) -> Bridge { Bridge(frame: .zero) }
+    func updateNSView(_ view: Bridge, context: Context) {
+        view.configure(forward: forward, tint: tint)
+    }
+    static func dismantleNSView(_ view: Bridge, coordinator: ()) { view.stop() }
 
-    init(size: CGFloat) {
-        self.logoSize = size
-        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
-        setupLayers()
-    }
-    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-    deinit { stopAllAnimations() }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func removeFromSuperview() {
-        stopAllAnimations()
-        super.removeFromSuperview()
-    }
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { stopAllAnimations() }
-        super.viewWillMove(toWindow: newWindow)
-    }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        syncScale()
-        if appliedMode != .idle && !animationsInstalled { applyAnimations(for: appliedMode, size: appliedSize) }
-    }
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        syncScale()
-    }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        if let c = appliedColor { applyFill(resolvedCGColor(for: c)) }
-    }
+    final class Bridge: NSView {
+        private let pulse = CAGradientLayer()
+        private var travel: CGFloat = 1
+        private var appliedTint: Color?
 
-    func configure(mode: LogoAnimationMode, size: CGFloat, color: Color) {
-        let resolved = resolvedCGColor(for: color), modeChanged = (mode != appliedMode), sizeChanged = abs(size - appliedSize) > 0.01
-        appliedColor = color
-        if !modeChanged && !sizeChanged {
-            applyFill(resolved)
-            if mode != .idle && !animationsInstalled && window != nil { applyAnimations(for: mode, size: size) }
-            return
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+            layer?.actions = caNoActions
+            pulse.actions = caNoActions
+            layer?.masksToBounds = true
+            pulse.startPoint = CGPoint(x: 0, y: 0.5)
+            pulse.endPoint = CGPoint(x: 1, y: 0.5)
+            layer?.addSublayer(pulse)
+            syncScale()
         }
-        if abs(size - logoSize) > 0.01 {
-            logoSize = size
-            invalidateIntrinsicContentSize()
+        required init?(coder: NSCoder) { nil }
+        deinit { stop() }
+        func stop() {
+            pulse.removeAllAnimations()
+            layer?.removeAllAnimations()
         }
-        appliedMode = mode
-        appliedSize = size
-        appliedCGColor = resolved
-        caWithoutActions {
-            if sizeChanged { updateGeometry(for: size) }
-            shadowLayer.fillColor = resolved
-            baseLayer.fillColor = resolved
-            shadowLayer.isHidden = (mode != .levitate)
-            sheenHost.isHidden = (mode != .levitate)
-            shadowLayer.opacity = 0.75
-            baseLayer.opacity = (mode == .levitate) ? 0.84 : 1.0
-            if mode == .idle { stopAllAnimations() } else { applyAnimations(for: mode, size: size) }
-        }
-    }
 
-    func stopAllAnimations() {
-        for l in [shadowLayer, containerLayer, baseLayer, sheenGrad] { l.removeAllAnimations() }
-        animationsInstalled = false
-    }
-
-    private func applyFill(_ resolved: CGColor) {
-        if let prev = appliedCGColor, let ca = resolved.components, let cb = prev.components,
-           ca.count == cb.count, !zip(ca, cb).contains(where: { abs($0 - $1) > 0.001 }) { return }
-        appliedCGColor = resolved
-        caWithoutActions {
-            shadowLayer.fillColor = resolved
-            baseLayer.fillColor = resolved
+        private func syncScale() {
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            layer?.contentsScale = scale
+            pulse.contentsScale = scale
         }
-    }
 
-    private func setupLayers() {
-        guard let root = self.layer else { return }
-        root.masksToBounds = false
-        root.actions = caNoActions
-        for l in allLayers { l.actions = caNoActions }
-        for l in [shadowLayer, containerLayer, sheenGrad] { l.anchorPoint = CGPoint(x: 0.5, y: 0.5) }
-        containerLayer.masksToBounds = false
-        sheenHost.masksToBounds = false
-        sheenMask.fillColor = NSColor.white.cgColor
-        sheenHost.mask = sheenMask
-        sheenGrad.colors = Self.sheenColors
-        sheenGrad.locations = [0.0, 0.35, 0.50, 0.65, 1.0]
-        sheenGrad.startPoint = CGPoint(x: 0.5, y: 1.0)
-        sheenGrad.endPoint = CGPoint(x: 0.5, y: 0.0)
-        sheenHost.addSublayer(sheenGrad)
-        containerLayer.addSublayer(baseLayer)
-        containerLayer.addSublayer(sheenHost)
-        root.addSublayer(shadowLayer)
-        root.addSublayer(containerLayer)
-        syncScale()
-    }
+        private func updateColors() {
+            guard let tint = appliedTint else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let ink = NSColor(tint)
+                let clear = ink.withAlphaComponent(0).cgColor
+                pulse.colors = [clear, ink.cgColor, clear]
+            }
+            CATransaction.commit()
+        }
 
-    private func updateGeometry(for size: CGFloat) {
-        let full = CGRect(x: 0, y: 0, width: size, height: size), path = AGYLogo.cgPath(in: full, flippedForCoreAnimation: false)
-        let capH = max(1.3, size * 0.085), capR = CGRect(x: 0, y: 0, width: size * 0.28, height: capH)
-        shadowLayer.bounds = capR
-        shadowLayer.position = CGPoint(x: size * 0.5, y: size * 0.78)
-        shadowLayer.path = CGPath(roundedRect: capR, cornerWidth: capH * 0.5, cornerHeight: capH * 0.5, transform: nil)
-        containerLayer.bounds = full
-        containerLayer.position = CGPoint(x: size * 0.5, y: size * 0.5)
-        for l in [baseLayer, sheenMask] {
-            l.frame = full
-            l.path = path
+        func configure(forward: Bool, tint: Color) {
+            if appliedTint != tint {
+                appliedTint = tint
+                updateColors()
+            }
+            let direction: CGFloat = forward ? 1 : -1
+            if travel != direction {
+                stop()
+                travel = direction
+            }
+            sync()
         }
-        sheenHost.frame = full
-        sheenGrad.bounds = CGRect(x: 0, y: 0, width: size, height: size * 0.76)
-        sheenGrad.position = CGPoint(x: size * 0.5, y: size * 1.35)
-    }
 
-    private func applyAnimations(for mode: LogoAnimationMode, size: CGFloat) {
-        stopAllAnimations()
-        guard size > 0 else { return }
-        let linear = CAMediaTimingFunction(name: .linear)
-        func basic(_ k: String, _ from: Any, _ to: Any) -> CABasicAnimation {
-            let a = CABasicAnimation(keyPath: k)
-            a.fromValue = from
-            a.toValue = to
-            return a
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if pulse.bounds.size != bounds.size { stop() }
+            pulse.frame = bounds
+            CATransaction.commit()
+            sync()
         }
-        func install(_ anim: CAAnimation, on l: CALayer, key: String, dur: Double, timing: CAMediaTimingFunction, rev: Bool = false) {
-            anim.duration = dur
-            anim.repeatCount = .infinity
-            anim.timingFunction = timing
-            anim.autoreverses = rev
-            anim.isRemovedOnCompletion = false
-            l.add(anim, forKey: key)
+        override func removeFromSuperview() {
+            stop()
+            super.removeFromSuperview()
         }
-        switch mode {
-        case .levitate:
-            let p = SessionAwareLogo.levitatePeriod, sh = CAAnimationGroup()
-            sh.animations = [basic("transform.scale.x", 1.0, 0.65), basic("transform.translation.y", 0.0, size * 0.16), basic("opacity", 0.75, 0.0)]
-            install(sh, on: shadowLayer, key: "agy.logo.shadow", dur: p, timing: linear)
-            let kt = (0...16).map { NSNumber(value: Double($0) / 16.0) }, wv = (0...16).map { sin(2.0 * .pi * Double($0) / 16.0) }
-            let fy = CAKeyframeAnimation(keyPath: "transform.translation.y"), fs = CAKeyframeAnimation(keyPath: "transform.scale"), lg = CAAnimationGroup()
-            fy.values = wv.map { NSNumber(value: Double(-size * 0.08) * $0) }
-            fy.keyTimes = kt
-            fs.values = wv.map { NSNumber(value: 1.0 + 0.04 * $0) }
-            fs.keyTimes = kt
-            lg.animations = [fy, fs]
-            install(lg, on: containerLayer, key: "agy.logo.levitate", dur: p, timing: linear)
-            install(basic("position.y", size * 1.35, -size * 0.35), on: sheenGrad, key: "agy.logo.sheen", dur: p, timing: linear)
-            animationsInstalled = true
-        case .breatheOpacity:
-            install(basic("opacity", 0.55, 1.0), on: baseLayer, key: "agy.logo.breathe",
-                    dur: SessionAwareLogo.breathePeriod * 0.5, timing: CAMediaTimingFunction(name: .easeInEaseOut), rev: true)
-            animationsInstalled = true
-        case .idle: break
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { stop() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncScale()
+            sync()
+        }
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            syncScale()
+        }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            updateColors()
+        }
+        override func viewDidHide() { super.viewDidHide(); stop() }
+        override func viewDidUnhide() { super.viewDidUnhide(); sync() }
+
+        private func sync() {
+            guard window != nil, !isHiddenOrHasHiddenAncestor, !bounds.isEmpty else { stop(); return }
+            guard pulse.animation(forKey: "relay") == nil else { return }
+            let flow = CABasicAnimation(keyPath: "transform.translation.x")
+            flow.fromValue = -travel * bounds.width
+            flow.toValue = travel * bounds.width
+            flow.duration = 1.4
+            flow.repeatCount = .infinity
+            flow.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            pulse.add(flow, forKey: "relay")
         }
     }
+}
 
-    private func syncScale() {
-        let s = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        layer?.contentsScale = s
-        for l in allLayers { l.contentsScale = s }
-    }
+struct CollapsedScopeBadgeView: View {
+    let badge: CollapsedScopeBadge
+    @Environment(\.agyTheme) private var theme
 
-    private func resolvedCGColor(for c: Color) -> CGColor {
-        let ns = NSColor(c)
-        var out = ns.cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance { out = ns.usingColorSpace(.sRGB)?.cgColor ?? ns.cgColor }
-        return out
+    var body: some View {
+        switch badge {
+        case .none: EmptyView()
+        case .icons(let sources):
+            HStack(spacing: 2) {
+                ForEach(sources, id: \.self) { source in
+                    AgentSourceIcon(source: source, size: sources.count == 1 ? 10 : 9, color: theme.inkSecondary)
+                }
+            }.padding(.trailing, 4)
+        case .fraction(let selected, let total):
+            monoText("\(selected)/\(total)", 8.5, color: theme.inkSecondary).padding(.trailing, 4)
+        }
     }
 }
 
@@ -815,6 +853,17 @@ private struct PointingCursorModifier: ViewModifier {
     }
 }
 
+private struct TelemetryActionFocusKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
+extension FocusedValues {
+    var telemetryAction: Bool? {
+        get { self[TelemetryActionFocusKey.self] }
+        set { self[TelemetryActionFocusKey.self] = newValue }
+    }
+}
+
 /// Strictly separates pure static render trees (ZERO hover, cursor, tap, focusable, or SwiftUI Button)
 /// from interactive controls whose tap gesture, explicit VoiceOver `.accessibilityAction`, and macOS 14+
 /// Return/Space keyboard activation all route through the exact same `onActivate` closure.
@@ -881,6 +930,7 @@ struct TelemetryStaticSafeActionModifier: ViewModifier {
             if #available(macOS 14.0, *) {
                 content
                     .focusable(enabled)
+                    .focusedValue(\.telemetryAction, true)
                     .focusEffectDisabled(true)
                     .onKeyPress(keys: [.return, .space]) { _ in
                         guard enabled else { return .ignored }
@@ -913,7 +963,7 @@ struct TelemetryStaticSafeActionModifier: ViewModifier {
         }
     }
 
-    private final class LegacyKeyboardActionNSView: NSView {
+    final class LegacyKeyboardActionNSView: NSView {
         var isActionEnabled: Bool = true
         var onActivate: (() -> Void)?
 
@@ -1462,6 +1512,10 @@ struct TelemetryTabBar: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
+        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
+        let waiting = statuses.contains { $0.isWaiting || $0.hasError }
+        let busy = statuses.contains(where: \.isBusy)
+        let done = statuses.contains(where: \.hasDoneUnseen)
         VStack(spacing: 0) {
             Rectangle().fill(theme.hairline).frame(height: 1)
             HairlineSelectionStrip(items: items, selection: $selection, height: 25, platePrefix: "tab",
@@ -1473,12 +1527,12 @@ struct TelemetryTabBar: View {
                     monoText(tab.shortLabel(loc), 9.5, weight: sel ? .semibold : .regular,
                              color: sel ? theme.inkPrimary : (hov ? theme.inkPrimary.opacity(0.85) : theme.inkSecondary), tracking: 0.4)
                         .lineLimit(1).minimumScaleFactor(0.85)
-                    if tab == .session, sessionStore.anyWaiting || sessionStore.liveCount > 0 {
-                        let dotCol: Color = sessionStore.anyWaiting ? theme.signalAmber : (sessionStore.anyBusy ? theme.accent : (sessionStore.anyDoneUnseen ? theme.signalGreen : theme.inkMuted))
-                        let txtCol: Color = sessionStore.anyWaiting ? theme.signalAmber : (sel ? theme.inkPrimary : (dotCol == theme.inkMuted ? theme.inkSecondary : dotCol))
+                    if tab == .session, waiting || sessionStore.filteredLiveCount > 0 {
+                        let dotCol: Color = waiting ? theme.signalAmber : (busy ? theme.accent : (done ? theme.signalGreen : theme.inkMuted))
+                        let txtCol: Color = waiting ? theme.signalAmber : (sel ? theme.inkPrimary : (dotCol == theme.inkMuted ? theme.inkSecondary : dotCol))
                         HStack(spacing: 2) {
-                            Circle().fill(dotCol).frame(width: sessionStore.anyWaiting ? 4 : 3.5, height: sessionStore.anyWaiting ? 4 : 3.5)
-                            monoText("\(sessionStore.liveCount)", 8, weight: sessionStore.anyWaiting ? .semibold : .medium, color: txtCol)
+                            Circle().fill(dotCol).frame(width: waiting ? 4 : 3.5, height: waiting ? 4 : 3.5)
+                            monoText("\(sessionStore.filteredLiveCount)", 8, weight: waiting ? .semibold : .medium, color: txtCol)
                         }
                     }
                 }

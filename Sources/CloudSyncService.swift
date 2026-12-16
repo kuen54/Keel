@@ -72,7 +72,7 @@ final class SyncIdentityStore {
     }
 
     var identityFileURL: URL {
-        URL(fileURLWithPath: AGYLocator.syncIdentityPath(home: homeDir), isDirectory: false)
+        URL(fileURLWithPath: KeelLocator.syncIdentityPath(home: homeDir), isDirectory: false)
     }
 
     func resolveIdentity() throws -> SyncIdentityResolution {
@@ -290,7 +290,7 @@ final class FolderSyncTransport: SyncTransport {
 
     let destination: CloudSyncDestination
     private let homeDir: String
-    private let watchQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.cloudsync.watch", qos: .utility)
+    private let watchQueue = DispatchQueue(label: "com.kuen54.Keel.cloudsync.watch", qos: .utility)
     private let watcher = SyncDirectoryWatcher()
     private let stateLock = NSLock()
     private var lastPeerFingerprint: String?
@@ -311,7 +311,7 @@ final class FolderSyncTransport: SyncTransport {
     }
 
     func resolveRootURL() -> URL? {
-        guard let rootPath = AGYLocator.syncRoot(for: destination, home: homeDir) else { return nil }
+        guard let rootPath = KeelLocator.syncRoot(for: destination, home: homeDir) else { return nil }
         return URL(fileURLWithPath: rootPath, isDirectory: true)
     }
 
@@ -330,13 +330,13 @@ final class FolderSyncTransport: SyncTransport {
                 throw CloudSyncTransportError(kind: .iCloudUnavailable, message: "iCloud Drive directory is unavailable")
             }
             try ensureDirectoryExists(atPath: rootPath)
-            try ensureDirectoryExists(atPath: AGYLocator.syncDevicesDir(root: rootPath))
+            try ensureDirectoryExists(atPath: KeelLocator.syncDevicesDir(root: rootPath))
         } else {
             var isRootDir: ObjCBool = false
             guard fm.fileExists(atPath: rootPath, isDirectory: &isRootDir), isRootDir.boolValue else {
                 throw CloudSyncTransportError(kind: .folderUnavailable, message: "Sync folder is unavailable")
             }
-            try ensureDirectoryExists(atPath: AGYLocator.syncDevicesDir(root: rootPath))
+            try ensureDirectoryExists(atPath: KeelLocator.syncDevicesDir(root: rootPath))
         }
     }
 
@@ -347,13 +347,13 @@ final class FolderSyncTransport: SyncTransport {
         policy: SyncExportPolicy,
         isCurrent: @escaping () -> Bool
     ) throws {
-        guard AGYLocator.isSafeDeviceId(identity.deviceId) else {
+        guard KeelLocator.isSafeDeviceId(identity.deviceId) else {
             throw CloudSyncTransportError(kind: .ioFailure, message: "Unsafe local device identifier")
         }
         try validateAvailability()
         let rootPath = try requireRootPath()
-        guard let deviceDir = AGYLocator.syncDeviceDir(root: rootPath, deviceId: identity.deviceId),
-              let metaPath = AGYLocator.syncDeviceMetaPath(root: rootPath, deviceId: identity.deviceId) else {
+        guard let deviceDir = KeelLocator.syncDeviceDir(root: rootPath, deviceId: identity.deviceId),
+              let metaPath = KeelLocator.syncDeviceMetaPath(root: rootPath, deviceId: identity.deviceId) else {
             throw CloudSyncTransportError(kind: .ioFailure, message: "Could not resolve local device sync paths")
         }
 
@@ -383,7 +383,7 @@ final class FolderSyncTransport: SyncTransport {
         var verifiedMonths = Set<String>()
         for monthKey in monthsToInspect.sorted() {
             guard isCurrent() else { return }
-            guard let shardPath = AGYLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else { continue }
+            guard let shardPath = KeelLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else { continue }
             let shardURL = URL(fileURLWithPath: shardPath, isDirectory: false)
             let maybeRaw: Data?
             do {
@@ -442,7 +442,7 @@ final class FolderSyncTransport: SyncTransport {
                 guard verifiedMonths.contains(monthKey),
                       AppDate.isValidMonthKey(monthKey),
                       let shardToWrite = shards[monthKey],
-                      let shardPath = AGYLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else {
+                      let shardPath = KeelLocator.syncDeviceShardPath(root: rootPath, deviceId: identity.deviceId, yearMonth: monthKey) else {
                     throw CloudSyncTransportError(kind: .ioFailure, message: "Refusing to write unverified cloud shard \(monthKey)")
                 }
                 let shardURL = URL(fileURLWithPath: shardPath, isDirectory: false)
@@ -496,7 +496,7 @@ final class FolderSyncTransport: SyncTransport {
     ) throws -> SyncPullPayload {
         try validateAvailability()
         let rootPath = try requireRootPath()
-        let devicesDirPath = AGYLocator.syncDevicesDir(root: rootPath)
+        let devicesDirPath = KeelLocator.syncDevicesDir(root: rootPath)
         let devicesDirURL = URL(fileURLWithPath: devicesDirPath, isDirectory: true)
         let fm = FileManager.default
 
@@ -507,12 +507,12 @@ final class FolderSyncTransport: SyncTransport {
 
         for entryURL in deviceEntries {
             let entryName = entryURL.lastPathComponent
-            if AGYLocator.icloudPlaceholderUnderlyingName(entryName) != nil {
+            if KeelLocator.icloudPlaceholderUnderlyingName(entryName) != nil {
                 try? fm.startDownloadingUbiquitousItem(at: entryURL)
                 triggeredDownloads += 1
                 continue
             }
-            guard AGYLocator.isSafeDeviceId(entryName),
+            guard KeelLocator.isSafeDeviceId(entryName),
                   entryName != ownDeviceId,
                   !excludingDeviceIds.contains(entryName),
                   AppFS.isDir(entryURL.path) else {
@@ -534,16 +534,16 @@ final class FolderSyncTransport: SyncTransport {
 
             for fileURL in files {
                 let fileName = fileURL.lastPathComponent
-                if let underlying = AGYLocator.icloudPlaceholderUnderlyingName(fileName) {
-                    if underlying == AGYLocator.syncDeviceMetaFileName
-                        || AGYLocator.syncShardMonthKey(fromFilename: underlying) != nil {
+                if let underlying = KeelLocator.icloudPlaceholderUnderlyingName(fileName) {
+                    if underlying == KeelLocator.syncDeviceMetaFileName
+                        || KeelLocator.syncShardMonthKey(fromFilename: underlying) != nil {
                         try? fm.startDownloadingUbiquitousItem(at: fileURL)
                         triggeredDownloads += 1
                     }
                     continue
                 }
 
-                if fileName == AGYLocator.syncDeviceMetaFileName {
+                if fileName == KeelLocator.syncDeviceMetaFileName {
                     do {
                         let raw = try coordinatedRead(from: fileURL)
                         let decoded = try JSONDecoder().decode(SyncDeviceMeta.self, from: raw)
@@ -553,12 +553,12 @@ final class FolderSyncTransport: SyncTransport {
                     } catch let err as CloudSyncTransportError where err.kind == .permissionDenied {
                         throw err
                     } catch {
-                        NSLog("AGYMonitor: CloudSync skipping unreadable metadata for %@: %@", entryName, error.localizedDescription)
+                        NSLog("Keel: CloudSync skipping unreadable metadata for %@: %@", entryName, error.localizedDescription)
                     }
                     continue
                 }
 
-                guard let monthKey = AGYLocator.syncShardMonthKey(fromFilename: fileName) else { continue }
+                guard let monthKey = KeelLocator.syncShardMonthKey(fromFilename: fileName) else { continue }
                 do {
                     let raw = try coordinatedRead(from: fileURL)
                     guard let peek = try? JSONDecoder().decode(SchemaVersionPeek.self, from: raw),
@@ -585,7 +585,7 @@ final class FolderSyncTransport: SyncTransport {
                 } catch let err as CloudSyncTransportError where err.kind == .permissionDenied {
                     throw err
                 } catch {
-                    NSLog("AGYMonitor: CloudSync skipping unreadable shard %@/%@: %@", entryName, fileName, error.localizedDescription)
+                    NSLog("Keel: CloudSync skipping unreadable shard %@/%@: %@", entryName, fileName, error.localizedDescription)
                 }
             }
 
@@ -615,20 +615,20 @@ final class FolderSyncTransport: SyncTransport {
     }
 
     func removeRemoteDevice(deviceId: String, ownDeviceId: String) throws {
-        guard AGYLocator.isSafeDeviceId(deviceId), deviceId != ownDeviceId else { return }
+        guard KeelLocator.isSafeDeviceId(deviceId), deviceId != ownDeviceId else { return }
         try validateAvailability()
         let rootPath = try requireRootPath()
-        guard let targetPath = AGYLocator.syncDeviceDir(root: rootPath, deviceId: deviceId) else { return }
+        guard let targetPath = KeelLocator.syncDeviceDir(root: rootPath, deviceId: deviceId) else { return }
         try coordinatedDelete(at: URL(fileURLWithPath: targetPath, isDirectory: true))
-        let devicesDirPath = AGYLocator.syncDevicesDir(root: rootPath)
+        let devicesDirPath = KeelLocator.syncDevicesDir(root: rootPath)
         let fp = Self.peerDirectoryFingerprint(devicesDir: Self.canonicalPath(devicesDirPath), ownDeviceId: ownDeviceId)
         stateLock.withLock { lastPeerFingerprint = fp }
     }
 
     func startWatching(ownDeviceId: String, onRemoteChange: @escaping () -> Void) {
         stopWatching()
-        guard let rootPath = AGYLocator.syncRoot(for: destination, home: homeDir) else { return }
-        let devicesDirPath = AGYLocator.syncDevicesDir(root: rootPath)
+        guard let rootPath = KeelLocator.syncRoot(for: destination, home: homeDir) else { return }
+        let devicesDirPath = KeelLocator.syncDevicesDir(root: rootPath)
         guard AppFS.isDir(devicesDirPath) else { return }
 
         let normDevicesDir = Self.canonicalPath(devicesDirPath)
@@ -685,7 +685,7 @@ final class FolderSyncTransport: SyncTransport {
     // MARK: - Coordinated File I/O Helpers
 
     private func requireRootPath() throws -> String {
-        guard let root = AGYLocator.syncRoot(for: destination, home: homeDir), !root.isEmpty else {
+        guard let root = KeelLocator.syncRoot(for: destination, home: homeDir), !root.isEmpty else {
             throw CloudSyncTransportError(
                 kind: destination.isICloudDrive ? .iCloudUnavailable : .folderUnavailable,
                 message: "Sync destination path is not configured"
@@ -887,20 +887,20 @@ final class FolderSyncTransport: SyncTransport {
         var count = 0
         for name in entries.sorted() {
             if name == ownDeviceId { continue }
-            if AGYLocator.icloudPlaceholderUnderlyingName(name) != nil {
+            if KeelLocator.icloudPlaceholderUnderlyingName(name) != nil {
                 hasher.combine(name)
                 count += 1
                 continue
             }
-            guard AGYLocator.isSafeDeviceId(name) else { continue }
+            guard KeelLocator.isSafeDeviceId(name) else { continue }
             let peerDir = (devicesDir as NSString).appendingPathComponent(name)
             guard AppFS.isDir(peerDir),
                   let files = try? FileManager.default.contentsOfDirectory(atPath: peerDir) else { continue }
             hasher.combine(name)
             for file in files.sorted() {
-                let isRelevant = file == AGYLocator.syncDeviceMetaFileName
-                    || AGYLocator.syncShardMonthKey(fromFilename: file) != nil
-                    || AGYLocator.icloudPlaceholderUnderlyingName(file) != nil
+                let isRelevant = file == KeelLocator.syncDeviceMetaFileName
+                    || KeelLocator.syncShardMonthKey(fromFilename: file) != nil
+                    || KeelLocator.icloudPlaceholderUnderlyingName(file) != nil
                 guard isRelevant else { continue }
                 let full = (peerDir as NSString).appendingPathComponent(file)
                 hasher.combine(file)
@@ -1057,7 +1057,7 @@ final class CloudSyncService {
     private let identityStore: SyncIdentityStore
     private let transportFactory: (CloudSyncDestination) -> SyncTransport
     private let appVersionString: String
-    private let syncQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.cloudsync", qos: .utility)
+    private let syncQueue = DispatchQueue(label: "com.kuen54.Keel.cloudsync", qos: .utility)
 
     private var activeTransport: SyncTransport?
     private var debouncedSyncWork: DispatchWorkItem?
@@ -1086,7 +1086,7 @@ final class CloudSyncService {
     }
 
     func syncFolderURL(for destination: CloudSyncDestination) -> URL? {
-        guard let rootPath = AGYLocator.syncRoot(for: destination, home: homeDir) else { return nil }
+        guard let rootPath = KeelLocator.syncRoot(for: destination, home: homeDir) else { return nil }
         return URL(fileURLWithPath: rootPath, isDirectory: true)
     }
 

@@ -1,6 +1,14 @@
 import Foundation
 
-/// Month-sharded durable per-source usage archive under `~/Library/Application Support/AGYMonitor/archive/`.
+extension UserDefaults {
+    // Until packaging switches bundle IDs, never persist Keel settings in the legacy domain.
+    static let keel: UserDefaults = {
+        guard Bundle.main.bundleIdentifier == KeelLocator.legacyAGYMonitorDefaultsDomain else { return .standard }
+        return UserDefaults(suiteName: KeelLocator.bundleIdentifier)!
+    }()
+}
+
+/// Month-sharded durable per-source usage archive under `~/Library/Application Support/Keel/archive/`.
 /// Strictly enforces the anti-double-count invariant:
 /// - `data` (and `shardDir` on disk) contains ONLY this device's own local usage.
 /// - `ephemeralLocalData` holds in-memory-only local usage when `archiveHistoryLocally == false` and Cloud Sync is enabled.
@@ -36,12 +44,12 @@ final class UsageArchive {
     private var dirtyPendingMonths: Set<String> = []
     private var persistGeneration: UInt64 = 0
     private let shardDir: URL
-    private let ioQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.archive-io", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.kuen54.Keel.archive-io", qos: .utility)
     var diskIOHooks: DiskIOHooks
 
     init(shardDir overrideDir: URL? = nil, diskIOHooks: DiskIOHooks = .live) {
         let fm = FileManager.default
-        shardDir = overrideDir ?? URL(fileURLWithPath: AGYLocator.archiveDir(home: NSHomeDirectory()), isDirectory: true)
+        shardDir = overrideDir ?? URL(fileURLWithPath: KeelLocator.archiveDir(home: NSHomeDirectory()), isDirectory: true)
         self.diskIOHooks = diskIOHooks
         try? fm.createDirectory(at: shardDir, withIntermediateDirectories: true)
 
@@ -87,7 +95,7 @@ final class UsageArchive {
                 migratedMonths.insert(monthKey)
             }
         }
-        if droppedStale { UserDefaults.standard.removeObject(forKey: "archiveSweptThrough") }
+        if droppedStale { UserDefaults.keel.removeObject(forKey: "archiveSweptThrough") }
         data = loaded
         persistedShardsByMonth = loadedByMonth
         persistedSchemaByMonth = loadedSchemaByMonth
@@ -96,6 +104,56 @@ final class UsageArchive {
                 persistMonthsLocked(migratedMonths)
             }
         }
+    }
+
+    static func monthShardFiles(in directory: URL) throws -> [URL] {
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+        )
+        return try files.filter { file in
+            guard KeelLocator.syncShardMonthKey(fromFilename: file.lastPathComponent) != nil else { return false }
+            let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
+    }
+
+    var hasLocalArchive: Bool {
+        !allLocalMonthKeys().isEmpty || ((try? Self.monthShardFiles(in: shardDir).isEmpty) == false)
+    }
+
+    /// Never instantiate UsageArchive on legacy storage. Its normal startup performs migrations.
+    func importLegacyArchiveReadOnly(from legacyDir: URL) throws -> Int {
+        let source = legacyDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let destination = shardDir.resolvingSymlinksInPath().standardizedFileURL.path
+        guard destination != source, !destination.hasPrefix(source + "/") else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let decoder = JSONDecoder()
+        let allowed = Set(AgentSource.allCases)
+        var shards: [String: UsageArchiveData] = [:]
+        for file in try Self.monthShardFiles(in: legacyDir) {
+            let month = file.deletingPathExtension().lastPathComponent
+            let legacy = try decoder.decode(UsageArchiveData.self, from: Data(contentsOf: file))
+            guard legacy.schemaVersion == UsageArchiveData.currentSchema else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            shards[month] = legacy.monthShard(month, sources: allowed)
+        }
+
+        let (generation, merged) = lock.withLock {
+            var changed = Set<String>()
+            for (month, shard) in shards {
+                if UsageArchiveLogic.mergeLegacyArchive(shard, into: &data).changed { changed.insert(month) }
+            }
+            persistMonthsLocked(changed)
+            return (persistGeneration, changed.count)
+        }
+        // Complete the normal two-phase writes before marking the import handled, including retries.
+        ioQueue.sync {}
+        guard lock.withLock({ generation == persistGeneration && dirtyPendingMonths.isDisjoint(with: shards.keys) }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return merged
     }
 
     var dayCount: Int { dayCount(for: [.antigravity]) }
@@ -303,7 +361,7 @@ final class UsageArchive {
             var filtered: [String: UsageArchiveData] = [:]
             filtered.reserveCapacity(shards.count)
             for (deviceId, shard) in shards {
-                guard AGYLocator.isSafeDeviceId(deviceId),
+                guard KeelLocator.isSafeDeviceId(deviceId),
                       !excludingDeviceIds.contains(deviceId),
                       !shard.isEmpty else { continue }
                 filtered[deviceId] = shard

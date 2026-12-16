@@ -176,7 +176,8 @@ struct SessionTabView: View {
             expandedDetailKey: initialDeck.expandedDetailKey,
             selectedRowKey: initialDeck.selectedRowKey,
             revealedDelegationKey: initialDeck.pendingScrollTarget?.delegationKey,
-            availableListHeightPt: availableListHeightPt
+            availableListHeightPt: availableListHeightPt,
+            activeSources: sessionStore.activeSources
         )
         _snapshot = State(initialValue: initialSnap)
         _deckMode = State(initialValue: sessionStore.deckMode)
@@ -211,7 +212,8 @@ struct SessionTabView: View {
             selectedRowKey: selectedRowKey,
             revealedDelegationKey: revealedDelegationKey,
             availableListHeightPt: availableListHeightPt,
-            usesLargeTypeForChildren: usesLargeTypeForChildren
+            usesLargeTypeForChildren: usesLargeTypeForChildren,
+            activeSources: sessionStore.activeSources
         )
     }
 
@@ -495,7 +497,7 @@ struct SessionTabView: View {
                     isActiveMode: mode == .blackBox && isActiveTab,
                     keyboardTrigger: replayKeyTrigger
                 )
-            } else if proj.totalTopLevelCount == 0 {
+            } else if proj.filteredLiveCount == 0 {
                 TelemetryStateBox(
                     icon: "bubble.left.and.bubble.right",
                     tint: theme.inkMuted,
@@ -533,7 +535,7 @@ struct SessionTabView: View {
                     HairlineRule(showCrosshairs: false)
                 }
 
-                if !proj.attentionGroups.isEmpty {
+                if !proj.attentionGroups.isEmpty || !proj.attentionPassthroughRows.isEmpty {
                     needsAttentionSection(groups: proj.attentionGroups, snapshot: snap, projection: proj, showSourceIcons: showSourceIcons)
                     if !proj.workspaceSections.isEmpty { HairlineRule(showCrosshairs: true) }
                 }
@@ -693,7 +695,7 @@ struct SessionTabView: View {
 
         return HStack(spacing: 3) {
             if mode == .live {
-                if projection.totalTopLevelCount == 0 {
+                if projection.filteredLiveCount == 0 {
                     HStack(spacing: 5) {
                         Rectangle().fill(theme.inkMuted.opacity(0.45)).frame(width: 4, height: 4)
                         monoText(String(format: loc("liveTagFmt"), 0), 8.5, color: theme.inkMuted, tracking: 0.65, tabular: true).lineLimit(1)
@@ -798,10 +800,10 @@ struct SessionTabView: View {
                 monoText("04.2", 8, weight: .semibold, color: theme.signalAmber.opacity(0.92))
                 monoText(loc("needsAttention"), 8, weight: .medium, color: theme.signalAmber, tracking: 0.95)
                 Spacer(minLength: 4)
-                monoText(String(format: "%02d", groups.count), 8, color: theme.signalAmber.opacity(0.9), tabular: true)
+                monoText(String(format: "%02d", groups.count + projection.attentionPassthroughRows.count), 8, color: theme.signalAmber.opacity(0.9), tabular: true)
             }
             groupList(
-                groups,
+                groups, passthroughRows: projection.attentionPassthroughRows,
                 snapshot: snapshot,
                 projection: projection,
                 dividerColor: theme.signalAmber.opacity(theme.isDark ? 0.16 : 0.14),
@@ -825,11 +827,11 @@ struct SessionTabView: View {
                 monoText("+", 8.5, weight: .semibold, color: (theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary).opacity(0.9))
                 monoText(section.label.uppercased(), 8, weight: .medium, color: theme.inkSecondary, tracking: 0.95).lineLimit(1)
                 Spacer(minLength: 4)
-                monoText(String(format: "%02d", section.groups.count), 8, color: theme.inkMuted, tabular: true)
+                monoText(String(format: "%02d", section.groups.count + section.passthroughRows.count), 8, color: theme.inkMuted, tabular: true)
             }
             if isStaticRender { header } else { header.help(section.cwd) }
             groupList(
-                section.groups,
+                section.groups, passthroughRows: section.passthroughRows,
                 snapshot: snapshot,
                 projection: projection,
                 dividerColor: theme.hairline.opacity(0.45),
@@ -852,12 +854,12 @@ struct SessionTabView: View {
 
     private func detailDrawer(
         _ item: DelegationItem, row: LiveRowKey, snapshot: LiveSessionSnapshot,
-        cwd: String, continueRail: Bool, canFocus: Bool, canReplay: Bool
+        cwd: String, continueRail: Bool, canFocus: Bool, canReplay: Bool, standalone: Bool = false
     ) -> some View {
         let fp = DelegationActionFingerprint(item: item, sourceAuthEpoch: snapshot.sourceAuthEpoch)
         let authorized = snapshot.enabledSources.contains(item.childSource)
         return DelegationDetailDrawer(
-            item: item, continueVerticalRail: continueRail, showTreeRail: row.delegationKey != nil,
+            item: item, continueVerticalRail: continueRail, showTreeRail: row.delegationKey != nil && !standalone,
             parentWorkspaceCwd: cwd, canFocusInteractiveChild: canFocus, canOpenStandaloneReplay: canReplay,
             copyFeedbackState: copyFeedbackBox.observable.rowState(for: row), monitorState: monitorState,
             sessionStore: sessionStore, epoch: snapshot.sourceAuthEpoch,
@@ -873,7 +875,7 @@ struct SessionTabView: View {
     }
 
     private func groupList(
-        _ groups: [LiveRootGroupProjection],
+        _ groups: [LiveRootGroupProjection], passthroughRows: [LiveRelayPassthroughRow],
         snapshot: LiveSessionSnapshot,
         projection: LiveProjection,
         dividerColor: Color,
@@ -965,56 +967,8 @@ struct SessionTabView: View {
 
                 let totalChildSlots = group.visibleChildren.count + (group.hiddenOrdinaryCount > 0 ? 1 : 0)
                 ForEach(Array(group.visibleChildren.enumerated()), id: \.element.key) { childIdx, child in
-                    let cRowKey = LiveRowKey.delegation(child.key)
-                    let isLastSlot = (childIdx == totalChildSlots - 1)
-                    let isDetailOpen = (deck.expandedDetailKey == child.key)
-                    let primary = child.rowAction(codexAvailable: codexHandlerAvailable && snapshot.enabledSources.contains(.codex))
-                    let childBaseFp = DelegationActionFingerprint(item: child, sourceAuthEpoch: snapshot.sourceAuthEpoch)
-
-                    DelegationChildRow(
-                        item: child,
-                        primary: primary,
-                        isLastSibling: isLastSlot,
-                        isDetailExpanded: isDetailOpen,
-                        isKeyboardSelected: deck.selectedRowKey == cRowKey,
-                        rowHover: hoverBox.observable.rowState(for: cRowKey),
-                        copyFeedbackState: copyFeedbackBox.observable.rowState(for: cRowKey),
-                        monitorState: monitorState,
-                        onToggleDetail: {
-                            dispatchDeck(.toggleDetail(child.key, projection: projection))
-                        },
-                        onPrimaryAction: {
-                            switch primary {
-                            case .parent: _ = sessionStore.jumpToVerifiedDelegationParent(for: childBaseFp)
-                            case .codex: sessionStore.openDelegationInCodexApp(key: child.key, fingerprint: childBaseFp)
-                            case .copy(let action): copyAction(action, item: child, row: cRowKey)
-                            case .starting, .none: break
-                            }
-                        },
-                        onReplay: {
-                            openVerifiedDelegationReplay(fingerprint: childBaseFp)
-                        }
-                    )
-                    .id(cRowKey)
-
-                    if isDetailOpen {
-                        let _ = standaloneReplayProbeRev
-                        let canFocusTerm: Bool = {
-                            if previewSnapshot != nil {
-                                guard child.kind == .matchedLive, let ck = child.childSessionKey, let t = snapshot.targetsByKey[ck] else { return false }
-                                return SessionLogic.devTTY(t.tty) != nil || t.appPid != nil
-                            }
-                            return sessionStore.canFocusInteractiveChild(for: child)
-                        }()
-                        let canSoloReplay: Bool = {
-                            if previewSnapshot != nil {
-                                return snapshot.enabledSources.contains(child.childSource) && child.verifiedThreadId != nil
-                            }
-                            return sessionStore.canOpenStandaloneDelegationReplay(for: child)
-                        }()
-                        detailDrawer(child, row: cRowKey, snapshot: snapshot, cwd: group.session.cwd,
-                                     continueRail: !isLastSlot, canFocus: canFocusTerm, canReplay: canSoloReplay)
-                    }
+                    delegationRow(child, cwd: group.session.cwd, viaSource: nil,
+                                  isLastSlot: childIdx == totalChildSlots - 1, snapshot: snapshot, projection: projection)
                 }
 
                 if group.hiddenOrdinaryCount > 0 {
@@ -1029,10 +983,73 @@ struct SessionTabView: View {
                     .id(moreRowKey)
                 }
 
-                if idx < groups.count - 1 {
+                if idx < groups.count - 1 || !passthroughRows.isEmpty {
                     Rectangle().fill(dividerColor).frame(height: 0.5).padding(.leading, 22)
                 }
             }
+            ForEach(passthroughRows) { row in
+                delegationRow(row.item, cwd: row.parentSession.cwd, viaSource: row.viaSource,
+                              isLastSlot: true, snapshot: snapshot, projection: projection)
+                if row.id != passthroughRows.last?.id {
+                    Rectangle().fill(dividerColor).frame(height: 0.5).padding(.leading, 22)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func delegationRow(
+        _ child: DelegationItem, cwd: String, viaSource: AgentSource?, isLastSlot: Bool,
+        snapshot: LiveSessionSnapshot, projection: LiveProjection
+    ) -> some View {
+        let cRowKey = LiveRowKey.delegation(child.key)
+        let isDetailOpen = (deck.expandedDetailKey == child.key)
+        let primary = child.rowAction(codexAvailable: codexHandlerAvailable && snapshot.enabledSources.contains(.codex))
+        let childBaseFp = DelegationActionFingerprint(item: child, sourceAuthEpoch: snapshot.sourceAuthEpoch)
+
+        DelegationChildRow(
+            item: child, viaSource: viaSource,
+            primary: primary,
+            isLastSibling: isLastSlot,
+            isDetailExpanded: isDetailOpen,
+            isKeyboardSelected: deck.selectedRowKey == cRowKey,
+            rowHover: hoverBox.observable.rowState(for: cRowKey),
+            copyFeedbackState: copyFeedbackBox.observable.rowState(for: cRowKey),
+            monitorState: monitorState,
+            onToggleDetail: {
+                dispatchDeck(.toggleDetail(child.key, projection: projection))
+            },
+            onPrimaryAction: {
+                switch primary {
+                case .parent: _ = sessionStore.jumpToVerifiedDelegationParent(for: childBaseFp)
+                case .codex: sessionStore.openDelegationInCodexApp(key: child.key, fingerprint: childBaseFp)
+                case .copy(let action): copyAction(action, item: child, row: cRowKey)
+                case .starting, .none: break
+                }
+            },
+            onReplay: {
+                openVerifiedDelegationReplay(fingerprint: childBaseFp)
+            }
+        )
+        .id(cRowKey)
+
+        if isDetailOpen {
+            let _ = standaloneReplayProbeRev
+            let canFocusTerm: Bool = {
+                if previewSnapshot != nil {
+                    guard child.kind == .matchedLive, let ck = child.childSessionKey, let t = snapshot.targetsByKey[ck] else { return false }
+                    return SessionLogic.devTTY(t.tty) != nil || t.appPid != nil
+                }
+                return sessionStore.canFocusInteractiveChild(for: child)
+            }()
+            let canSoloReplay: Bool = {
+                if previewSnapshot != nil {
+                    return snapshot.enabledSources.contains(child.childSource) && child.verifiedThreadId != nil
+                }
+                return sessionStore.canOpenStandaloneDelegationReplay(for: child)
+            }()
+            detailDrawer(child, row: cRowKey, snapshot: snapshot, cwd: cwd,
+                         continueRail: !isLastSlot, canFocus: canFocusTerm, canReplay: canSoloReplay, standalone: viaSource != nil)
         }
     }
 
@@ -1063,7 +1080,8 @@ struct SessionTabView: View {
             )
             guard routed != .ignore else { return event }
             // P0-06: Yield Return/Enter to any keyboard-focused individual action control!
-            if routed == .activateSelected {
+            if routed == .activateSelected || routed == .replayTogglePlay {
+                if event.window?.firstResponder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView { return event }
                 let yieldsToFocusedAction = MainActor.assumeIsolated { state.hasFocusedActionControl }
                 if yieldsToFocusedAction { return event }
             }
@@ -1076,6 +1094,8 @@ struct SessionTabView: View {
 // MARK: - Static-Render-Safe Lifecycle & Subscriptions
 
 private struct LiveTabLifecycleModifier: ViewModifier {
+    @FocusedValue(\.telemetryAction) private var focusedAction
+    @State private var actionToken = UUID()
     let isStaticRender: Bool
     let sessionStore: SessionStore
     let isActiveTab: Bool
@@ -1110,6 +1130,9 @@ private struct LiveTabLifecycleModifier: ViewModifier {
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: jumpHint)
                 .onReceive(sessionStore.$liveSnapshot.removeDuplicates()) { onSnapshot($0) }
+                .onReceive(sessionStore.$activeSources.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { _ in
+                    onSnapshot(sessionStore.liveSnapshot)
+                }
                 .onReceive(sessionStore.$deckMode.removeDuplicates()) { onDeckMode($0) }
                 .onReceive(sessionStore.$jumpHint.removeDuplicates()) { onJumpHint($0) }
                 // R2 P1-3: Deliver reveal strictly after `@Published` state mutation completes on main queue.
@@ -1120,7 +1143,11 @@ private struct LiveTabLifecycleModifier: ViewModifier {
                 .onChange(of: layoutSignature) { onLayoutSignature($0) }
                 .onChange(of: isActiveTab) { onActiveTabChanged($0) }
                 .onChange(of: isPanelVisible) { onPanelVisibleChanged($0) }
-                .onAppear(perform: onAppearLive)
+                .onChange(of: focusedAction) { monitorState.setActionFocused(actionToken, focused: $0 == true) }
+                .onAppear {
+                    monitorState.setActionFocused(actionToken, focused: focusedAction == true)
+                    onAppearLive()
+                }
                 .onDisappear(perform: onDisappearLive)
         }
     }
@@ -1581,6 +1608,7 @@ private func codexLinkHelp(_ item: DelegationItem, _ loc: Localizer) -> String {
 
 private struct DelegationChildRow: View {
     let item: DelegationItem
+    let viaSource: AgentSource?
     let primary: DelegationRowAction
     let isLastSibling: Bool
     let isDetailExpanded: Bool
@@ -1683,14 +1711,16 @@ private struct DelegationChildRow: View {
         // Rail(16) + [4 + Icon(14) + 4 + Dot(12) + 6 + Text(228 normal / 178 urgent) + Urgent?(4+46)] + 6 + Primary(64) + 4 + Replay(24) = 382pt
         // Falls back to 44pt 2-line layout under large text / accessibility sizeCategory or >= 3-digit rounds (P1-3).
         HStack(spacing: 0) {
-            // Drawn tree connector rail (non-hit-testing, pure Canvas — NEVER ASCII tree characters)
-            DelegationTreeRailCanvas(
-                continueDown: !isLastSibling || isDetailExpanded,
-                drawHorizontalBranch: true,
-                color: active ? focusTint.opacity(0.68) : theme.hairlineStrong.opacity(0.75)
-            )
-            .frame(width: 16, height: rowHeight)
-            .allowsHitTesting(false)
+            if viaSource == nil {
+                // Drawn tree connector rail (non-hit-testing, pure Canvas — NEVER ASCII tree characters)
+                DelegationTreeRailCanvas(
+                    continueDown: !isLastSibling || isDetailExpanded,
+                    drawHorizontalBranch: true,
+                    color: active ? focusTint.opacity(0.68) : theme.hairlineStrong.opacity(0.75)
+                )
+                .frame(width: 16, height: rowHeight)
+                .allowsHitTesting(false)
+            }
 
             // Sibling 1: Row body tap target (toggles single inline detail drawer)
             HStack(spacing: 0) {
@@ -1721,6 +1751,11 @@ private struct DelegationChildRow: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
+                if let viaSource {
+                    monoText(String(format: loc("relayViaFmt"), viaSource.shortLabel),
+                             8, weight: .medium, color: theme.inkMuted)
+                        .fixedSize().padding(.leading, 4)
+                }
                 if let badge = urgentBadgeInfo {
                     Spacer().frame(width: 4)
                     let badgeView = monoText(badge.text, 6.8, weight: .bold, color: badge.color, tracking: 0.3)
@@ -1742,7 +1777,8 @@ private struct DelegationChildRow: View {
             .modifier(LiveRowTapModifier(
                 isStaticRender: isStaticRender,
                 cursorToken: "delegation-body-\(item.key.jobId)-\(item.key.round)",
-                a11yLabel: String(format: loc("delegationDetailExpandA11yFmt"), item.round, shortDelegationLabel(item, maxLen: 28)),
+                a11yLabel: String(format: loc("delegationDetailExpandA11yFmt"), item.round, shortDelegationLabel(item, maxLen: 28))
+                    + (viaSource.map { " · " + String(format: loc("relayViaFmt"), $0.shortLabel) } ?? ""),
                 onHover: { hoveringBody = $0 },
                 onTap: onToggleDetail
             ))

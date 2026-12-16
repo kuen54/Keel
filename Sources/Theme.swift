@@ -70,9 +70,13 @@ struct AGYTheme: Equatable {
     /// Scope the entire chart tree (including cached artwork and hover layers)
     /// to the selected filter. A one-source row in ALL must keep its normal ink.
     func forUsageFilter(_ filter: UsageSourceFilter, hasFable: Bool) -> Self {
+        forActiveSources(filter.agentSource.map { [$0] } ?? [], hasFable: hasFable)
+    }
+
+    func forActiveSources(_ activeSources: Set<AgentSource>, hasFable: Bool) -> Self {
         var copy = self
-        switch filter {
-        case .all, .antigravity: copy.singleSourcePrimary = nil
+        switch activeSources.count == 1 ? activeSources.first : nil {
+        case nil, .antigravity: copy.singleSourcePrimary = nil
         case .codex: copy.singleSourcePrimary = .gptAstra
         case .claudeCode: copy.singleSourcePrimary = hasFable ? .claudeFable : .claudeOpus
         }
@@ -419,7 +423,10 @@ private struct AGYThemeKey: EnvironmentKey {
 private struct TelemetryStaticRenderKey: EnvironmentKey { static let defaultValue = false }
 private struct TelemetryPanelVisibleKey: EnvironmentKey { static let defaultValue = true }
 
+private struct TelemetryReduceMotionKey: EnvironmentKey { static let defaultValue = false }
+
 extension EnvironmentValues {
+    var telemetryReduceMotion: Bool { get { self[TelemetryReduceMotionKey.self] } set { self[TelemetryReduceMotionKey.self] = newValue } }
     var agyTheme: AGYTheme {
         get { self[AGYThemeKey.self] }
         set { self[AGYThemeKey.self] = newValue }

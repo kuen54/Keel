@@ -234,8 +234,30 @@ struct SessionReplayDeckView: View {
         _cachedRetries = State(initialValue: spans?.retries)
     }
 
-    private var missions: [ReplayMissionSummary] { sessionStore.replayMissions }
-    private var timelinePhase: ReplayTimelinePhase { sessionStore.replayState.timelinePhase }
+    private var missions: [ReplayMissionSummary] { sessionStore.filteredReplayMissions }
+    // A targeted jump may load before the index includes its root or delegated sources.
+    private var selectionIsFilteredOut: Bool {
+        let state = sessionStore.replayState
+        guard let id = state.selectedMissionId ?? state.timelinePhase.missionId,
+              !missions.contains(where: { $0.id == id }) else { return false }
+        let active = sessionStore.activeSources
+        if let target = state.activeDelegationTarget, active.contains(target.childSource) { return false }
+        if let timeline = state.activeReplay, timeline.id == id {
+            return active.isDisjoint(with: ReplayLogic.participatingSources(for: timeline))
+        }
+        return !active.contains(ReplayLogic.missionSource(for: id))
+    }
+
+    private var timelinePhase: ReplayTimelinePhase {
+        selectionIsFilteredOut ? .idle : sessionStore.replayState.timelinePhase
+    }
+
+    private func reconcileSelection() {
+        guard !isStaticRender, isActiveMode, !sessionStore.isReplayIndexLoading,
+              selectionIsFilteredOut, let first = missions.first else { return }
+        sessionStore.selectReplayMission(first.id)
+    }
+
     private var isPlaybackActive: Bool { isActiveMode && isPanelVisible && !isStaticRender }
     private var verifyCol: Color { theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary }
     private var currentMissionIndex: Int? {
@@ -274,6 +296,12 @@ struct SessionReplayDeckView: View {
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(note: loc("replayColophonHint"), figure: "BLACK BOX", plate: "Plate IV", isNoteMonospaced: true)
         }
+        .onReceive(sessionStore.$activeSources.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
+            reconcileSelection()
+        }
+        .onChange(of: missions.map(\.id)) { _ in reconcileSelection() }
+        .onChange(of: selectionIsFilteredOut) { if $0 { reconcileSelection() } }
+        .onChange(of: sessionStore.isReplayIndexLoading) { if !$0 { reconcileSelection() } }
         .onChange(of: timelinePhase) { syncTimelinePhase($0) }
         .onChange(of: sessionStore.replayState.targetFocusGeneration) { _ in
             applyResolvedDelegationFocusIfPresent()

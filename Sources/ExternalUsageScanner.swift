@@ -925,11 +925,11 @@ final class ExternalUsageScanner: @unchecked Sendable {
         if let dir = cacheDirOverride {
             return (dir as NSString).appendingPathComponent("external-scan-cache-v1.bin")
         }
-        return AGYLocator.externalScanCachePath(home: homeDir)
+        return KeelLocator.externalScanCachePath(home: homeDir)
     }
 
     private func pricingFilePath() -> String {
-        let dir = cacheDirOverride ?? AGYLocator.cacheDir(home: homeDir)
+        let dir = cacheDirOverride ?? KeelLocator.cacheDir(home: homeDir)
         return (dir as NSString).appendingPathComponent(Self.pricingCacheFileName)
     }
 

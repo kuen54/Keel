@@ -29,6 +29,7 @@ struct AgentGlyphMotionView: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryReduceMotion) private var envReduceMotion
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
 
     private func dotColor(_ dot: LogoStatusDot) -> Color? {
@@ -42,7 +43,7 @@ struct AgentGlyphMotionView: View {
 
     var body: some View {
         let visible = isVisible && isPanelVisible && !isStaticRender
-        let reduced = reduceMotion ?? (accessibilityReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let reduced = reduceMotion ?? (envReduceMotion || accessibilityReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         let state = GlyphVisualState.resolve(kind: kind, isBusy: isBusy && visible, dot: dot,
                                              reduceMotion: reduced || isStaticRender, isActive: isActive)
         let ink = color ?? (state.isDimmed ? theme.inkMuted.opacity(0.42) : theme.inkPrimary)

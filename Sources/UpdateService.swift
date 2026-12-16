@@ -14,7 +14,7 @@ final class UpdateService: NSObject, ObservableObject, UNUserNotificationCenterD
     private var notificationDelegateInstalled = false
     private var canUseNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .keel) {
         self.defaults = defaults
         let verStr = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0

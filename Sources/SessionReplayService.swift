@@ -86,12 +86,16 @@ final class SessionReplayService {
     }
 
     func setEnabledSources(_ sources: Set<AgentSource>, authEpoch: UInt64? = nil) {
-        var normalized = sources
-        normalized.insert(.antigravity)
+        let normalized: Set<AgentSource> = sources.isEmpty ? [.antigravity] : sources
         if authBox.update(normalized, authEpoch: authEpoch) {
             queue.async { [weak self] in
                 self?.drillDownResultCache.removeAll()
                 self?.timelineCache.removeAll()
+                if !normalized.contains(.antigravity) {
+                    self?.usageCache.removeAll()
+                    self?.unindexedChildrenCache.removeAll()
+                    self?.delegationManifestCache.removeAll()
+                }
             }
         }
     }
@@ -253,6 +257,10 @@ final class SessionReplayService {
         }
         queue.async { [weak self] in
             guard let self, alive() else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            guard enabledAtStart.contains(decoded.source) else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
@@ -526,7 +534,8 @@ final class SessionReplayService {
             durationSec: max(0.0, lastActive - startedAt), trackCount: 1 + children.count + Set(linkedDelegations.map {
                 ReplayLogic.delegatedTrackKey(source: $0.record.childSource, childThreadId: $0.record.childThreadId, jobId: $0.record.jobId)
             }).count,
-            stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive
+            stepCount: effectiveSteps > 0 ? effectiveSteps : ((hasTx || hasPlayableDB) ? 1 : 0), isLive: isLive,
+            delegatedSources: Set(linkedDelegations.map { $0.record.childSource })
         )
     }
 
@@ -547,10 +556,11 @@ final class SessionReplayService {
             resolveGuard(src).isCurrent() && alive()
         }
         guard alive() else { return [] }
-        let records = loadAllConversationRecords(isCurrent: isCurrent)
+        let wantAGY = enabledSources.contains(.antigravity) && sourceAlive(.antigravity)
+        let records = wantAGY ? loadAllConversationRecords(isCurrent: isCurrent) : [:]
         guard alive() else { return [] }
         let (childrenByParent, battleGroups) = indexRelations(records)
-        let delegationManifests = loadDelegationManifests()
+        let delegationManifests = wantAGY ? loadDelegationManifests() : []
 
         var skippedBattle = Set<String>()
         for group in battleGroups.values where group.count > 1 {
@@ -579,7 +589,7 @@ final class SessionReplayService {
         }
 
         let ensureTrimmed = ensuringMissionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if alive(), let rawEnsure = ensureTrimmed,
+        if wantAGY, alive(), let rawEnsure = ensureTrimmed,
            !rawEnsure.isEmpty,
            let decodedEnsure = ReplayLogic.decodeReplayMissionKey(rawEnsure),
            decodedEnsure.source == .antigravity,
@@ -869,7 +879,7 @@ final class SessionReplayService {
         }
         guard alive() else { return [] }
 
-        let wantAGY = sources.contains(.antigravity)
+        let wantAGY = sources.contains(.antigravity) && enabledSources.contains(.antigravity) && sourceAlive(.antigravity)
         let agyResults: [SessionSummaryDigest] = wantAGY
             ? queryTopSessionsAGY(filter: filter, liveSessionKeys: liveSessionKeys, limit: limit, isCurrent: isCurrent)
             : []

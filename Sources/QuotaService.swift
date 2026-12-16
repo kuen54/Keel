@@ -395,6 +395,8 @@ final class SubscriptionQuotaService {
         .claudeCode: QuotaServiceSourceGate(),
     ]
     private var caches: [AgentSource: CachedEntry] = [:]
+    // Registered under the same lock as the authorization epoch, isolated from Claude's HTTP tasks.
+    private var agyRequests: [UUID: URLSessionDataTask] = [:]
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.work", qos: .utility)
     private let probeQueue = DispatchQueue(label: "com.kuen54.AGYMonitor.quota.probe", qos: .utility, attributes: .concurrent)
@@ -487,13 +489,17 @@ final class SubscriptionQuotaService {
     @discardableResult
     func invalidateSource(_ source: AgentSource, reason: QuotaSourceInvalidationReason = .sourceDisabled) -> UInt64 {
         let now = Date()
-        let newEpoch: UInt64 = lock.withLock {
+        let (newEpoch, cancelled): (UInt64, [URLSessionDataTask]) = lock.withLock {
             var gate = gates[source] ?? QuotaServiceSourceGate()
             let next = gate.invalidateAuthorization()
             gates[source] = gate
             caches.removeValue(forKey: source)
-            return next
+            guard source == .antigravity else { return (next, []) }
+            let requests = Array(agyRequests.values)
+            agyRequests.removeAll()
+            return (next, requests)
         }
+        cancelled.forEach { $0.cancel() }
         tokenPresenceLock.withLock {
             switch source {
             case .antigravity: tokenPresence.applyInvalidation(reason: reason, at: now)
@@ -1081,7 +1087,7 @@ final class SubscriptionQuotaService {
 
     private func fetchLiveCloudCodeQuota(bearerToken: String, meta: FetchMeta, epoch: UInt64, completion: @escaping (LivePAOutcome) -> Void) {
         guard isEpochCurrent(epoch, for: .antigravity) else { return }
-        postJSON(url: loadCodeAssistURL, bearerToken: bearerToken, body: ["metadata": ["ideType": "ANTIGRAVITY", "pluginType": "GEMINI"]]) { [weak self] lcaData, lcaHTTP in
+        postJSON(epoch: epoch, url: loadCodeAssistURL, bearerToken: bearerToken, body: ["metadata": ["ideType": "ANTIGRAVITY", "pluginType": "GEMINI"]]) { [weak self] lcaData, lcaHTTP in
             guard let self = self, self.isEpochCurrent(epoch, for: .antigravity) else { return }
             let st = lcaHTTP?.statusCode ?? -1
             if st == 429 {
@@ -1098,7 +1104,7 @@ final class SubscriptionQuotaService {
             var mData: Data?, sData: Data?, mSt = -1, sSt = -1, deadline: Date?
             func call(_ url: URL, assign: @escaping (Data?, Int) -> Void) {
                 group.enter()
-                self.postJSON(url: url, bearerToken: bearerToken, body: body) { data, http in
+                self.postJSON(epoch: epoch, url: url, bearerToken: bearerToken, body: body) { data, http in
                     let code = http?.statusCode ?? -1
                     stateLock.withLock {
                         assign(code == 200 ? data : nil, code)
@@ -1147,7 +1153,7 @@ final class SubscriptionQuotaService {
         }
     }
 
-    private func postJSON(url: URL, bearerToken: String, body: [String: Any] = [:], completion: @escaping (Data?, HTTPURLResponse?) -> Void) {
+    private func postJSON(epoch: UInt64, url: URL, bearerToken: String, body: [String: Any] = [:], completion: @escaping (Data?, HTTPURLResponse?) -> Void) {
         guard url.scheme == "https" else {
             completion(nil, nil)
             return
@@ -1159,7 +1165,18 @@ final class SubscriptionQuotaService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
-        Self.ephemeralSession.dataTask(with: req) { data, resp, _ in completion(data, resp as? HTTPURLResponse) }.resume()
+        let id = UUID()
+        let task = Self.ephemeralSession.dataTask(with: req) { [weak self] data, resp, _ in
+            if let self { _ = self.lock.withLock { self.agyRequests.removeValue(forKey: id) } }
+            // The fan-out group must always receive its completion, including on cancellation.
+            completion(data, resp as? HTTPURLResponse)
+        }
+        let authorized = lock.withLock {
+            guard gates[.antigravity]?.authorizationEpoch == epoch else { return false }
+            agyRequests[id] = task
+            return true
+        }
+        if authorized { task.resume() } else { task.cancel() }
     }
 
     // MARK: - Snapshot Construction

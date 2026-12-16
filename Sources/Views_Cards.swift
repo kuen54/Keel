@@ -158,15 +158,12 @@ struct UsageOverviewSection: View {
     }
 
     static func resolveExternalZeroPresentation(
-        hasMultipleSources: Bool,
-        usageFilter: UsageSourceFilter,
+        singleActiveSource: AgentSource?,
         isZeroAndEmptyDaily: Bool,
         attribution: UsageSourceBreakdown,
         hasUsageContent: Bool
     ) -> ExternalZeroPresentation {
-        guard hasMultipleSources,
-              let src = usageFilter.agentSource,
-              src != .antigravity,
+        guard let src = singleActiveSource,
               isZeroAndEmptyDaily else {
             return .renderUsageContent
         }
@@ -174,41 +171,21 @@ struct UsageOverviewSection: View {
         if attribution.isComplete {
             return .emptyLocalSource(src)
         }
-        if !hasUsageContent || attribution.missingSources.contains(src) {
+        if !hasUsageContent || attribution.missingSources.contains(src) || attribution.partialSources.contains(src) {
             return .incompleteSourceWarning(src)
         }
         return .renderUsageContent
     }
 
-    private func splitSummary(for result: ResolvedUsage) -> UsageSourceSplitSummary? {
-        guard activeMetric == .cost || activeMetric == .tokens,
-              case let .ready(usage, _, _, scope, _) = result else { return nil }
-        return UsageSourceSplitSummary(
-            metric: activeMetric, usage: usage,
-            breakdown: store.activeUsageAttribution(for: scope, isCurrentMonth: store.isCurrentMonth)
-        )
-    }
-
     var body: some View {
         let result = resolved
-        let summary = splitSummary(for: result)
         VStack(spacing: 0) {
-            if store.dataSources.hasMultipleSources {
-                UsageSourceFilterStrip(
-                    filters: store.dataSources.visibleUsageFilters,
-                    selection: store.dataSources.usageFilter,
-                    splitSummary: summary,
-                    onSelect: { store.selectUsageSourceFilter($0) }
-                )
-                .equatable()
-            }
             switch result {
             case .ready(let usage, let bundle, let daily, let scope, let selectable):
-                let attribution = summary?.breakdown ?? store.activeUsageAttribution(for: scope, isCurrentMonth: store.isCurrentMonth)
+                let attribution = store.activeUsageAttribution(for: scope, isCurrentMonth: store.isCurrentMonth)
                 let zeroEmpty = usage.totalTokens == 0 && usage.cost == 0 && (daily?.isEmpty ?? true)
                 switch Self.resolveExternalZeroPresentation(
-                    hasMultipleSources: store.dataSources.hasMultipleSources,
-                    usageFilter: store.dataSources.usageFilter,
+                    singleActiveSource: store.dataSources.singleActiveSource,
                     isZeroAndEmptyDaily: zeroEmpty,
                     attribution: attribution,
                     hasUsageContent: true
@@ -232,8 +209,8 @@ struct UsageOverviewSection: View {
                     }
                 case .renderUsageContent:
                     usageContent(usage: usage, attribution: attribution, bundle: bundle, daily: daily, scope: scope, selectedScope: selectable ? $store.selectedPeriodScope : nil)
-                        .environment(\.agyTheme, theme.forUsageFilter(
-                            store.dataSources.usageFilter,
+                        .environment(\.agyTheme, theme.forActiveSources(
+                            store.dataSources.activeSources,
                             hasFable: usage.models.contains { $0.id == ExternalModelBucket.claudeFable.rawValue }
                         ))
                 }
@@ -242,8 +219,7 @@ struct UsageOverviewSection: View {
                 let emptyScope: UsagePeriodScope = store.isCurrentMonth ? store.selectedPeriodScope : .month
                 let attribution = store.activeUsageAttribution(for: emptyScope, isCurrentMonth: store.isCurrentMonth)
                 switch Self.resolveExternalZeroPresentation(
-                    hasMultipleSources: store.dataSources.hasMultipleSources,
-                    usageFilter: store.dataSources.usageFilter,
+                    singleActiveSource: store.dataSources.singleActiveSource,
                     isZeroAndEmptyDaily: true,
                     attribution: attribution,
                     hasUsageContent: false
@@ -281,7 +257,7 @@ struct UsageOverviewSection: View {
 
     @ViewBuilder
     private func usageContent(usage: PeriodUsage, attribution: UsageSourceBreakdown, bundle: CurrentMonthBundle?, daily: [DailyUsage]?, scope: UsagePeriodScope, selectedScope: Binding<UsagePeriodScope>?) -> some View {
-        let showSourceBadges = store.dataSources.hasMultipleSources
+        let showSourceBadges = store.dataSources.activeSources.count >= 2
         let usageFilter = store.dataSources.usageFilter
         let effectiveSources = store.dataSources.effectiveUsageSources
         let effectiveSourcesMask = store.dataSources.effectiveUsageSourcesMask
@@ -358,6 +334,7 @@ struct UsageOverviewSection: View {
                     workspaceSharesAreApproximate: wsApprox,
                     workspaceKnownSourcesByName: wsKnownSources,
                     isPartialData: !attribution.isComplete,
+                    splitSummary: showSourceBadges ? UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution) : nil,
                     focusedModelId: nil,
                     focusObservable: focusObs
                 )
@@ -454,7 +431,7 @@ struct UsageOverviewSection: View {
     }
 }
 
-// MARK: - Multi-Harness Source Filter Strip (26 pt, 0 px when single-source)
+// MARK: - Read-only source attribution
 
 struct UsageSourceSplitSummary: Equatable {
     let metric: DisplayTab
@@ -495,105 +472,26 @@ struct UsageSourceSplitSummary: Equatable {
     }
 }
 
-struct UsageSourceFilterStrip: View, Equatable {
-    let filters: [UsageSourceFilter]
-    let selection: UsageSourceFilter
-    var splitSummary: UsageSourceSplitSummary? = nil
-    let onSelect: (UsageSourceFilter) -> Void
-
-    @Environment(\.localizer) private var loc
+struct UsageSourceSplitFootnote: View {
+    let summary: UsageSourceSplitSummary
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryReduceMotion) private var reduceMotion
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @Namespace private var filterNS
-    @State private var hovered: UsageSourceFilter?
-
-    static func == (lhs: UsageSourceFilterStrip, rhs: UsageSourceFilterStrip) -> Bool {
-        lhs.filters == rhs.filters && lhs.selection == rhs.selection && lhs.splitSummary == rhs.splitSummary
-    }
+    @Environment(\.localizer) private var loc
 
     var body: some View {
-        let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.popoverTabIndicator)
-        DividedRow(items: filters, dividerOpacity: 0.75) { _, filter in
-            let selected = (filter == selection)
-            let isHovered = !isStaticRender && (filter == hovered)
-            let name = filter.agentSource?.displayName ?? filter.pillLabel
-            let share = filter.agentSource.flatMap { splitSummary?.percentage($0) }
-            let partial = filter.agentSource.map { splitSummary?.isPartial($0) == true } ?? false
-            let detail = partial ? loc("sourcePartialTag") : share
-            let label = detail.map { String(format: loc("sourceSplitSelectA11yFmt"), name, $0) } ?? name
-            // A conservation failure alone doesn't identify a missing source.
-            let helpText: String = if !partial { "" }
-                else if splitSummary?.conserved == false { loc("sourcePartialTag") }
-                else { String(format: loc("sourcePartialHelpFmt"), name) }
-            let activate: () -> Void = {
-                guard selection != filter else { return }
-                CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
-                onSelect(filter)
-            }
-            filterCellContent(filter: filter, selected: selected, isHovered: isHovered, share: share, partial: partial)
-                .modifier(TelemetryStaticSafeActionModifier(
-                    isStaticRender: isStaticRender,
-                    cursorToken: "usage-src-filter-\(filter.rawValue)",
-                    enabled: true,
-                    helpText: helpText,
-                    a11yLabel: label,
-                    isSelected: selected,
-                    onHoverChanged: { inside in
-                        hovered = inside ? filter : (hovered == filter ? nil : hovered)
-                    },
-                    onActivate: activate
-                ))
-        }
-        .animation(anim, value: selection)
-        .background(alignment: .bottom) { HairlineRule(showCrosshairs: false) }
-        .onDisappear { if !isStaticRender { hovered = nil } }
-    }
-
-    @ViewBuilder
-    private func filterCellContent(filter: UsageSourceFilter, selected: Bool, isHovered: Bool, share: String?, partial: Bool) -> some View {
-        HStack(spacing: filters.count >= 4 ? 3 : 4) {
-            if let src = filter.agentSource {
-                AgentSourceIcon(
-                    source: src,
-                    size: 10.5,
-                    color: selected ? theme.inkPrimary : theme.inkSecondary
-                )
-            }
-            monoText(
-                filter.agentSource?.badgeCode ?? filter.pillLabel,
-                8.2,
-                weight: selected ? .semibold : .regular,
-                color: selected ? theme.inkPrimary : (isHovered ? theme.inkPrimary.opacity(0.88) : theme.inkSecondary),
-                tracking: 0.75
-            )
-            .lineLimit(1)
-            .fixedSize()
-            if partial {
-                Circle().fill(theme.signalAmber).frame(width: 3.5, height: 3.5)
-            } else if let share {
-                monoText(share, 7.4, weight: .medium, color: selected ? theme.inkSecondary : theme.inkMuted, tabular: true)
-                    .fixedSize()
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 26)
-        .background(ZStack(alignment: .bottom) {
-            if selected {
-                if isStaticRender {
-                    Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
-                    Rectangle().fill(theme.accent).frame(height: 1.5)
-                } else {
-                    Rectangle().fill(theme.surfaceRaised.opacity(theme.isDark ? 0.42 : 0.65))
-                        .matchedGeometryEffect(id: "usageSrcPlate", in: filterNS)
-                    Rectangle().fill(theme.accent).frame(height: 1.5)
-                        .matchedGeometryEffect(id: "usageSrcRule", in: filterNS)
+        let sources = AgentSource.allCases.filter(summary.breakdown.requestedSources.contains)
+        HStack(spacing: 5) {
+            ForEach(sources, id: \.self) { source in
+                if source != sources.first { monoText("·", 9, color: theme.inkMuted) }
+                HStack(spacing: 3) {
+                    if summary.isPartial(source) {
+                        Circle().fill(theme.signalAmber).frame(width: 4, height: 4)
+                    }
+                    monoText(source.badgeCode + " " + (summary.percentage(source) ?? "—"),
+                             8.5, weight: .medium, color: theme.inkSecondary, tabular: true)
                 }
-            } else if isHovered {
-                Rectangle().fill(theme.surfaceRaised.opacity(0.36))
+                .help(summary.isPartial(source) ? String(format: loc("sourcePartialHelpFmt"), source.displayName) : source.displayName)
             }
-        })
+        }.fixedSize()
     }
 }
 
@@ -667,6 +565,7 @@ struct UsageHeroHeader: View, Equatable {
     var modelSourcesById: [String: Set<AgentSource>] = [:]
     var workspaceSharesAreApproximate: Bool = false
     var workspaceKnownSourcesByName: [String: Set<AgentSource>] = [:]
+    let splitSummary: UsageSourceSplitSummary?
     var isPartialData: Bool = false
     var focusedModelId: String? = nil
     var focusObservable: ModelFocusObservable? = nil
@@ -687,6 +586,7 @@ struct UsageHeroHeader: View, Equatable {
         workspaceSharesAreApproximate: Bool = false,
         workspaceKnownSourcesByName: [String: Set<AgentSource>] = [:],
         isPartialData: Bool = false,
+        splitSummary: UsageSourceSplitSummary? = nil,
         focusedModelId: String? = nil,
         focusObservable: ModelFocusObservable? = nil
     ) {
@@ -698,6 +598,7 @@ struct UsageHeroHeader: View, Equatable {
         self.modelSourcesById = modelSourcesById
         self.workspaceSharesAreApproximate = workspaceSharesAreApproximate
         self.workspaceKnownSourcesByName = workspaceKnownSourcesByName
+        self.splitSummary = splitSummary
         self.isPartialData = isPartialData
         self.focusedModelId = focusedModelId
         self.focusObservable = focusObservable
@@ -719,6 +620,7 @@ struct UsageHeroHeader: View, Equatable {
             && lhs.normalizedModelSources == rhs.normalizedModelSources
             && lhs.workspaceSharesAreApproximate == rhs.workspaceSharesAreApproximate
             && lhs.workspaceKnownSourcesByName == rhs.workspaceKnownSourcesByName
+            && lhs.splitSummary == rhs.splitSummary
             && lhs.isPartialData == rhs.isPartialData
             && lhs.todayKey == rhs.todayKey
             && lhs.focusObservable === rhs.focusObservable
@@ -851,6 +753,8 @@ struct UsageHeroHeader: View, Equatable {
                              9.5, weight: isInstrument ? .medium : .semibold, color: isInstrument ? theme.inkSecondary : theme.inkPrimary, tabular: true)
                 }
             }
+
+            if let splitSummary { UsageSourceSplitFootnote(summary: splitSummary) }
 
             if !isInstrument {
                 if isCost, !usage.models.isEmpty {
