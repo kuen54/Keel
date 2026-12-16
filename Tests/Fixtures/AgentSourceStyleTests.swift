@@ -99,7 +99,141 @@ enum AgentSourceStyleTests {
         }
     }
 
+    static func checkKeelLogo() {
+        let invalid: [CGRect] = [.zero, .null, .infinite,
+            CGRect(x: 0, y: 0, width: -1, height: 1),
+            CGRect(x: CGFloat.nan, y: 0, width: 1, height: 1),
+            CGRect(x: 0, y: 0, width: 1, height: CGFloat.nan)]
+        for rect in invalid {
+            precondition(KeelLogo.cgPath(in: rect).isEmpty)
+            precondition(KeelLogo.spineCGPath(in: rect).isEmpty)
+            precondition(KeelLogo.armsCGPath(in: rect).isEmpty)
+        }
+        // Positive signed area is clockwise in the SVG coordinate system.
+        for points in [KeelLogo.spinePoints, KeelLogo.armsPoints] {
+            var area: CGFloat = 0
+            for i in points.indices {
+                let a = points[i], b = points[(i + 1) % points.count]
+                area += a.0 * b.1 - b.0 * a.1
+            }
+            precondition(area > 0)
+        }
+        let square = CGRect(x: 13, y: -7, width: 100, height: 100)
+        for rect in [square, square.insetBy(dx: -30, dy: 0), square.insetBy(dx: 0, dy: -30)] {
+            for flip in [false, true] {
+                let full = KeelLogo.cgPath(in: rect, flippedForCoreAnimation: flip)
+                let spine = KeelLogo.spineCGPath(in: rect, flippedForCoreAnimation: flip)
+                let arms = KeelLogo.armsCGPath(in: rect, flippedForCoreAnimation: flip)
+                let bounds = full.boundingBoxOfPath
+                precondition(square.contains(bounds))
+                precondition(bounds == CGRect(x: 23, y: flip ? 0 : 5, width: 81, height: 81))
+                let gap = arms.boundingBox.minX - spine.boundingBox.maxX
+                precondition(gap > 0 && abs(gap / square.width - 0.095) < 1e-8)
+                let union = CGMutablePath()
+                union.addPath(spine)
+                union.addPath(arms)
+                precondition(full == union)
+            }
+        }
+        for size in [11, 12, 13, 14, 22, 24, 26, 28, 128] {
+            let rect = CGRect(x: 0, y: 0, width: size, height: size)
+            let down = KeelLogo.cgPath(in: rect)
+            let up = KeelLogo.cgPath(in: rect, flippedForCoreAnimation: true)
+            let pixels = raster(down, size: size, rule: .winding)
+            precondition(pixels.contains { $0 > 128 })
+            precondition(pixels == raster(down, size: size, rule: .evenOdd))
+            let upright = raster(up, size: size, rule: .winding)
+            precondition(upright.contains { $0 > 128 })
+            precondition(upright == raster(up, size: size, rule: .evenOdd))
+            var mirror = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(size))
+            precondition(pixels == raster(up.copy(using: &mirror)!, size: size, rule: .winding))
+            guard size == 28 else { continue }
+            for y in 0..<size {
+                precondition(pixels[y * size + 10] == 0 && pixels[y * size + 11] == 0)
+            }
+            // Bitmap memory starts at the top, so use the AppKit (y-up) path for SVG row indices.
+            func row(_ y: Int, _ columns: Range<Int>) -> [UInt8] {
+                columns.map { upright[y * size + $0] }
+            }
+            precondition(row(13, 0..<10).contains { $0 > 200 })
+            precondition(row(13, 12..<28).contains { $0 > 200 })
+            let bottom = KeelLogo.spinePoints.filter { $0.1 == 93 }
+            precondition(bottom.count == 2)
+            let width = abs(bottom[0].0 - bottom[1].0) * 28 / KeelLogo.viewBoxSize
+            precondition(width >= 2.2 && abs(width - 2.8) < 1e-8)
+            let coverage = row(25, 0..<10).reduce(0.0) { $0 + Double($1) / 255 }
+            precondition(coverage >= 2.2)
+            for y in 24...25 {
+                precondition(row(y, 0..<10).contains { $0 > 200 })
+                precondition(row(y, 12..<28).allSatisfy { $0 == 0 })
+            }
+        }
+    }
+
+    @MainActor
+    static func checkMotionEngine() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 40, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let view = AgentGlyphMotionNSView(size: 14)
+        precondition(!view.isFlipped && view.hitTest(.zero) == nil)
+        let cases: [(GlyphVisualKind, GlyphMotionMode)] = [
+            (.keel, .keelRelayPulse), (.agent(.antigravity), .agySheen),
+            (.agent(.codex), .codexSpin), (.agent(.claudeCode), .claudeRadiate)
+        ]
+        for (kind, mode) in cases {
+            for reduced in [false, true] {
+                func apply(_ active: Bool, busy: Bool = true, size: CGFloat = 14) {
+                    let state = GlyphVisualState.resolve(kind: kind, isBusy: busy, dot: .none,
+                                                         reduceMotion: reduced, isActive: active)
+                    precondition(state.mode == (busy ? (reduced ? .reducedBreathe : mode) : .idle))
+                    view.configure(kind: kind, state: state, size: size,
+                                   ink: active ? .white : .gray, glow: .blue)
+                }
+                func check(running: Bool) {
+                    let usesOverlay = !reduced && mode != .codexSpin
+                    precondition(view.activeAnimationCount == (running ? 1 : 0))
+                    precondition(view.isOverlayVisible == (running && usesOverlay))
+                }
+                apply(true)
+                check(running: false)
+                window.contentView!.addSubview(view)
+                check(running: true)
+                for active in [false, true] {
+                    apply(active)
+                    check(running: true)
+                }
+                view.isHidden = true
+                check(running: false)
+                view.isHidden = false
+                check(running: true)
+                view.removeFromSuperview()
+                check(running: false)
+                window.contentView!.addSubview(view)
+                check(running: true)
+                view.stopAllAnimations()
+                check(running: false)
+                apply(true)
+                check(running: true)
+                apply(true, busy: false)
+                check(running: false)
+                apply(true, size: 0)
+                check(running: false)
+                apply(true)
+                check(running: true)
+                apply(true, size: 14.005)
+                precondition(view.intrinsicContentSize.width == 14)
+                check(running: true)
+                view.removeFromSuperview()
+                check(running: false)
+            }
+        }
+    }
+
+    @MainActor
     static func main() {
+        checkKeelLogo()
+        checkMotionEngine()
         checkGlyphs()
         checkPalettes()
     }

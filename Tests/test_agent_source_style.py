@@ -21,6 +21,7 @@ class AgentSourceStyleTests(unittest.TestCase):
             subprocess.run([
                 "swiftc", "-j", "4", *sorted(root.glob("Sources/Core_*.swift")),
                 "Sources/Theme.swift", "Sources/AGYLogo.swift", "Sources/AgentSourceGlyph.swift",
+                "Sources/KeelLogo.swift", "Sources/AgentGlyphMotionView.swift",
                 "Tests/Fixtures/AgentSourceStyleTests.swift", "-o", binary,
             ], cwd=root, env=env, check=True)
             subprocess.run([binary], check=True)
