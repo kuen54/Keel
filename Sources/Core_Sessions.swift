@@ -1403,6 +1403,8 @@ public enum SessionLogic {
         public let cacheHitRatio: Double?
         public let lastActivityAt: Double?
         public let lastModelResponseAt: Double?
+        public let activeTurnStartedAt: Double?
+        public let sawTerminalEventInTail: Bool
         public let recentOutputSamples: [OutputTokenSample]
         public let liveActivity: String?
         public let hasError: Bool
@@ -1413,7 +1415,9 @@ public enum SessionLogic {
             rawStatus: SessionStatus = .idle, waitingFor: String? = nil, waitingToolName: String? = nil,
             title: String? = nil, instruction: String? = nil,
             contextUsedTokens: Int? = nil, contextWindowTokens: Int? = nil, cacheHitRatio: Double? = nil,
-            lastActivityAt: Double? = nil, lastModelResponseAt: Double? = nil, recentOutputSamples: [OutputTokenSample] = [],
+            lastActivityAt: Double? = nil, lastModelResponseAt: Double? = nil,
+            activeTurnStartedAt: Double? = nil, sawTerminalEventInTail: Bool = false,
+            recentOutputSamples: [OutputTokenSample] = [],
             liveActivity: String? = nil, hasError: Bool = false, faultReason: String? = nil
         ) {
             self.sessionId = CoreKit.nonEmpty(sessionId)
@@ -1429,6 +1433,8 @@ public enum SessionLogic {
             self.cacheHitRatio = cacheHitRatio.flatMap { $0.isFinite ? CoreKit.clamp01($0) : nil }
             self.lastModelResponseAt = lastModelResponseAt.flatMap { $0.isFinite && $0 > SessionLogic.validEpochFloor ? $0 : nil }
             self.lastActivityAt = lastActivityAt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+            self.activeTurnStartedAt = activeTurnStartedAt.flatMap { ($0.isFinite && $0 > SessionLogic.validEpochFloor) ? $0 : nil }
+            self.sawTerminalEventInTail = sawTerminalEventInTail
             self.recentOutputSamples = recentOutputSamples
             self.liveActivity = CoreKit.nonEmpty(liveActivity)
             self.hasError = hasError
@@ -1460,6 +1466,45 @@ public enum SessionLogic {
             case .idle, .shell, .unknown:
                 return (.idle, nil, nil, false)
             }
+        }
+    }
+
+    public struct ClaudeLiveTranscriptSummary: Equatable, Sendable {
+        public let title: String?
+        public let instruction: String?
+        public let latestModel: String?
+        public let latestContextUsedTokens: Int?
+        public let latestCacheHitRatio: Double?
+        public let lastPlannerTimestamp: Date?
+        public let lastActivityAt: Double?
+        public let activeTurnStartedAt: Double?
+        public let recentOutputSamples: [OutputTokenSample]
+        public let liveActivity: String?
+
+        public static let empty = ClaudeLiveTranscriptSummary()
+
+        public init(
+            title: String? = nil,
+            instruction: String? = nil,
+            latestModel: String? = nil,
+            latestContextUsedTokens: Int? = nil,
+            latestCacheHitRatio: Double? = nil,
+            lastPlannerTimestamp: Date? = nil,
+            lastActivityAt: Double? = nil,
+            activeTurnStartedAt: Double? = nil,
+            recentOutputSamples: [OutputTokenSample] = [],
+            liveActivity: String? = nil
+        ) {
+            self.title = CoreKit.nonEmpty(title)
+            self.instruction = CoreKit.nonEmpty(instruction)
+            self.latestModel = CoreKit.nonEmpty(latestModel)
+            self.latestContextUsedTokens = latestContextUsedTokens.flatMap { $0 > 0 ? $0 : nil }
+            self.latestCacheHitRatio = latestCacheHitRatio.flatMap { $0.isFinite ? CoreKit.clamp01($0) : nil }
+            self.lastPlannerTimestamp = lastPlannerTimestamp
+            self.lastActivityAt = lastActivityAt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+            self.activeTurnStartedAt = activeTurnStartedAt.flatMap { ($0.isFinite && $0 > SessionLogic.validEpochFloor) ? $0 : nil }
+            self.recentOutputSamples = recentOutputSamples
+            self.liveActivity = CoreKit.nonEmpty(liveActivity)
         }
     }
 
@@ -3048,19 +3093,30 @@ public enum SessionLogic {
 
     /// A record and a legacy token_count can describe the same response. Only
     /// per-response counts are occupancy evidence. Totals identify repeated reports.
+    /// In branched/resumed/compacted Codex App threads, `thread_token_usage` and
+    /// `total_token_usage` can diverge by a constant baseline offset, so paired
+    /// records with identical per-response counts arriving within 5s are also deduplicated.
     private struct CodexLiveUsage: Equatable, Sendable {
         var used: Int?
         var cacheRatio: Double?
         var lastResponse: Double?
         var samples: [OutputTokenSample] = []
         private var responseIds = Set<String>()
-        private var lastCheckpoint: Int?
+        private var lastRecordCheckpoint: Int?
+        private var lastLegacyCheckpoint: Int?
         private var lastUsage: CodexUsageCounts?
+        private var lastAcceptedTs: Double?
+        private var turnStartTs: Double?
         private var unpairedKind: CodexRawEventKind?
 
         mutating func noteResponse(_ ts: Double?) {
             guard let ts, ts.isFinite, ts > SessionLogic.validEpochFloor else { return }
             lastResponse = max(ts, lastResponse ?? ts)
+        }
+
+        mutating func noteTurnStart(_ ts: Double?) {
+            guard let ts, ts.isFinite, ts > SessionLogic.validEpochFloor else { return }
+            turnStartTs = ts
         }
 
         mutating func observe(_ payload: [String: Any], kind: CodexRawEventKind, timestamp: Double?) {
@@ -3075,26 +3131,38 @@ public enum SessionLogic {
             let sum = input.addingReportingOverflow(output)
             guard !sum.overflow else { return }
             let count = reported > 0 ? reported : sum.partialValue
+            let prevSameKindCheckpoint = record ? lastRecordCheckpoint : lastLegacyCheckpoint
+            let prevOtherKindCheckpoint = record ? lastLegacyCheckpoint : lastRecordCheckpoint
             guard count > 0 else {
                 // A new checkpoint without a response breakdown cannot give a context percentage.
-                if let checkpoint, checkpoint != lastCheckpoint, unpairedKind != .tokenUsageRecord {
+                if let checkpoint, checkpoint != prevSameKindCheckpoint, unpairedKind != .tokenUsageRecord {
                     used = nil
                     cacheRatio = nil
                 }
-                if let checkpoint { lastCheckpoint = checkpoint }
+                if let checkpoint {
+                    if record { lastRecordCheckpoint = checkpoint } else { lastLegacyCheckpoint = checkpoint }
+                }
                 return
             }
             if let id = CoreKit.nonEmptyStr(payload, "response_id"), !responseIds.insert(id).inserted { return }
             let counts = CodexUsageCounts(inputTokens: input, cachedInputTokens: cached ?? 0,
                                           outputTokens: output, totalTokens: count)
-            let repeated = !record && checkpoint != nil && checkpoint == lastCheckpoint
+            let repeated = !record && checkpoint != nil && checkpoint == lastLegacyCheckpoint
+            let sameCheckpoint = (checkpoint == nil) || (prevOtherKindCheckpoint == nil) || (checkpoint == prevOtherKindCheckpoint)
+            let closeInTime: Bool = {
+                guard let ts = timestamp, let prev = lastAcceptedTs, ts.isFinite, prev.isFinite else { return false }
+                return abs(ts - prev) <= 5.0
+            }()
             let paired = unpairedKind != nil && unpairedKind != kind && lastUsage == counts
-                && (checkpoint == nil || lastCheckpoint == nil || checkpoint == lastCheckpoint)
-            lastCheckpoint = checkpoint
+                && (sameCheckpoint || closeInTime)
+            if let checkpoint {
+                if record { lastRecordCheckpoint = checkpoint } else { lastLegacyCheckpoint = checkpoint }
+            }
             if paired { unpairedKind = nil }
             guard !repeated && !paired else { return }
             unpairedKind = kind
             lastUsage = counts
+            lastAcceptedTs = timestamp
             used = count
             cacheRatio = cached.flatMap { input > 0 && (0...input).contains($0) ? Double($0) / Double(input) : nil }
             // Missing timestamps cannot be replaced by the file modification time.
@@ -3102,8 +3170,15 @@ public enum SessionLogic {
                   let step = Int(exactly: (ts * 1_000_000).rounded()) else { return }
             noteResponse(ts)
             guard output > 0 else { return }
-            let elapsed = samples.last.map { ts - $0.timestamp }
-            let duration = elapsed.flatMap { (1...300).contains($0) ? $0 : nil }
+            let sampleElapsed = samples.last.map { ts - $0.timestamp }
+            let duration: Double? = {
+                if let d = sampleElapsed, (1...300).contains(d) { return d }
+                if let start = turnStartTs {
+                    let d = ts - start
+                    if (1...300).contains(d) { return d }
+                }
+                return nil
+            }()
             samples.append(OutputTokenSample(stepIndex: step, timestamp: ts, outputTokens: output, durationSeconds: duration))
             if samples.count > 12 { samples.removeFirst() }
         }
@@ -3126,6 +3201,8 @@ public enum SessionLogic {
         var waitingFor: String?
         var waitingToolName: String?
         var lastEventTs: Double?
+        var activeTurnStartTs: Double?
+        var sawTerminalEvent = false
         var liveActivity: String?
         var hasError = false
         var faultReason: String?
@@ -3209,6 +3286,8 @@ public enum SessionLogic {
                 guard let pl = payload, let pType = CoreKit.str(pl, "type") else { break }
                 if pType == "function_call" || pType == "custom_tool_call" {
                     rawStatus = .busy
+                    sawTerminalEvent = false
+                    if activeTurnStartTs == nil { activeTurnStartTs = ts }
                     waitingFor = nil
                     waitingToolName = nil
                     hasError = false
@@ -3226,8 +3305,17 @@ public enum SessionLogic {
                             liveActivity = act
                         }
                     }
+                } else if pType == "function_call_output" || pType == "custom_tool_call_output" {
+                    // Tool outputs only occur mid-turn while the model prepares its next step.
+                    rawStatus = .busy
+                    sawTerminalEvent = false
+                    if activeTurnStartTs == nil { activeTurnStartTs = ts }
+                    waitingFor = nil
+                    waitingToolName = nil
                 } else if pType == "reasoning" {
                     rawStatus = .busy
+                    sawTerminalEvent = false
+                    if activeTurnStartTs == nil { activeTurnStartTs = ts }
                     waitingFor = nil
                     waitingToolName = nil
                     if liveActivity == nil { liveActivity = "Thinking…" }
@@ -3237,11 +3325,14 @@ public enum SessionLogic {
                           let txt = extractCodexUserText(fromPayload: pl) {
                     if firstPrompt == nil { firstPrompt = txt }
                     latestPrompt = txt
+                    usage.noteTurnStart(ts)
                     hasError = false
                     faultReason = nil
                 }
             case "error", "turn.failed":
                 rawStatus = .idle
+                sawTerminalEvent = true
+                activeTurnStartTs = nil
                 waitingFor = nil
                 waitingToolName = nil
                 hasError = true
@@ -3258,6 +3349,9 @@ public enum SessionLogic {
                 case "task_started":
                     readWindow(pl)
                     rawStatus = .busy
+                    sawTerminalEvent = false
+                    activeTurnStartTs = ts ?? activeTurnStartTs
+                    usage.noteTurnStart(ts)
                     waitingFor = nil
                     waitingToolName = nil
                     hasError = false
@@ -3265,24 +3359,31 @@ public enum SessionLogic {
                     liveActivity = "Thinking…"
                 case "exec_approval_request":
                     rawStatus = .waiting
+                    sawTerminalEvent = false
                     waitingFor = "tool confirmation"
                     waitingToolName = "exec"
                 case "apply_patch_approval_request":
                     rawStatus = .waiting
+                    sawTerminalEvent = false
                     waitingFor = "tool confirmation"
                     waitingToolName = "apply_patch"
                 case "request_user_input":
                     rawStatus = .waiting
+                    sawTerminalEvent = false
                     waitingFor = "input needed"
                     waitingToolName = "request_user_input"
                 case "task_complete":
                     rawStatus = .idle
+                    sawTerminalEvent = true
+                    activeTurnStartTs = nil
                     waitingFor = nil
                     waitingToolName = nil
                     hasError = false
                     faultReason = nil
                 case "turn_aborted", "turn_failed", "turn.failed", "error":
                     rawStatus = .idle
+                    sawTerminalEvent = true
+                    activeTurnStartTs = nil
                     waitingFor = nil
                     waitingToolName = nil
                     hasError = true
@@ -3295,6 +3396,10 @@ public enum SessionLogic {
                     if let item = CoreKit.dict(pl, "item"), let itype = CoreKit.str(item, "type") {
                         switch itype {
                         case "CommandExecution":
+                            if rawStatus == .idle && !sawTerminalEvent {
+                                rawStatus = .busy
+                                if activeTurnStartTs == nil { activeTurnStartTs = ts }
+                            }
                             var cmdStr: String?
                             if let parsedCmds = item["parsed_cmd"] as? [[String: Any]],
                                let firstCmd = parsedCmds.first.flatMap({ CoreKit.nonEmptyStr($0, "cmd") }) {
@@ -3308,11 +3413,19 @@ public enum SessionLogic {
                                 liveActivity = act
                             }
                         case "FileChange":
+                            if rawStatus == .idle && !sawTerminalEvent {
+                                rawStatus = .busy
+                                if activeTurnStartTs == nil { activeTurnStartTs = ts }
+                            }
                             if let changes = item["changes"] as? [String: Any], let firstPath = changes.keys.sorted().first,
                                let act = formatLiveActivity(toolName: "edit_file", arguments: ["path": firstPath], rawInput: nil) {
                                 liveActivity = act
                             }
                         case "McpToolCall":
+                            if rawStatus == .idle && !sawTerminalEvent {
+                                rawStatus = .busy
+                                if activeTurnStartTs == nil { activeTurnStartTs = ts }
+                            }
                             let tname = CoreKit.nonEmptyStr(item, "tool", "name") ?? CoreKit.nonEmptyStr(item, "server") ?? "tool"
                             liveActivity = truncateActivity("MCP \(tname)")
                         case "Error", "error":
@@ -3328,6 +3441,7 @@ public enum SessionLogic {
                         if firstPrompt == nil { firstPrompt = txt }
                         latestPrompt = txt
                     }
+                    usage.noteTurnStart(ts)
                     hasError = false
                     faultReason = nil
                 case "token_count":
@@ -3367,10 +3481,230 @@ public enum SessionLogic {
             cacheHitRatio: usage.cacheRatio,
             lastActivityAt: effectiveActivity,
             lastModelResponseAt: usage.lastResponse,
+            activeTurnStartedAt: rawStatus == .busy ? (activeTurnStartTs ?? effectiveActivity) : nil,
+            sawTerminalEventInTail: sawTerminalEvent,
             recentOutputSamples: usage.samples,
             liveActivity: liveActivity,
             hasError: hasError,
             faultReason: faultReason
+        )
+    }
+
+    // MARK: - Pure Claude Code Live Transcript Parser
+
+    public static func parseClaudeLiveTranscript(
+        headData: Data,
+        tailData: Data,
+        fileMtime: Double? = nil,
+        homeDir: String? = nil
+    ) -> ClaudeLiveTranscriptSummary {
+        var aiTitle: String?
+        var lastPrompt: String?
+        var firstPrompt: String?
+        var latestPrompt: String?
+        var latestModel: String?
+        var latestContextUsed: Int?
+        var latestCacheHitRatio: Double?
+        var lastPlannerTs: Double?
+        var lastEventTs: Double?
+        var lastBoundaryTs: Double?
+        var activeTurnStartTs: Double?
+        var liveActivity: String?
+
+        struct ClaudeSampleAccum {
+            let key: String
+            let stepIndex: Int
+            var firstTs: Double
+            var lastTs: Double
+            var boundaryStartTs: Double?
+            var maxOutputTokens: Int
+        }
+        var sampleOrder: [String] = []
+        var sampleByKey: [String: ClaudeSampleAccum] = [:]
+        var syntheticCounter = 0
+
+        func parseEventTimestamp(_ obj: [String: Any]) -> Double? {
+            if let s = CoreKit.nonEmptyStr(obj, "timestamp"), let d = AppDate.parseISO8601(s) {
+                return d.timeIntervalSince1970
+            }
+            if let n = CoreKit.number(obj, "timestamp"), n > validEpochFloor {
+                return n > 10_000_000_000 ? n / 1000.0 : n
+            }
+            return nil
+        }
+
+        func extractUserPrompt(_ obj: [String: Any]) -> (text: String?, hasToolResult: Bool) {
+            guard (obj["isMeta"] as? Bool) != true, let msg = CoreKit.dict(obj, "message") else { return (nil, false) }
+            if let s = msg["content"] as? String {
+                let t = CoreKit.trim(s)
+                return (!t.isEmpty && !TranscriptParse.isJunk(t)) ? (t, false) : (nil, false)
+            }
+            if let parts = msg["content"] as? [[String: Any]] {
+                var texts: [String] = []
+                var hasToolResult = false
+                for part in parts {
+                    let pt = CoreKit.str(part, "type") ?? ""
+                    if pt == "tool_result" { hasToolResult = true; continue }
+                    if pt == "text", let txt = CoreKit.nonEmptyStr(part, "text") {
+                        texts.append(txt)
+                    }
+                }
+                let joined = CoreKit.trim(texts.joined(separator: "\n"))
+                let clean = (!joined.isEmpty && !TranscriptParse.isJunk(joined)) ? joined : nil
+                return (clean, hasToolResult)
+            }
+            return (nil, false)
+        }
+
+        // Pass 1: Head scan (title + initial user prompt)
+        forEachJSONLineData(headData) { obj in
+            let type = CoreKit.str(obj, "type") ?? ""
+            if type == "ai-title", let t = CoreKit.nonEmptyStr(obj, "aiTitle") {
+                aiTitle = t
+            } else if type == "last-prompt", let p = CoreKit.nonEmptyStr(obj, "lastPrompt") {
+                lastPrompt = p
+            } else if type == "user", firstPrompt == nil {
+                let (txt, _) = extractUserPrompt(obj)
+                if let txt { firstPrompt = txt }
+            }
+        }
+
+        // Pass 2: Tail scan (latest model, context occupancy, cache ratio, activity & output samples)
+        forEachJSONLineData(tailData) { obj in
+            let type = CoreKit.str(obj, "type") ?? ""
+            let ts = parseEventTimestamp(obj)
+            if let ts { lastEventTs = lastEventTs.map { max($0, ts) } ?? ts }
+
+            switch type {
+            case "ai-title":
+                if let t = CoreKit.nonEmptyStr(obj, "aiTitle") { aiTitle = t }
+            case "last-prompt":
+                if let p = CoreKit.nonEmptyStr(obj, "lastPrompt") { lastPrompt = p }
+            case "user":
+                let (txt, hasToolResult) = extractUserPrompt(obj)
+                if let txt {
+                    if firstPrompt == nil { firstPrompt = txt }
+                    latestPrompt = txt
+                }
+                if let ts, (txt != nil || hasToolResult) {
+                    lastBoundaryTs = ts
+                    if activeTurnStartTs == nil || txt != nil { activeTurnStartTs = ts }
+                }
+            case "assistant":
+                guard let msg = CoreKit.dict(obj, "message") else { break }
+                if let m = CoreKit.nonEmptyStr(msg, "model"), !m.hasPrefix("<") {
+                    latestModel = m
+                }
+                if let ts {
+                    lastPlannerTs = lastPlannerTs.map { max($0, ts) } ?? ts
+                    if activeTurnStartTs == nil { activeTurnStartTs = ts }
+                }
+
+                if let blocks = msg["content"] as? [[String: Any]] {
+                    for b in blocks {
+                        let bType = CoreKit.str(b, "type") ?? ""
+                        if bType == "tool_use", let name = CoreKit.nonEmptyStr(b, "name") {
+                            let args = b["input"] as? [String: Any]
+                            let rawIn = b["input"] as? String
+                            if let act = formatLiveActivity(toolName: name, arguments: args, rawInput: rawIn) {
+                                liveActivity = act
+                            }
+                        } else if bType == "thinking", liveActivity == nil {
+                            liveActivity = "Thinking…"
+                        }
+                    }
+                }
+
+                if let usage = CoreKit.dict(msg, "usage") {
+                    let inp = max(0, parseStrictInt(usage["input_tokens"]) ?? 0)
+                    let out = max(0, parseStrictInt(usage["output_tokens"]) ?? 0)
+                    let cr = max(0, parseStrictInt(usage["cache_read_input_tokens"]) ?? 0)
+                    let ccDetail = CoreKit.dict(usage, "cache_creation")
+                    let cw1h = max(0, parseStrictInt(ccDetail?["ephemeral_1h_input_tokens"]) ?? 0)
+                    let cw5m = max(0, parseStrictInt(ccDetail?["ephemeral_5m_input_tokens"]) ?? 0)
+                    let cw = max(max(0, parseStrictInt(usage["cache_creation_input_tokens"]) ?? 0), cw5m &+ cw1h)
+                    let totalPrompt = inp &+ cr &+ cw
+                    let used = totalPrompt &+ out
+                    if used > 0 {
+                        latestContextUsed = used
+                        latestCacheHitRatio = totalPrompt > 0 ? Double(cr) / Double(totalPrompt) : nil
+                    }
+                    if out > 0, let ts, ts > SessionLogic.validEpochFloor,
+                       let step = Int(exactly: (ts * 1_000_000).rounded()) {
+                        let dedupKey: String = CoreKit.nonEmptyStr(msg, "id")
+                            ?? CoreKit.nonEmptyStr(obj, "requestId").map { "req:\($0)" }
+                            ?? { syntheticCounter &+= 1; return "anon:\(syntheticCounter)" }()
+                        if var existing = sampleByKey[dedupKey] {
+                            existing.lastTs = max(existing.lastTs, ts)
+                            existing.maxOutputTokens = max(existing.maxOutputTokens, out)
+                            sampleByKey[dedupKey] = existing
+                        } else {
+                            let prevSampleTs = sampleOrder.last.flatMap { sampleByKey[$0]?.lastTs }
+                            let boundary = [lastBoundaryTs, prevSampleTs].compactMap { $0 }.max()
+                            sampleOrder.append(dedupKey)
+                            sampleByKey[dedupKey] = ClaudeSampleAccum(
+                                key: dedupKey,
+                                stepIndex: step,
+                                firstTs: ts,
+                                lastTs: ts,
+                                boundaryStartTs: boundary,
+                                maxOutputTokens: out
+                            )
+                            if sampleOrder.count > 16 {
+                                let dropped = sampleOrder.removeFirst()
+                                sampleByKey.removeValue(forKey: dropped)
+                            }
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        var samples: [OutputTokenSample] = []
+        samples.reserveCapacity(min(sampleOrder.count, 12))
+        for key in sampleOrder.suffix(12) {
+            guard let acc = sampleByKey[key], acc.maxOutputTokens > 0 else { continue }
+            let streamSpan = acc.lastTs - acc.firstTs
+            let duration: Double? = {
+                if (1.0...300.0).contains(streamSpan) { return streamSpan }
+                if let b = acc.boundaryStartTs {
+                    let d = acc.lastTs - b
+                    if (1.0...300.0).contains(d) { return d }
+                }
+                return nil
+            }()
+            samples.append(OutputTokenSample(
+                stepIndex: acc.stepIndex,
+                timestamp: acc.lastTs,
+                outputTokens: acc.maxOutputTokens,
+                durationSeconds: duration
+            ))
+        }
+        samples.sort { $0.stepIndex != $1.stepIndex ? $0.stepIndex < $1.stepIndex : $0.timestamp < $1.timestamp }
+
+        let safeTitle = (aiTitle ?? firstPrompt).flatMap { raw -> String? in
+            let s = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+            return s.isEmpty ? nil : s
+        }
+        let safeInstruction = (lastPrompt ?? latestPrompt ?? firstPrompt).flatMap { raw -> String? in
+            let s = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
+            return s.isEmpty ? nil : s
+        }
+        let effectiveActivity = [lastEventTs, fileMtime].compactMap { $0 }.max()
+
+        return ClaudeLiveTranscriptSummary(
+            title: safeTitle,
+            instruction: safeInstruction,
+            latestModel: latestModel,
+            latestContextUsedTokens: latestContextUsed,
+            latestCacheHitRatio: latestCacheHitRatio,
+            lastPlannerTimestamp: lastPlannerTs.map(Date.init(timeIntervalSince1970:)),
+            lastActivityAt: effectiveActivity,
+            activeTurnStartedAt: activeTurnStartTs ?? effectiveActivity,
+            recentOutputSamples: samples,
+            liveActivity: liveActivity
         )
     }
 

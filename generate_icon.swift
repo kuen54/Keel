@@ -21,9 +21,11 @@ private func renderPNG(size: Int, retina: Bool) throws -> Data {
     ctx.addPath(plate(inset: 0))
     ctx.clip()
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
-    let depth = CGGradient(colorSpace: space, colorComponents: [
-        6/255, 8/255, 12/255, 1, 13/255, 16/255, 23/255, 1
-    ], locations: nil, count: 2)!
+    let depthComponents: [CGFloat] = [
+        6.0 / 255.0, 8.0 / 255.0, 12.0 / 255.0, 1.0,
+        13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0, 1.0
+    ]
+    let depth = CGGradient(colorSpace: space, colorComponents: depthComponents, locations: nil, count: 2)!
     ctx.drawLinearGradient(depth, start: .zero, end: CGPoint(x: 0, y: s), options: [])
 
     let hairline = max(1, s * 0.002)
