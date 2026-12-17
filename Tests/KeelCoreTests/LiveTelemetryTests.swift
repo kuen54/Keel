@@ -1601,4 +1601,141 @@ struct LiveTelemetryTests {
                 == .fallbackValue
         )
     }
+
+    // MARK: - Codex App & Claude Code Live Telemetry Regression Tests
+
+    @Test("Codex App deduplicates diverged thread/total checkpoints, uses task_started duration, preserves mid-turn busy state & supports THINK fallback")
+    func codexAppDedupBusyStateAndThinkFallback() throws {
+        // Real Codex App branched/resumed thread pattern: thread_token_usage (121588) != total_token_usage (115985),
+        // with paired legacy token_count arriving 27ms and 3.9s after token_usage_record.
+        let head = """
+        {"timestamp":"2026-12-17T07:05:00.000Z","type":"session_meta","payload":{"id":"codex-app-1","cwd":"/Users/alice/dev/Keel"}}
+        """
+        let tail = """
+        {"timestamp":"2026-12-17T07:05:45.000Z","type":"event_msg","payload":{"type":"task_started","model_context_window":258400}}
+        {"timestamp":"2026-12-17T07:05:55.000Z","type":"token_usage_record","payload":{"thread_id":"codex-app-1","response_id":"resp_1","model":"gpt-6.3-astra","usage":{"input_tokens":222666,"cached_input_tokens":219723,"output_tokens":200,"total_tokens":222866},"thread_token_usage":{"output_tokens":121588}}}
+        {"timestamp":"2026-12-17T07:05:55.027Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"input_tokens":222666,"cached_input_tokens":219723,"output_tokens":200,"total_tokens":222866},"total_token_usage":{"output_tokens":115985}}}}
+        {"timestamp":"2026-12-17T07:06:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"input_tokens":222666,"cached_input_tokens":219723,"output_tokens":200,"total_tokens":222866},"total_token_usage":{"output_tokens":115985}}}}
+        {"timestamp":"2026-12-17T07:06:05.000Z","type":"token_usage_record","payload":{"thread_id":"codex-app-1","response_id":"resp_2","model":"gpt-6.3-astra","usage":{"input_tokens":223391,"cached_input_tokens":222618,"output_tokens":400,"total_tokens":223791},"thread_token_usage":{"output_tokens":121988}}}
+        {"timestamp":"2026-12-17T07:06:08.900Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"input_tokens":223391,"cached_input_tokens":222618,"output_tokens":400,"total_tokens":223791},"total_token_usage":{"output_tokens":116385}}}}
+        {"timestamp":"2026-12-17T07:06:09.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","output":"ok"}}
+        """
+        let tNow = try #require(AppDate.parseISO8601("2026-12-17T07:06:10.000Z")).timeIntervalSince1970
+        let sum = SessionLogic.parseCodexLiveSession(headData: Data(head.utf8), tailData: Data(tail.utf8), fileMtime: tNow)
+
+        // Exactly 2 deduplicated samples (no duplicate token_count entries or 1s-denominator spikes)
+        #expect(sum.recentOutputSamples.count == 2)
+        #expect(sum.recentOutputSamples.map(\.outputTokens) == [200, 400])
+        #expect(abs((sum.recentOutputSamples[0].durationSeconds ?? 0) - 10.0) < 1e-6)
+        #expect(abs((sum.recentOutputSamples[1].durationSeconds ?? 0) - 10.0) < 1e-6)
+        #expect(sum.rawStatus == .busy)
+        #expect(sum.sawTerminalEventInTail == false)
+        #expect(sum.activeTurnStartedAt != nil)
+
+        // LiveTPSTracker computes exact (200 + 400) / (10 + 10) = 30 t/s even when prefill LiveGeneratingStep is attached
+        var tracker = LiveTPSTracker()
+        let codexGen = LiveGeneratingStep(
+            stepIndex: (sum.recentOutputSamples.last?.stepIndex ?? 0) &+ 1,
+            startedAt: try #require(sum.activeTurnStartedAt),
+            streamStartedAt: nil,
+            streamedBytes: 0,
+            modelHint: sum.model,
+            lastObservedActivityAt: sum.lastActivityAt
+        )
+        let snapStreaming = tracker.update(
+            busySessionIds: ["codex\u{001F}codex-app-1"],
+            samplesBySession: ["codex\u{001F}codex-app-1": sum.recentOutputSamples],
+            generatingBySession: ["codex\u{001F}codex-app-1": codexGen],
+            modelHintBySession: ["codex\u{001F}codex-app-1": "gpt-6.3-astra"],
+            now: tNow
+        )
+        #expect(abs(snapStreaming.currentTPS - 30.0) < 1e-6)
+        #expect(snapStreaming.shouldShowInNotch == true)
+        #expect(snapStreaming.isPrefillThinking == false)
+
+        // Turn 1 before any token_count arrives -> smoothly displays THINK instead of blank
+        var thinkTracker = LiveTPSTracker()
+        let turn1Gen = LiveGeneratingStep(
+            stepIndex: 1, startedAt: tNow - 15.0, streamStartedAt: nil, streamedBytes: 0,
+            modelHint: "gpt-6.3-astra", lastObservedActivityAt: tNow - 1.0
+        )
+        let snapThink = thinkTracker.update(
+            busySessionIds: ["codex\u{001F}codex-app-1"],
+            samplesBySession: [:],
+            generatingBySession: ["codex\u{001F}codex-app-1": turn1Gen],
+            now: tNow
+        )
+        #expect(snapThink.currentTPS == 0.0)
+        #expect(snapThink.isPrefillThinking == true)
+        #expect(NotchLiveTelemetryWingResolver.resolve(activeWing: nil, waitingToolName: nil, liveTPS: snapThink) == .thinking(count: 1))
+
+        // Tail truncated right after a >256KB tool output reports sawTerminalEventInTail == false so monitor widens tail
+        let truncatedTail = """
+        {"timestamp":"2026-12-17T07:06:09.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"output_tokens":50,"total_tokens":1050},"total_token_usage":{"output_tokens":50}}}}
+        {"timestamp":"2026-12-17T07:06:09.100Z","type":"world_state","payload":{}}
+        """
+        let truncSum = SessionLogic.parseCodexLiveSession(headData: Data(head.utf8), tailData: Data(truncatedTail.utf8), fileMtime: tNow)
+        #expect(truncSum.sawTerminalEventInTail == false)
+
+        // Terminal task_complete + trailing thread_settings_applied stays idle and marks sawTerminalEventInTail == true
+        let completedTail = tail + "\n" + """
+        {"timestamp":"2026-12-17T07:06:12.000Z","type":"event_msg","payload":{"type":"task_complete"}}
+        {"timestamp":"2026-12-17T07:06:13.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"codex-app-1"}}
+        """
+        let doneSum = SessionLogic.parseCodexLiveSession(headData: Data(head.utf8), tailData: Data(completedTail.utf8), fileMtime: tNow + 3)
+        #expect(doneSum.rawStatus == .idle)
+        #expect(doneSum.sawTerminalEventInTail == true)
+        #expect(doneSum.activeTurnStartedAt == nil)
+    }
+
+    @Test("Claude Code live transcript parser extracts model, context, cache hit ratio, activity, deduplicated streaming TPS samples & THINK state")
+    func claudeCodeLiveTranscriptTelemetryAndTPS() throws {
+        let head = """
+        {"type":"ai-title","aiTitle":"Fix live TPS in /Users/alice/Keel"}
+        {"timestamp":"2026-12-17T08:00:00.000Z","type":"user","message":{"role":"user","content":"Audit Keel telemetry"}}
+        """
+        let tail = """
+        {"timestamp":"2026-12-17T08:01:00.000Z","type":"user","message":{"role":"user","content":[{"type":"text","text":"Check Claude Code speed"}]}}
+        {"timestamp":"2026-12-17T08:01:02.000Z","type":"assistant","requestId":"req_1","message":{"id":"msg_1","model":"claude-opus-4-6","content":[{"type":"thinking","thinking":"..."}],"usage":{"input_tokens":1000,"cache_read_input_tokens":8000,"cache_creation_input_tokens":1000,"output_tokens":50}}}
+        {"timestamp":"2026-12-17T08:01:06.000Z","type":"assistant","requestId":"req_1","message":{"id":"msg_1","model":"claude-opus-4-6","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/Users/alice/Keel/Sources/SessionMonitor.swift"}}],"usage":{"input_tokens":1000,"cache_read_input_tokens":8000,"cache_creation_input_tokens":1000,"output_tokens":240}}}
+        {"timestamp":"2026-12-17T08:01:08.000Z","type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}
+        {"timestamp":"2026-12-17T08:01:16.000Z","type":"assistant","requestId":"req_2","message":{"id":"msg_2","model":"claude-opus-4-6","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":2000,"cache_read_input_tokens":18000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":400}}}
+        {"timestamp":"2026-12-17T08:01:17.000Z","type":"assistant","message":{"id":"msg_syn","model":"<synthetic>","content":[{"type":"text","text":"ignored model"}]}}
+        {"type":"last-prompt","lastPrompt":"Check Claude Code speed"}
+        """
+        let tNow = try #require(AppDate.parseISO8601("2026-12-17T08:01:18.000Z")).timeIntervalSince1970
+        let sum = SessionLogic.parseClaudeLiveTranscript(
+            headData: Data(head.utf8),
+            tailData: Data(tail.utf8),
+            fileMtime: tNow,
+            homeDir: "/Users/alice"
+        )
+
+        #expect(sum.title != nil)
+        #expect(!(sum.title?.contains("/Users/alice") ?? true))
+        #expect(sum.instruction == "Check Claude Code speed")
+        #expect(sum.latestModel == "claude-opus-4-6")
+        // msg_2: input=2000, cache_read=18000, cache_write=0, output=400 -> 20400; cache ratio = 18000 / 20000 = 0.9
+        #expect(sum.latestContextUsedTokens == 20_400)
+        #expect(abs((sum.latestCacheHitRatio ?? 0) - 0.9) < 1e-6)
+        #expect(sum.liveActivity == "Read SessionMonitor.swift")
+
+        // msg_1 deduplicated across 2 streaming lines: output=240, streamSpan = 4.0s
+        // msg_2 single line: output=400, boundary from tool_result at 08:01:08 -> duration = 8.0s
+        #expect(sum.recentOutputSamples.count == 2)
+        #expect(sum.recentOutputSamples.map(\.outputTokens) == [240, 400])
+        #expect(abs((sum.recentOutputSamples[0].durationSeconds ?? 0) - 4.0) < 1e-6)
+        #expect(abs((sum.recentOutputSamples[1].durationSeconds ?? 0) - 8.0) < 1e-6)
+
+        var tracker = LiveTPSTracker()
+        let snap = tracker.update(
+            busySessionIds: ["claudeCode\u{001F}cc-1"],
+            samplesBySession: ["claudeCode\u{001F}cc-1": sum.recentOutputSamples],
+            modelHintBySession: ["claudeCode\u{001F}cc-1": "claude-opus-4-6"],
+            now: tNow
+        )
+        // (240 + 400) / (4 + 8) = 640 / 12 = 53.333... t/s
+        #expect(abs(snap.currentTPS - (640.0 / 12.0)) < 1e-6)
+        #expect(snap.shouldShowInNotch == true)
+    }
 }

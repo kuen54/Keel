@@ -101,8 +101,7 @@ final class SessionMonitor {
         let path: String
         let size: Int64
         let mtime: Double
-        let title, instruction: String?
-        let summary: TranscriptSummary
+        let summary: SessionLogic.ClaudeLiveTranscriptSummary
     }
 
     private struct SwarmCacheEntry {
@@ -668,7 +667,7 @@ final class SessionMonitor {
             codexSessionCache.removeAll(keepingCapacity: false)
         }
 
-        var claudeTPSBySession: [String: (samples: [OutputTokenSample], modelHint: String?)] = [:]
+        var claudeTPSBySession: [String: (samples: [OutputTokenSample], modelHint: String?, activeTurnStartedAt: Double?, lastActivityAt: Double?)] = [:]
         if authSnapshot.enabledSources.contains(.claudeCode) {
             let isClaudeCurrent: () -> Bool = { [self] in
                 self.isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch, requiring: .claudeCode)
@@ -714,6 +713,17 @@ final class SessionMonitor {
                     busyForTPS.insert(tk)
                     if !cTps.samples.isEmpty { samplesBySession[tk] = cTps.samples }
                     if let m = cTps.modelHint, !m.isEmpty { hintBySession[tk] = m }
+                    if !s.isStalled, let genStart = cTps.activeTurnStartedAt ?? cTps.lastActivityAt {
+                        let stepIdx = cTps.samples.last.map { $0.stepIndex &+ 1 } ?? Int(genStart)
+                        genBySession[tk] = LiveGeneratingStep(
+                            stepIndex: stepIdx,
+                            startedAt: genStart,
+                            streamStartedAt: nil,
+                            streamedBytes: 0,
+                            modelHint: cTps.modelHint,
+                            lastObservedActivityAt: cTps.lastActivityAt
+                        )
+                    }
                 }
                 continue
             }
@@ -736,6 +746,17 @@ final class SessionMonitor {
                 busyForTPS.insert(tk)
                 if !sum.recentOutputSamples.isEmpty { samplesBySession[tk] = sum.recentOutputSamples }
                 if let model { hintBySession[tk] = model }
+                if !s.isStalled, let genStart = sum.activeTurnStartedAt ?? sum.lastActivityAt {
+                    let stepIdx = sum.recentOutputSamples.last.map { $0.stepIndex &+ 1 } ?? Int(genStart)
+                    genBySession[tk] = LiveGeneratingStep(
+                        stepIndex: stepIdx,
+                        startedAt: genStart,
+                        streamStartedAt: nil,
+                        streamedBytes: 0,
+                        modelHint: model,
+                        lastObservedActivityAt: sum.lastActivityAt
+                    )
+                }
             }
         }
 
@@ -934,7 +955,7 @@ final class SessionMonitor {
         return facts
     }
 
-    private func readCachedCodexSession(at path: String, isCurrent: () -> Bool) -> CodexSessionCacheEntry? {
+    private func readCachedCodexSession(at path: String, now: Double, isCurrent: () -> Bool) -> CodexSessionCacheEntry? {
         guard isCurrent() else { return nil }
         onExternalIOAttempt?(.codex, "file", path)
         guard let st = AppFS.stat(path), !st.isDir, st.size > 0 else { return nil }
@@ -947,7 +968,23 @@ final class SessionMonitor {
         let cold = priorSize > st.size || (priorSize <= 256 * 1024 && previous?.summary.title == nil)
         let headBytes = cold && st.size > 256 * 1024 ? 2 * 1024 * 1024 : 32 * 1024
         guard isCurrent(), let ht = AppFS.readHeadTailData(at: path, headBytes: headBytes, tailBytes: 256 * 1024) else { return nil }
-        let summary = SessionLogic.parseCodexLiveSession(headData: ht.head, tailData: ht.tail, fileMtime: st.mtime, homeDir: homeDir)
+        var summary = SessionLogic.parseCodexLiveSession(headData: ht.head, tailData: ht.tail, fileMtime: st.mtime, homeDir: homeDir)
+        // Large Codex App tool outputs (>256 KB, e.g. base64/browser/code-mode payloads) can push prior
+        // lifecycle & token events outside the 256 KB tail window. Widen the tail read boundedly on fresh files.
+        let fileIsRecent = now.isFinite && (now - st.mtime) >= -5.0 && (now - st.mtime) <= 300.0
+        if fileIsRecent, !summary.sawTerminalEventInTail,
+           (summary.rawStatus == .idle || summary.recentOutputSamples.count < 2) {
+            var prevTail = 256 * 1024
+            for widerTail in [2 * 1024 * 1024, 4 * 1024 * 1024] {
+                guard isCurrent(), st.size > Int64(prevTail) else { break }
+                prevTail = widerTail
+                guard let wider = AppFS.readHeadTailData(at: path, headBytes: 0, tailBytes: widerTail) else { break }
+                summary = SessionLogic.parseCodexLiveSession(headData: ht.head, tailData: wider.tail, fileMtime: st.mtime, homeDir: homeDir)
+                if summary.sawTerminalEventInTail || (summary.rawStatus != .idle && summary.recentOutputSamples.count >= 2) {
+                    break
+                }
+            }
+        }
         let entry = CodexSessionCacheEntry(path: path, size: st.size, mtime: st.mtime, summary: summary)
         if isCurrent() { codexSessionCache[path] = entry }
         return entry
@@ -1039,7 +1076,7 @@ final class SessionMonitor {
         func observe(path: String, pid: Int, cwd: String, desktop: Bool, expectedThread: String? = nil) {
             guard isCurrent() else { return }
             livePaths.insert(path)
-            guard let entry = readCachedCodexSession(at: path, isCurrent: isCurrent) else { return }
+            guard let entry = readCachedCodexSession(at: path, now: now, isCurrent: isCurrent) else { return }
             let sum = entry.summary
             let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
             let sid = sum.sessionId ?? (stem.isEmpty ? "codex-\(pid)" : stem)
@@ -1066,7 +1103,21 @@ final class SessionMonitor {
             guard isCurrent() else { return }
             guard let fact = facts[pid], !fact.jsonlPaths.isEmpty else { continue }
             let desktop = SessionLogic.resolveCodexTarget(table: procTable, pid: pid).isDesktopApp
-            for path in fact.jsonlPaths.sorted() {
+            // Prefer most recently modified rollout first when a process holds multiple segments
+            // of the same sessionId (e.g. resumed/branched Codex App threads).
+            let orderedPaths: [String]
+            if fact.jsonlPaths.count > 1 {
+                orderedPaths = fact.jsonlPaths.map { p -> (path: String, mtime: Double) in
+                    onExternalIOAttempt?(.codex, "file", p)
+                    return (p, AppFS.stat(p)?.mtime ?? 0)
+                }.sorted { a, b in
+                    if a.mtime != b.mtime { return a.mtime > b.mtime }
+                    return a.path > b.path
+                }.map(\.path)
+            } else {
+                orderedPaths = fact.jsonlPaths
+            }
+            for path in orderedPaths {
                 guard isCurrent() else { return }
                 observe(path: path, pid: pid, cwd: fact.cwd, desktop: desktop)
             }
@@ -1128,7 +1179,7 @@ final class SessionMonitor {
         titlesByKey: inout [SessionKey: String],
         instructionsByKey: inout [SessionKey: String],
         contextSnapsByKey: inout [SessionKey: SessionContextSnapshot],
-        claudeTPSBySession: inout [String: (samples: [OutputTokenSample], modelHint: String?)]
+        claudeTPSBySession: inout [String: (samples: [OutputTokenSample], modelHint: String?, activeTurnStartedAt: Double?, lastActivityAt: Double?)]
     ) {
         guard isCurrent() else { return }
         let envCfg = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
@@ -1192,6 +1243,7 @@ final class SessionMonitor {
             guard isCurrent() else { return }
             let sk = s.sessionKey
             liveClaudeIds.insert(s.sessionId)
+            let builtIndex = built.count
             built.append(s)
             if s.sessionId.hasPrefix("cc-proc-") { continue }
 
@@ -1216,20 +1268,29 @@ final class SessionMonitor {
             } else {
                 guard isCurrent() else { return }
                 onExternalIOAttempt?(.claudeCode, "file", p)
-                let sum = AITitleReader.summary(inFileAt: p, needInstruction: true, fileMtime: st.mtime)
-                let cleanTitle = sum.title.flatMap { raw -> String? in
-                    let t = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
-                    return t.isEmpty ? nil : t
+                let headBytes = st.size > 256 * 1024 ? 64 * 1024 : Int(st.size)
+                guard let ht = AppFS.readHeadTailData(at: p, headBytes: headBytes, tailBytes: 256 * 1024) else { continue }
+                var sum = SessionLogic.parseClaudeLiveTranscript(headData: ht.head, tailData: ht.tail, fileMtime: st.mtime, homeDir: homeDir)
+                if st.size > 256 * 1024, sum.recentOutputSamples.isEmpty,
+                   now.isFinite, (now - st.mtime) >= -5.0, (now - st.mtime) <= 300.0,
+                   isCurrent(), let wider = AppFS.readHeadTailData(at: p, headBytes: 0, tailBytes: 2 * 1024 * 1024) {
+                    sum = SessionLogic.parseClaudeLiveTranscript(headData: ht.head, tailData: wider.tail, fileMtime: st.mtime, homeDir: homeDir)
                 }
-                let cleanInst = sum.instruction.flatMap { raw -> String? in
-                    let t = ReplayLogic.sanitizeSessionTitle(raw, homeDir: homeDir)
-                    return t.isEmpty ? nil : t
-                }
-                entry = ClaudeTranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, title: cleanTitle, instruction: cleanInst, summary: sum)
+                entry = ClaudeTranscriptCacheEntry(path: p, size: st.size, mtime: st.mtime, summary: sum)
                 if isCurrent() { claudeTranscriptCache[s.sessionId] = entry }
             }
-            if let t = entry.title { titlesByKey[sk] = t }
-            if let i = entry.instruction { instructionsByKey[sk] = i }
+            if let t = entry.summary.title { titlesByKey[sk] = t }
+            if let i = entry.summary.instruction { instructionsByKey[sk] = i }
+            if s.status == .busy, s.liveActivity == nil, let act = entry.summary.liveActivity {
+                built[builtIndex] = SessionInfo(
+                    pid: s.pid, sessionId: s.sessionId, cwd: s.cwd, status: s.status, waitingFor: s.waitingFor,
+                    startedAt: s.startedAt, updatedAt: s.updatedAt, statusUpdatedAt: s.statusUpdatedAt,
+                    version: s.version, kind: s.kind, entrypoint: s.entrypoint,
+                    surface: s.surface, title: s.title, isInternal: s.isInternal, parentSessionId: s.parentSessionId,
+                    waitingToolName: s.waitingToolName, hasError: s.hasError, faultReason: s.faultReason,
+                    swarmWorkerCount: s.swarmWorkerCount, source: s.source, liveActivity: act
+                )
+            }
             if let used = entry.summary.latestContextUsedTokens {
                 contextSnapsByKey[sk] = SessionContextSnapshot.make(
                     model: entry.summary.latestModel ?? "claude",
@@ -1242,7 +1303,9 @@ final class SessionMonitor {
             }
             claudeTPSBySession[s.sessionId] = (
                 samples: entry.summary.recentOutputSamples,
-                modelHint: entry.summary.latestModel
+                modelHint: entry.summary.latestModel,
+                activeTurnStartedAt: entry.summary.activeTurnStartedAt,
+                lastActivityAt: entry.summary.lastActivityAt
             )
         }
 
