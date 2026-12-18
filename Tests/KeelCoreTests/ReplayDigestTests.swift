@@ -60,14 +60,14 @@ struct ReplayDigestTests {
 
     @Test("sanitizeFilePath strips workspace prefix, decodes file:// URLs, and never leaks home or system paths")
     func sanitizeFilePathCore() {
-        let ws = "/Users/alice/Developer/AGYMonitor"
+        let ws = "/Users/alice/Developer/Keel"
         let home = "/Users/alice"
 
         // Clean workspace-relative paths
-        #expect(ReplayLogic.sanitizeFilePath("/Users/alice/Developer/AGYMonitor/Sources/QuotaService.swift", workspacePath: ws, homeDir: home) == "Sources/QuotaService.swift")
-        #expect(ReplayLogic.sanitizeFilePath("file:///Users/alice/Developer/AGYMonitor/Sources/Core_Replay.swift", workspacePath: ws, homeDir: home) == "Sources/Core_Replay.swift")
-        #expect(ReplayLogic.sanitizeFilePath("file://localhost/Users/alice/Developer/AGYMonitor/docs/My%20Spec.md", workspacePath: ws, homeDir: home) == "docs/My Spec.md")
-        #expect(ReplayLogic.sanitizeFilePath("~/Developer/AGYMonitor/Tests/FooTests.swift", workspacePath: "file:///Users/alice/Developer/AGYMonitor/", homeDir: home) == "Tests/FooTests.swift")
+        #expect(ReplayLogic.sanitizeFilePath("/Users/alice/Developer/Keel/Sources/QuotaService.swift", workspacePath: ws, homeDir: home) == "Sources/QuotaService.swift")
+        #expect(ReplayLogic.sanitizeFilePath("file:///Users/alice/Developer/Keel/Sources/Core_Replay.swift", workspacePath: ws, homeDir: home) == "Sources/Core_Replay.swift")
+        #expect(ReplayLogic.sanitizeFilePath("file://localhost/Users/alice/Developer/Keel/docs/My%20Spec.md", workspacePath: ws, homeDir: home) == "docs/My Spec.md")
+        #expect(ReplayLogic.sanitizeFilePath("~/Developer/Keel/Tests/FooTests.swift", workspacePath: "file:///Users/alice/Developer/Keel/", homeDir: home) == "Tests/FooTests.swift")
         #expect(ReplayLogic.sanitizeFilePath("./Sources/Views_SessionReplay.swift", workspacePath: ws, homeDir: home) == "Sources/Views_SessionReplay.swift")
 
         // Outside workspace -> safe basename only (zero username leak)
@@ -80,7 +80,7 @@ struct ReplayDigestTests {
         #expect(ReplayLogic.sanitizeFilePath("Users/alice/private/env.local") == "env.local")
 
         // Traversal escapes -> basename only, never `..`
-        #expect(ReplayLogic.sanitizeFilePath("/Users/alice/Developer/AGYMonitor/Sources/../../../.ssh/id_rsa", workspacePath: ws, homeDir: home) == "id_rsa")
+        #expect(ReplayLogic.sanitizeFilePath("/Users/alice/Developer/Keel/Sources/../../../.ssh/id_rsa", workspacePath: ws, homeDir: home) == "id_rsa")
         #expect(ReplayLogic.sanitizeFilePath("../../etc/passwd") == "passwd")
 
         // Bare user roots / empty / traversal-only -> nil (MUST NOT leak username!)
@@ -101,7 +101,7 @@ struct ReplayDigestTests {
         }
 
         // Length cap <= 64 chars
-        let deepRel = "/Users/alice/Developer/AGYMonitor/Sources/VeryLongSubdirectoryNameOne/VeryLongSubdirectoryNameTwo/QuotaService.swift"
+        let deepRel = "/Users/alice/Developer/Keel/Sources/VeryLongSubdirectoryNameOne/VeryLongSubdirectoryNameTwo/QuotaService.swift"
         #expect(ReplayLogic.sanitizeFilePath(deepRel, workspacePath: ws, homeDir: home) == "QuotaService.swift")
         let hugeBase = String(repeating: "a", count: 100) + ".swift"
         let capped = ReplayLogic.sanitizeFilePath("/Users/alice/\(hugeBase)", workspacePath: ws, homeDir: home)
@@ -120,7 +120,7 @@ struct ReplayDigestTests {
         #expect(ReplayLogic.sanitizeCommandHead("python3 -m unittest") == "python3 -m unittest")
 
         // Leading wrappers skipped (including quoted cd with spaces & secrets in env/export)
-        #expect(ReplayLogic.sanitizeCommandHead("cd /Users/alice/Developer/AGYMonitor && swift test") == "swift test")
+        #expect(ReplayLogic.sanitizeCommandHead("cd /Users/alice/Developer/Keel && swift test") == "swift test")
         #expect(ReplayLogic.sanitizeCommandHead("cd \"/Users/alice/my dir\" && git status") == "git status")
         #expect(ReplayLogic.sanitizeCommandHead("cd '/Users/bob/space dir'; bash scripts/check.sh") == "bash scripts/check.sh")
         #expect(ReplayLogic.sanitizeCommandHead("export GH_TOKEN=ghp_abc123456 && git status") == "git status")
@@ -217,9 +217,9 @@ struct ReplayDigestTests {
     @Test("sanitizeSessionTitle collapses whitespace, redacts user/home paths including CJK contexts, and caps at 72 chars")
     func sanitizeSessionTitleRedaction() {
         let home = "/Users/alice"
-        #expect(ReplayLogic.sanitizeSessionTitle("  Fix\n  bug\tin /Users/alice/Developer/AGYMonitor/Sources/Views.swift  ", homeDir: home) == "Fix bug in Views.swift")
+        #expect(ReplayLogic.sanitizeSessionTitle("  Fix\n  bug\tin /Users/alice/Developer/Keel/Sources/Views.swift  ", homeDir: home) == "Fix bug in Views.swift")
         #expect(ReplayLogic.sanitizeSessionTitle("Inspect /Users/alice and /home/bob/app.py", homeDir: home) == "Inspect ~ and app.py")
-        #expect(ReplayLogic.sanitizeSessionTitle("修复 /Users/alice/Developer/AGYMonitor/Sources/Core_Replay.swift，验证通过", homeDir: home) == "修复 Core_Replay.swift，验证通过")
+        #expect(ReplayLogic.sanitizeSessionTitle("修复 /Users/alice/Developer/Keel/Sources/Core_Replay.swift，验证通过", homeDir: home) == "修复 Core_Replay.swift，验证通过")
         #expect(ReplayLogic.sanitizeSessionTitle("Open file:///Users/alice/docs/Spec.md (private)", homeDir: home) == "Open Spec.md (private)")
         #expect(ReplayLogic.sanitizeSessionTitle("Temp /private/var/folders/aa/bb/T/dump.log", homeDir: home) == "Temp dump.log")
         #expect(ReplayLogic.sanitizeSessionTitle("Check /users/secret/key.txt") == "Check key.txt")
@@ -237,10 +237,10 @@ struct ReplayDigestTests {
 
     @Test("parseTranscriptSteps extracts sanitized edited/read files, commands, errors, and gate waits")
     func parseTranscriptStepsDigestExtraction() {
-        let ws = "/Users/alice/Developer/AGYMonitor"
+        let ws = "/Users/alice/Developer/Keel"
         let home = "/Users/alice"
         let jsonl = """
-        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":500,"output_tokens":100,"tool_calls":[{"name":"default_api:edit_file","arguments":{"Path":"/Users/alice/Developer/AGYMonitor/Sources/QuotaService.swift"}},{"name":"write_to_file","args":{"TargetFile":"/Users/alice/Developer/AGYMonitor/Sources/New.swift"}},{"name":"replace_file_content","arguments":{"AbsolutePath":"/Users/alice/Desktop/outside.swift"}},{"name":"read_file","arguments":{"path":"/Users/alice/Developer/AGYMonitor/README.md"}},{"name":"grep_search","arguments":{"SearchPath":"/Users/alice/Developer/AGYMonitor/Sources"}},{"name":"list_dir","arguments":{"DirectoryPath":"/home/bob/secret_dir/sub"}},{"name":"run_command","arguments":{"CommandLine":"cd \\"/Users/alice/Developer/AGYMonitor\\" && API_KEY=sk-secret swift test | tail -n 5"}},{"name":"run_command","arguments":{"cmd":"curl -H 'Authorization: Bearer tok' https://api.example.com"}}]}
+        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":500,"output_tokens":100,"tool_calls":[{"name":"default_api:edit_file","arguments":{"Path":"/Users/alice/Developer/Keel/Sources/QuotaService.swift"}},{"name":"write_to_file","args":{"TargetFile":"/Users/alice/Developer/Keel/Sources/New.swift"}},{"name":"replace_file_content","arguments":{"AbsolutePath":"/Users/alice/Desktop/outside.swift"}},{"name":"read_file","arguments":{"path":"/Users/alice/Developer/Keel/README.md"}},{"name":"grep_search","arguments":{"SearchPath":"/Users/alice/Developer/Keel/Sources"}},{"name":"list_dir","arguments":{"DirectoryPath":"/home/bob/secret_dir/sub"}},{"name":"run_command","arguments":{"CommandLine":"cd \\"/Users/alice/Developer/Keel\\" && API_KEY=sk-secret swift test | tail -n 5"}},{"name":"run_command","arguments":{"cmd":"curl -H 'Authorization: Bearer tok' https://api.example.com"}}]}
         {"step_index":2,"type":"PLANNER_RESPONSE","status":"WAITING","created_at":"2026-12-03T10:00:10Z","tool_calls":[{"name":"default_api:run_command","arguments":{"command":"bash scripts/check.sh"}}]}
         {"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","created_at":"2026-12-03T10:00:20Z","error":{"code":429,"message":"Too many requests with key sk-123"}}
         {"step_index":4,"type":"PLANNER_RESPONSE","status":"ERROR","created_at":"2026-12-03T10:00:30Z","content":"Command exited with status 1"}
@@ -357,7 +357,7 @@ struct ReplayDigestTests {
         ]
 
         let tl = ReplayLogic.buildTimeline(
-            meta: ReplayMissionMeta(conversationId: "agg-1", title: "Agg", workspaceLabel: "AGYMonitor"),
+            meta: ReplayMissionMeta(conversationId: "agg-1", title: "Agg", workspaceLabel: "Keel"),
             rootSteps: steps, children: [], boardEvents: []
         )
         let segs = tl.tracks[0].segments
@@ -472,9 +472,9 @@ struct ReplayDigestTests {
         #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice", homeDir: home) == "~")
         #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice/", homeDir: home) == "~")
         #expect(ReplayLogic.resolveWorkspaceDisplayName("~", homeDir: home) == "~")
-        #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/AGYMonitor", homeDir: home) == "AGYMonitor")
-        #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/AGYMonitor/", homeDir: home) == "AGYMonitor")
-        #expect(ReplayLogic.resolveWorkspaceDisplayName("file:///Users/alice/Developer/AGYMonitor", homeDir: home) == "AGYMonitor")
+        #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/Keel", homeDir: home) == "Keel")
+        #expect(ReplayLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/Keel/", homeDir: home) == "Keel")
+        #expect(ReplayLogic.resolveWorkspaceDisplayName("file:///Users/alice/Developer/Keel", homeDir: home) == "Keel")
         #expect(ReplayLogic.resolveWorkspaceDisplayName("/", homeDir: home) == "/")
     }
 }

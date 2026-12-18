@@ -166,7 +166,7 @@ struct ReplayTests {
     @Test("buildTimeline compresses overnight >1800s gaps to 60s while preserving 60s..1800s human waits")
     func idleCompressionAndHumanWait() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "solo-1", title: "Long Session", workspaceLabel: "AGYMonitor")
+        let meta = ReplayMissionMeta(conversationId: "solo-1", title: "Long Session", workspaceLabel: "Keel")
         let steps: [ReplayRawStep] = [
             // Turn 1: 0s -> 20s
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "USER_INPUT", status: "DONE"),
@@ -198,7 +198,7 @@ struct ReplayTests {
     @Test("buildTimeline detects retry loops (>=2 errors within 180s), computes waste, and ignores isolated single error")
     func retryLoopDetectionAndCostWaste() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "retry-1", title: "Flaky Build", workspaceLabel: "AGYMonitor")
+        let meta = ReplayMissionMeta(conversationId: "retry-1", title: "Flaky Build", workspaceLabel: "Keel")
         let steps: [ReplayRawStep] = [
             // Normal work: $0.04 + $0.20 = $0.24
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-carbon", inputTokens: 10_000, outputTokens: 10_000),
@@ -231,7 +231,7 @@ struct ReplayTests {
     @Test("buildTimeline differentiates verify tracks (qa/verify/test/audit/review) and builds swarm board beams")
     func swarmWithVerifyTrackAndBoardBeams() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "coord-1", title: "Release Swarm", workspaceLabel: "AGYMonitor", hasSwarmDir: true)
+        let meta = ReplayMissionMeta(conversationId: "coord-1", title: "Release Swarm", workspaceLabel: "Keel", hasSwarmDir: true)
 
         let rootSteps = [
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "USER_INPUT", status: "DONE"),
@@ -292,7 +292,7 @@ struct ReplayTests {
     @Test("buildTimeline synthesizes workflowStage tracks from run_workflow calls when no child workflow tracks exist")
     func syntheticWorkflowStages() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "wf-root", title: "Pipeline", workspaceLabel: "AGYMonitor")
+        let meta = ReplayMissionMeta(conversationId: "wf-root", title: "Pipeline", workspaceLabel: "Keel")
         let rootSteps = [
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon", toolNames: ["run_workflow"], workflowDescriptions: ["Fan-out lint"]),
             ReplayRawStep(stepIndex: 1, timestamp: t0 + 40, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon", toolNames: ["run_workflow"], workflowDescriptions: ["Audit & verify"]),
@@ -313,7 +313,7 @@ struct ReplayTests {
     @Test("buildTimeline attaches explicit workflowStage children without duplicating synthetic tracks")
     func explicitWorkflowChildrenNoDuplication() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "wf-root", title: "Explicit WF", workspaceLabel: "AGYMonitor")
+        let meta = ReplayMissionMeta(conversationId: "wf-root", title: "Explicit WF", workspaceLabel: "Keel")
         let rootSteps = [
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "PLANNER_RESPONSE", status: "DONE", toolNames: ["run_workflow"], workflowDescriptions: ["Stage A"]),
         ]
@@ -336,7 +336,7 @@ struct ReplayTests {
     @Test("buildTimeline handles multi-depth subagent tree and send_message beams")
     func subagentTreeWithSendMessage() {
         let t0 = baseEpoch()
-        let meta = ReplayMissionMeta(conversationId: "root", title: "Subagent Tree", workspaceLabel: "AGYMonitor")
+        let meta = ReplayMissionMeta(conversationId: "root", title: "Subagent Tree", workspaceLabel: "Keel")
         let rootSteps = [
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "PLANNER_RESPONSE", status: "DONE", model: "claude-sonnet-4", toolNames: ["invoke_subagent"], subagentTargets: ["lead"]),
             ReplayRawStep(stepIndex: 1, timestamp: t0 + 50, type: "PLANNER_RESPONSE", status: "DONE", model: "claude-sonnet-4", toolNames: ["send_message"], subagentTargets: ["lead"]),
@@ -952,7 +952,7 @@ struct ReplayTests {
         ReplayMissionSummary(
             id: id,
             title: title,
-            workspaceLabel: "AGYMonitor",
+            workspaceLabel: "Keel",
             topology: .swarm,
             startedAt: 1_700_000_000,
             lastActiveAt: 1_700_000_100,
@@ -978,7 +978,7 @@ struct ReplayTests {
         return ReplayTimeline(
             id: id,
             title: "Timeline \(id)",
-            workspaceLabel: "AGYMonitor",
+            workspaceLabel: "Keel",
             topology: .swarm,
             dateLabel: "2026-11-22",
             totalDurationSec: durationSec,

@@ -88,10 +88,10 @@ struct ModelsTests {
     @Test("WorkspaceUsage, cache cliffs, and legacy v2.1 PeriodUsage/DailyUsage JSON decode cleanly")
     func workspaceUsageAndLegacySnapshotDecode() throws {
         let ws = [
-            WorkspaceUsage(name: "AGYMonitor", cost: 18.40, tokens: 120_000, sessions: 4),
+            WorkspaceUsage(name: "Keel", cost: 18.40, tokens: 120_000, sessions: 4),
             WorkspaceUsage(name: "~", cost: 4.10, tokens: 30_000, sessions: 2),
         ]
-        #expect(ws[0].id == "AGYMonitor")
+        #expect(ws[0].id == "Keel")
 
         let mu = ModelUsage(id: "carbon", name: "Carbon", cost: 22.50, messages: 12, inputTokens: 40_000, outputTokens: 10_000, cacheRead: 100_000)
         let richPeriod = PeriodUsage(

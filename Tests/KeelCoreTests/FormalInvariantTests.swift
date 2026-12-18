@@ -3707,7 +3707,7 @@ struct FormalStateMachineProofTests {
             SessionSummaryDigest(
                 id: "s\(i)",
                 title: "Session \(i)",
-                workspaceLabel: "AGYMonitor",
+                workspaceLabel: "Keel",
                 topology: .swarm,
                 dominantModel: .carbon,
                 durationSec: Double(i * 60),
@@ -3728,8 +3728,8 @@ struct FormalStateMachineProofTests {
         let dayNeg = CostDrillDownTarget.day(dateString: "2026-12-01", day: 1, expectedCostUSD: -5.0)
         let dayEmpty = CostDrillDownTarget.day(dateString: "", day: 5, expectedCostUSD: 3.0)
         let dayBlank = CostDrillDownTarget.day(dateString: "  \t ", day: 5, expectedCostUSD: 3.0)
-        let wsPaid = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 42.0)
-        let wsPaidDiffCost = CostDrillDownTarget.workspace(name: "AGYMonitor", expectedCostUSD: 0.0)
+        let wsPaid = CostDrillDownTarget.workspace(name: "Keel", expectedCostUSD: 42.0)
+        let wsPaidDiffCost = CostDrillDownTarget.workspace(name: "Keel", expectedCostUSD: 0.0)
         let wsZero = CostDrillDownTarget.workspace(name: "Scratch", expectedCostUSD: 0.0)
         let wsNaN = CostDrillDownTarget.workspace(name: "Scratch", expectedCostUSD: .nan)
         let wsBlank = CostDrillDownTarget.workspace(name: " \n ", expectedCostUSD: 10.0)
@@ -3802,7 +3802,7 @@ struct FormalStateMachineProofTests {
                     ("scope(tokens)", .syncScope(scopeTokens)),
                 ]
                 let curKey = s.phase.activeTarget?.identityKey ?? "d:2026-12-14"
-                let wrongKey = curKey == "d:2026-12-14" ? "w:AGYMonitor" : "d:2026-12-14"
+                let wrongKey = curKey == "d:2026-12-14" ? "w:Keel" : "d:2026-12-14"
                 // Current generation (valid key + wrong key, empty / 1 / 7 sessions)
                 evs.append(("loaded(cur,match,0)", .resultsLoaded(generation: s.generation, targetKey: curKey, sessions: [])))
                 evs.append(("loaded(cur,match,1)", .resultsLoaded(generation: s.generation, targetKey: curKey, sessions: oneSession)))

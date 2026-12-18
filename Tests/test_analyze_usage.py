@@ -437,7 +437,7 @@ class TestScannerTokenMathDedupSentinelAndSQLite(unittest.TestCase):
                     "type": "USER_INPUT",
                     "status": "DONE",
                     "created_at": "2026-11-16T04:00:00Z",
-                    "content": "<USER_REQUEST>Build AGYMonitor</USER_REQUEST>",
+                    "content": "<USER_REQUEST>Build Keel</USER_REQUEST>",
                 },
                 {
                     "step_index": 2,
@@ -661,7 +661,7 @@ class TestScannerTokenMathDedupSentinelAndSQLite(unittest.TestCase):
 
         meta_path = self.gemini_dir / "antigravity-cli" / "cache" / "conversation_metadata.json"
         meta_path.parent.mkdir(parents=True, exist_ok=True)
-        home_proj_uri = "file://" + str(Path.home() / "Developer" / "AGYMonitor")
+        home_proj_uri = "file://" + str(Path.home() / "Developer" / "Keel")
         meta_doc = {
             "conversations": {
                 "ws-conv-1": {
@@ -683,7 +683,7 @@ class TestScannerTokenMathDedupSentinelAndSQLite(unittest.TestCase):
         meta_path.write_text(json.dumps(meta_doc), encoding="utf-8")
 
         ws_map = au._load_workspace_map([self.gemini_dir])
-        self.assertEqual(ws_map["ws-conv-1"], "~/Developer/AGYMonitor")
+        self.assertEqual(ws_map["ws-conv-1"], "~/Developer/Keel")
         self.assertEqual(ws_map["ws-conv-2"], "/opt/my workspace")
 
         local_day = datetime.fromisoformat("2026-11-16T05:00:00+00:00").astimezone().strftime("%Y-%m-%d")
@@ -691,13 +691,13 @@ class TestScannerTokenMathDedupSentinelAndSQLite(unittest.TestCase):
         sessions, _ = au.scan_sessions(
             start_dt,
             end_dt,
-            project_filter="AGYMonitor",
+            project_filter="Keel",
             use_cache=False,
             data_dirs=[self.gemini_dir],
             load_workspaces=True,
         )
         self.assertEqual(list(sessions.keys()), ["ws-conv-1"])
-        self.assertEqual(sessions["ws-conv-1"]["project"], "~/Developer/AGYMonitor")
+        self.assertEqual(sessions["ws-conv-1"]["project"], "~/Developer/Keel")
 
     def test_dedup_within_file_and_across_surfaces(self) -> None:
         # Same conversation has streaming/status rewrite in CLI surface AND a mirror in desktop surface

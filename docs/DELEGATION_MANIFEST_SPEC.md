@@ -1,10 +1,10 @@
-# AGYMonitor Read-Only Delegation Manifest v1 Specification
+# Keel Read-Only Delegation Manifest v1 Specification
 
-AGYMonitor observes cross-agent delegations (for example, an Antigravity session delegating work to OpenAI Codex CLI or another external agent harness) through an **open, tool-agnostic, read-only JSON manifest protocol**.
+Keel observes cross-agent delegations (for example, an Antigravity session delegating work to OpenAI Codex CLI or another external agent harness) through an **open, tool-agnostic, read-only JSON manifest protocol**.
 
-Any orchestrator, wrapper script, or CLI harness can surface live cross-agent progress, 04.1 Radar parent–child links, urgency bubbling, safe takeover commands, and Cross-Harness Combined Black Box Replay in AGYMonitor simply by writing Delegation Manifest v1 files.
+Any orchestrator, wrapper script, or CLI harness can surface live cross-agent progress, 04.1 Radar parent–child links, urgency bubbling, safe takeover commands, and Cross-Harness Combined Black Box Replay in Keel simply by writing Delegation Manifest v1 files.
 
-> **Strict Read-Only Contract**: AGYMonitor NEVER creates, modifies, or deletes manifest files, NEVER spawns or terminates delegated child processes, and NEVER executes arbitrary commands from manifest JSON.
+> **Strict Read-Only Contract**: Keel NEVER creates, modifies, or deletes manifest files, NEVER spawns or terminates delegated child processes, and NEVER executes arbitrary commands from manifest JSON.
 
 ---
 
@@ -20,7 +20,7 @@ Resolved exclusively through `AGYLocator.delegationsDir(home:envDelegationsDir:)
 
 ### Environment Override Precedence
 
-When AGYMonitor reads the process environment via `AGYLocator.resolvedDelegationsEnvDir(environment:)`, overrides are checked in order:
+When Keel reads the process environment via `AGYLocator.resolvedDelegationsEnvDir(environment:)`, overrides are checked in order:
 
 1. `AGY_DELEGATIONS_DIR` — tool-agnostic standard override
 2. `AGY2CODEX_DIR` — reference harness override
@@ -30,7 +30,7 @@ When AGYMonitor reads the process environment via `AGYLocator.resolvedDelegation
 ### File & Atomicity Rules
 
 - **Filename Binding**: `<jobId>.json`, where `jobId` passes `AGYLocator.isSafeConversationId` (non-empty, no leading `.`, no `..`, no `/` or `\`, no NUL or ASCII control characters). Both live monitoring (`SessionMonitor`) and Black Box Replay (`SessionReplayService`) share ONE strict decoder (`SessionLogic.parseDelegationManifestJSON(_:expectedFilename:)`) that rejects any manifest whose filename stem does not match `jobId` (preventing misnamed files from spoofing another job's round or metadata).
-- **Atomic writes**: Writers MUST write to a dot-prefixed temporary file in the same directory (e.g., `.tmp-<jobId>-<pid>.json`) and atomically `rename(2)` it over `<jobId>.json`. AGYMonitor ignores dot-prefixed entries and non-`.json` files.
+- **Atomic writes**: Writers MUST write to a dot-prefixed temporary file in the same directory (e.g., `.tmp-<jobId>-<pid>.json`) and atomically `rename(2)` it over `<jobId>.json`. Keel ignores dot-prefixed entries and non-`.json` files.
 - **Size guard**: Empty files (`0` bytes) and files larger than `256 KiB` are skipped. Reads are stat-cached by `(size, mtime)`.
 
 ---
@@ -114,7 +114,7 @@ The manifest stays at schema version 1. Older writers can omit all of these fiel
 | `backend` | string | `app-server` adds a drawer tag and enables the running Watch fallback. `exec` retains the existing copy action. |
 | `phase` | string | While running, `thinking`, `executing_command`, `editing_files`, `responding`, `planning` and `finalizing` display THINK, CMD, EDIT, REPLY, PLAN and FINAL. |
 | `activeTurnId` | string | Non-empty turn identity required for Copy Steer. A turn change invalidates old actions. |
-| `controlSocketPath` | string | Metadata only. AGYMonitor never opens, connects to or writes to the socket. |
+| `controlSocketPath` | string | Metadata only. Keel never opens, connects to or writes to the socket. |
 | `managedWorktree` | boolean | Defaults to false. Either worktree flag enables the WORKTREE tag. |
 | `jobDir` | string | Informational only. The reader ignores all JSON paths, including any supplied `manifestDir`. |
 | `timings` | object | Optional ISO-8601 dates named `spawnedAt`, `initializedAt`, `threadReadyAt`, `turnStartedAt`, `firstEventAt`, `turnCompletedAt` and `finalizedAt`. Startup duration spans spawn to turn start when both exist in order. |
@@ -125,7 +125,7 @@ The manifest stays at schema version 1. Older writers can omit all of these fiel
 
 `DelegationState` (`Sources/Core_Models.swift`) defines 8 canonical states (unrecognized strings decode safely as `unknown`):
 
-| State | Category | Meaning & AGYMonitor Behavior |
+| State | Category | Meaning & Keel Behavior |
 |---|---|---|
 | `starting` | Active | Job spawned; child thread or PID may not yet be visible. Treated as live active while `childPid`/`supervisorPid` is alive OR within a **10 s startup grace window** from `lastEventAt ?? startedAt` when PIDs are not yet recorded. |
 | `running` | Active | Child actively executing. Treated as live active while `childPid` or `supervisorPid` is present in the OS process table. If neither PID is alive, treated as an unexpected exit (`PROCESS EXITED` fault within the 120 s attention window). |
@@ -133,7 +133,7 @@ The manifest stays at schema version 1. Older writers can omit all of these fiel
 | `need_parent_input` | Terminal (Actionable) | Child paused/exited requesting parent or human input. Surfaces `INPUT` (`waiting` urgency) on the parent row during the **120 s** attention window without adding a phantom exited child node; emits at most one acoustic ping and Notch alert per `jobId:round`, clearing automatically on Round `N+1` or terminal resolution. |
 | `blocked` | Terminal (Fault) | Child cannot proceed due to an external blocker. Bubbles `ERR` urgency to the parent within the **120 s** attention window. |
 | `failed` | Terminal (Fault) | Child terminated with an error. Bubbles `ERR` urgency to the parent within the **120 s** attention window (suppressed if a non-busy parent has already updated > 30 s after the fault). |
-| `human_takeover` | Terminal (Unfolded) | Human explicitly took over the child session. AGYMonitor does **not** fold the resumed interactive session under the parent so the human can monitor it independently. |
+| `human_takeover` | Terminal (Unfolded) | Human explicitly took over the child session. Keel does **not** fold the resumed interactive session under the parent so the human can monitor it independently. |
 | `cancelled` | Terminal | Job cancelled cleanly. Suppresses attention and folds draining teardown. |
 
 When multiple manifests share a `jobId`, `SessionLogic.latestDelegations(_:)` deterministically picks the highest `(round, timestamp, statePrecedence)` version before liveness checks.
@@ -142,7 +142,7 @@ When multiple manifests share a `jobId`, `SessionLogic.latestDelegations(_:)` de
 
 ## 4. Security Model: `harness` Allowlist & Takeover Command Resolution
 
-AGYMonitor offers read-only copy actions in the Live detail drawer that place a normalized shell command on the clipboard without executing it. Before any copy, secondary parent/child focus, or Replay jump executes, `SessionStore` re-verifies the full immutable `DelegationActionFingerprint` (`key`, `parentSessionKey`, `rootSessionKey`, `childSessionKey`, `verifiedThreadId`, `state`, `kind`, `harness`, `actionCapability`, `handoffOnlyCommand`, `expectedCommand`) plus live source authorization against the latest `DelegationResolution` (showing `"taskUpdated"` if ANY field changed instead of silently acting on another item). Because manifest files live on disk and may originate from any third-party script, `SessionLogic.buildFullTakeoverCommand` and `SessionLogic.resolveDelegationActionCapability` enforce strict command construction rules:
+Keel offers read-only copy actions in the Live detail drawer that place a normalized shell command on the clipboard without executing it. Before any copy, secondary parent/child focus, or Replay jump executes, `SessionStore` re-verifies the full immutable `DelegationActionFingerprint` (`key`, `parentSessionKey`, `rootSessionKey`, `childSessionKey`, `verifiedThreadId`, `state`, `kind`, `harness`, `actionCapability`, `handoffOnlyCommand`, `expectedCommand`) plus live source authorization against the latest `DelegationResolution` (showing `"taskUpdated"` if ANY field changed instead of silently acting on another item). Because manifest files live on disk and may originate from any third-party script, `SessionLogic.buildFullTakeoverCommand` and `SessionLogic.resolveDelegationActionCapability` enforce strict command construction rules:
 
 1. **Strict Shell-Token, Identity-Type & Harness JobId Validation (`SessionLogic.isSafeShellToken` / `isSafeAgy2CodexJobId`)**:
    - Generic token: ASCII-only, length `1...256`, no `..`, starts with `[A-Za-z0-9]` (blocks leading `-` CLI flag injection), remaining characters `[A-Za-z0-9._:-]`.
@@ -160,7 +160,7 @@ AGYMonitor offers read-only copy actions in the Live detail drawer that place a 
 
 3. **Canonical Fallback & Never-Interpolate `takeoverCommand`**:
    - Raw `takeoverCommand` JSON values are NEVER copied verbatim to the clipboard.
-   - When `childThreadId` is absent for a `.codex` child, AGYMonitor accepts `takeoverCommand` solely to extract a validated trailing token from the exact grammar `codex resume [--all] [--include-non-interactive] <safeToken>` with zero shell metacharacters.
+   - When `childThreadId` is absent for a `.codex` child, Keel accepts `takeoverCommand` solely to extract a validated trailing token from the exact grammar `codex resume [--all] [--include-non-interactive] <safeToken>` with zero shell metacharacters.
 
 4. **Command & Capability Resolution Matrix (`DelegationActionCapability`)**:
 
@@ -173,13 +173,13 @@ AGYMonitor offers read-only copy actions in the Live detail drawer that place a 
 | `null`, unknown, or untrusted | `codex` | Active/Fault + Verified `tid` | `.copyResume`: `codex resume --all --include-non-interactive <tid>` |
 | Invalid `jobId`/`tid`, `unknown` state/source, or no command | Any | Any | `.none` (no executable text offered) |
 
-Third-party orchestrators therefore work zero-config: omit `harness` (or set any custom name) and populate `childThreadId`, and AGYMonitor automatically provides the universal native `codex resume --all --include-non-interactive <tid>` command.
+Third-party orchestrators therefore work zero-config: omit `harness` (or set any custom name) and populate `childThreadId`, and Keel automatically provides the universal native `codex resume --all --include-non-interactive <tid>` command.
 
 ### Live navigation and command copies
 
 The row prioritizes Parent ↗ for `need_parent_input`. Otherwise Codex ↗ opens an authorized Codex child when its thread ID is valid and LaunchServices reports a handler. The panel refreshes this probe on open. Running app-server jobs fall back to Copy Watch, then the existing capability matrix applies. The drawer keeps navigation and clipboard actions separate.
 
-- For running `agy2codex` jobs, Copy Watch builds `agy2codex watch <jobId>`. Copy Steer also requires `backend == "app-server"` and a non-empty `activeTurnId`. It builds `agy2codex steer <jobId> --message ""`. Both require a shell-safe job ID of at most 128 ASCII characters without a colon. AGYMonitor never executes these commands or inserts them into a terminal.
+- For running `agy2codex` jobs, Copy Watch builds `agy2codex watch <jobId>`. Copy Steer also requires `backend == "app-server"` and a non-empty `activeTurnId`. It builds `agy2codex steer <jobId> --message ""`. Both require a shell-safe job ID of at most 128 ASCII characters without a colon. Keel never executes these commands or inserts them into a terminal.
 - The only deep link is `codex://threads/<threadId>`. Accept 8–128 ASCII letters, digits, dots, underscores or hyphens. Reject synthetic process/job IDs, `..`, whitespace, controls, slash, query, fragment and percent escapes. Recheck the enabled child source, authorization epoch and live fingerprint before opening a child. A stale click reports `taskUpdated`. Standalone Codex desktop sessions use the same validation and fall back to app activation if opening fails.
 - Opening the thread leaves the running worker and repository lock untouched. Use Codex for observation while it runs. For lock-aware jobs, copy and run Takeover before editing or sending messages.
 
@@ -235,8 +235,8 @@ On change it seeks to the last 24 KiB at most. Malformed fragments, unrelated me
 When opening Black Box Replay for an Antigravity mission (`SessionReplayService` + `ReplayLogic.mergeDelegatedTracks`):
 
 1. **Reversible Mission Encoding, Threadless Track Namespace & Parent Track Matching**: Mission IDs use a reversible bijection (`ReplayLogic.replaySessionKey` / `decodeReplayMissionKey`: `cdx:<raw>`, `cc:<raw>`, and `agy:<raw>` when an AGY raw ID starts with `cdx:`/`cc:`/`agy:`/`deleg-job:`, else bare AGY `<raw>`), applied uniformly across AGY roots, native AGY child tracks, `parentId`, and SQLite maps via `ReplayLogic.canonicalizeAGYTimelineInputs`. Threadless manifest jobs use a distinct track namespace (`deleg-job:<source>:<jobId>`) so threadless `jobId == x` NEVER merges with or inherits telemetry from a real thread `threadId == x` (`cdx:x`). Manifests with `parentSource == .antigravity` attach to the exact matching track via `parentConversationId` (including Swarm workers at depth 2) or fall back to the mission root via `rootConversationId`, keyed by `(childSource, jobId)`.
-2. **Targeted Delegation Seek & Strict Standalone Open (`ReplayStoreMachine`)**: Opening Replay from a delegation row opens the AGY combined replay (root first, verified parent fallback), resolves the exact spawn beam matching `(childSource, jobId, round)` + destination track `source` + `hasVerifiableRoundDispatch == true` (`ReplayLogic.resolveDelegationFocus`), and seeks directly (`ReplayPlaybackEvent.seekToProgress`). For v1 cumulative snapshots at `round > 1` without a verifiable round-specific dispatch timestamp (`roundDispatchTimestamp == nil`), AGYMonitor reports `replayTargetUnavailable` rather than mis-seeking to R1. If the primary root is readable without the target round and fallback is unreadable, AGYMonitor restores the readable root timeline with `replayTargetUnavailable` (using `replayRootUnavailable` only when both root and parent are unreadable). Standalone child-only replay playability is checked asynchronously on a background queue (`checkStandaloneReplayPlayableAsync`, cached per `(sourceAuthEpoch, source, threadId)` with zero synchronous disk scan during drawer render, and re-verified asynchronously on click) and opens via `.openStrictMission` (preserving strict target across background/⌘R refreshes via `.refreshKeepingTarget` and across source disables via `.enabledSourcesChanged`, NEVER silently redirecting to unrelated `missions[0]`).
-3. **Opt-In External Rollout Loading, Monotonic `sourceAuthEpoch` & Immediate Purge**: Detailed child rollout steps and nested sub-threads (`CodexThreadIndex`) are loaded only when the corresponding child source (e.g. `.codex`) is enabled in AGYMonitor; otherwise manifest-only synthetic spans (`isSyntheticManifestOnly = true`, `stepCount = 0`, `estimatedCostUSD = 0`) render explicitly without fabricating measured cost/step counts. Any source enable/disable toggle immediately advances `sourceAuthEpoch`, purges disabled external sessions, external-log child fields, metadata maps, `liveTPS`, and acoustic state synchronously via `SessionLogic.pruneForDisabledSources` (rebuilding allowed parented delegations purely from AGY manifests), and invalidates ALL in-flight scans and Replay loads (including AGY-rooted combined replays).
+2. **Targeted Delegation Seek & Strict Standalone Open (`ReplayStoreMachine`)**: Opening Replay from a delegation row opens the AGY combined replay (root first, verified parent fallback), resolves the exact spawn beam matching `(childSource, jobId, round)` + destination track `source` + `hasVerifiableRoundDispatch == true` (`ReplayLogic.resolveDelegationFocus`), and seeks directly (`ReplayPlaybackEvent.seekToProgress`). For v1 cumulative snapshots at `round > 1` without a verifiable round-specific dispatch timestamp (`roundDispatchTimestamp == nil`), Keel reports `replayTargetUnavailable` rather than mis-seeking to R1. If the primary root is readable without the target round and fallback is unreadable, Keel restores the readable root timeline with `replayTargetUnavailable` (using `replayRootUnavailable` only when both root and parent are unreadable). Standalone child-only replay playability is checked asynchronously on a background queue (`checkStandaloneReplayPlayableAsync`, cached per `(sourceAuthEpoch, source, threadId)` with zero synchronous disk scan during drawer render, and re-verified asynchronously on click) and opens via `.openStrictMission` (preserving strict target across background/⌘R refreshes via `.refreshKeepingTarget` and across source disables via `.enabledSourcesChanged`, NEVER silently redirecting to unrelated `missions[0]`).
+3. **Opt-In External Rollout Loading, Monotonic `sourceAuthEpoch` & Immediate Purge**: Detailed child rollout steps and nested sub-threads (`CodexThreadIndex`) are loaded only when the corresponding child source (e.g. `.codex`) is enabled in Keel; otherwise manifest-only synthetic spans (`isSyntheticManifestOnly = true`, `stepCount = 0`, `estimatedCostUSD = 0`) render explicitly without fabricating measured cost/step counts. Any source enable/disable toggle immediately advances `sourceAuthEpoch`, purges disabled external sessions, external-log child fields, metadata maps, `liveTPS`, and acoustic state synchronously via `SessionLogic.pruneForDisabledSources` (rebuilding allowed parented delegations purely from AGY manifests), and invalidates ALL in-flight scans and Replay loads (including AGY-rooted combined replays).
 4. **TimeWarp Alignment & Deduplication**:
    - Child steps are projected directly onto the parent's `TimeWarp` coordinate system (extending compression strictly beyond `parentMaxRaw` so parent timestamps remain bit-identical).
    - Multiple jobs sharing the same `childThreadId` consolidate onto one track clipped to their job windows and deduplicated by `CodexResponseKey` so tokens and costs are never double-counted.
@@ -251,4 +251,4 @@ When opening Black Box Replay for an Antigravity mission (`SessionReplayService`
 
 [`agy2codex`](https://github.com/kuen54/agy2codex) is an optional standalone open-source reference implementation for delegating tasks from Antigravity to OpenAI Codex CLI. It writes Delegation Manifest v1 files with `"harness": "agy2codex"` and implements single-writer locking plus atomic `human_takeover` handoffs.
 
-AGYMonitor has **zero runtime dependency** on `agy2codex` — any tool writing compliant JSON files to `~/.gemini/antigravity-cli/delegations/<jobId>.json` automatically receives full Radar, urgency bubbling, native `codex resume` takeover, and Combined Black Box Replay support.
+Keel has **zero runtime dependency** on `agy2codex` — any tool writing compliant JSON files to `~/.gemini/antigravity-cli/delegations/<jobId>.json` automatically receives full Radar, urgency bubbling, native `codex resume` takeover, and Combined Black Box Replay support.

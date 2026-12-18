@@ -1,6 +1,6 @@
-# AGYMonitor — Historical Bug Archaeology & Property-Based Test Catalog
+# Keel — Historical Bug Archaeology & Property-Based Test Catalog
 
-> **Scope**: Exhaustive forensic audit of **all 21 commits** in git history from `dfe6038` (`v1.0.0`, 2026-11-17) through `5d4b208` (`v2.0.4`, 2026-11-30). Every historical bug fix across Swift (`AGYCore` / App / Views) and Python (`Resources/analyze_usage.py`) has been distilled into its **universal mathematical/behavioral property** and verified with deterministic seeded PRNGs, adversarial generators, and automatic minimal-counterexample shrinking.
+> **Scope**: Exhaustive forensic audit of **all 21 commits** in git history from `dfe6038` (`v1.0.0`, 2026-11-17) through `5d4b208` (`v2.0.4`, 2026-11-30). Every historical bug fix across Swift (`KeelCore` / App / Views) and Python (`Resources/analyze_usage.py`) has been distilled into its **universal mathematical/behavioral property** and verified with deterministic seeded PRNGs, adversarial generators, and automatic minimal-counterexample shrinking.
 
 ---
 
@@ -10,7 +10,7 @@
 |---|---|
 | **Commits Audited** | **21 / 21** (`dfe6038` v1.0.0 → `5d4b208` v2.0.4) |
 | **Historical Bugs Extracted** | **56** (`BUG-001` – `BUG-056`) |
-| **Swift Property Suites / Tests** | **8 suites, 26 `@Test` methods, 55 `forAll` properties** ([PropertyTestHarness.swift](../Tests/AGYCoreTests/PropertyTestHarness.swift), [HistoricalBugPropertyTests.swift](../Tests/AGYCoreTests/HistoricalBugPropertyTests.swift)) |
+| **Swift Property Suites / Tests** | **8 suites, 26 `@Test` methods, 55 `forAll` properties** ([PropertyTestHarness.swift](../Tests/KeelCoreTests/PropertyTestHarness.swift), [HistoricalBugPropertyTests.swift](../Tests/KeelCoreTests/HistoricalBugPropertyTests.swift)) |
 | **Python Property Test Methods** | **9 `unittest` methods, 14 `for_all` properties** ([test_bug_properties.py](../Tests/test_bug_properties.py)) |
 | **Randomized Trials per `check.sh` Run** | **16,575 deterministic trials** across **69 universal properties** (13,680 Swift + 2,895 Python; full `check.sh` runtime ~2.7s) |
 | **Live Incomplete Fixes Caught on `HEAD` (`5d4b208`)** | **3 genuine bugs** (`LIVE-BUG-001`, `LIVE-BUG-002`, `LIVE-BUG-003`) — **ALL 3 FIXED on integrated `main`** and all known-issue wrappers stripped into strict passing property tests |
@@ -73,7 +73,7 @@ Our unweakened universal properties caught **3 real edge-case bugs** where earli
 |---|---|---|---|---|---|
 | **BUG-017** | `Core_ModelClass.swift`, `Core_QuotaParser.swift`, `analyze_usage.py` | `gemini-pro-orchestrator-neon` fell into `.carbon` unless `"neon"` was checked before `"orchestrator"`; `gemini-4-neon` without explicit `quotaBucketName` landed in `claude_partner` until `.neon.isGeminiFamily == true`; display order wasn't canonical tier order. | ∀ adversarial collision string with `"neon"` + `"orchestrator"`: classifies as `.neon` in both Swift & Python; `isGeminiFamily` partitions `[carbon, argon, neon, hydrogen, flash]` vs `[claude, other]`; `AGYQuotaParser` buckets `gemini-4-neon-*` into `"gemini"`; `UsageParser` & `analyze_usage.py` emit models strictly in `ModelClass.allCases` tier order. | `BugProps_ModelClassification.propModelClassificationPrecedence`; `BugProps_QuotaParserAndAuth.propQuotaFilteringNeonAndSortOrder`; `test_prop_bug013_bug017_model_classification_precedence_and_swift_parity` | Covered (Swift + Python) |
 
-### Commit 6 — `f2dc59d` (`v1.1.0`, 2026-11-19): Explicit AGYCore state machines, split-brain unification, DX/AX guardrails
+### Commit 6 — `f2dc59d` (`v1.1.0`, 2026-11-19): Explicit KeelCore state machines, split-brain unification, DX/AX guardrails
 
 | Bug ID | Component(s) | Root Cause / Historical Failure Mode | Universal Property | Test(s) | Coverage |
 |---|---|---|---|---|---|
@@ -154,7 +154,7 @@ Our unweakened universal properties caught **3 real edge-case bugs** where earli
 |---|---|---|---|---|---|
 | **BUG-043** | `Core_Replay.swift` | Large multi-agent topologies (10+ tracks) could clip radar nodes outside viewport or produce negative durations. | ∀ 1..12 track timelines: `ReplayLogic.radarLayout` places every node strictly inside `[0.14, 0.86] × [0.14, 0.86]`. | `BugProps_CoreStateMachines.propLiveWingUpdateCraftAndReplayMachines` | Covered (Swift) |
 
-### Commit 17 — `437c1f2` (`v2.0.0`, 2026-11-23): Universal Subagent TPS, 0% Busy CPU, 11 AGYCore State Machines & Production Hardening
+### Commit 17 — `437c1f2` (`v2.0.0`, 2026-11-23): Universal Subagent TPS, 0% Busy CPU, 11 KeelCore State Machines & Production Hardening
 
 | Bug ID | Component(s) | Root Cause / Historical Failure Mode | Universal Property | Test(s) | Coverage |
 |---|---|---|---|---|---|

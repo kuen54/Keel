@@ -1,4 +1,4 @@
-# AGYMonitor Performance Benchmarks (`5d4b208` vs `swarm/perf-engine`)
+# Keel Performance Benchmarks (`5d4b208` vs `swarm/perf-engine`)
 
 ## Executive Summary
 

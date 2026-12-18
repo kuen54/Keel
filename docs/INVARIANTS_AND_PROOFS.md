@@ -1,11 +1,11 @@
-# AGYMonitor Formal Verification & Implicit Invariant Catalog
+# Keel Formal Verification & Implicit Invariant Catalog
 
 > **Scope**: Exhaustive discovery and formal verification of implicit invariants across all 22 `Sources/Core_*.swift` modules, `Resources/analyze_usage.py` (2,481 LOC), `docs/STATE_MACHINES.md`, and App/Service concurrency shells (`UsageArchive.swift`, `UsageScriptClient.swift`, `CraftEngine.swift`, `UpdateService.swift`).
 >
 > **Baseline Audited**: `HEAD` `5d4b208` (`v2.0.4`) on isolated verification branch `swarm/formal-prover`.
 > **Post-Integration Status (`main`)**: **ALL 35 / 35 concrete counterexamples (`CE-01`–`CE-13`, including `CE-13e` `BlueprintWallpaperMachine` generation guard) have been FIXED** across `Sources/Core_*.swift`, `Sources/UsageStore.swift`, and `Resources/analyze_usage.py`, and ALL `withKnownIssue` / `_with_intermittent_known_issue` wrappers have been **stripped** — promoting all 35 witnesses into strict, unguarded passing regression tests (**303/303 Swift tests in 33 suites, 50/50 Python tests, 0 known issues**).
 > **Verification Engines**:
-> - **Swift 6.3 Executable Model Checker & Proof Suite**: `Tests/AGYCoreTests/FormalInvariantTests.swift` (3 suites, 37 `@Test` functions, generic BFS model checker with shortest-trace reconstruction + reverse-BFS global liveness prover).
+> - **Swift 6.3 Executable Model Checker & Proof Suite**: `Tests/KeelCoreTests/FormalInvariantTests.swift` (3 suites, 37 `@Test` functions, generic BFS model checker with shortest-trace reconstruction + reverse-BFS global liveness prover).
 > - **Python 3.9 + SymPy 1.14.0 Symbolic & Cross-Language Proof Suite**: `Tests/test_formal_invariants.py` (19 `unittest` theorem suites: exact algebraic/rational/inequality proofs, exhaustive finite-domain checks, Swift↔Python AST/table parity).
 
 ---
@@ -26,7 +26,7 @@
 
 ## 2. Exhaustive State-Machine Model Checking (All 11 Domains)
 
-Every finite-state reducer and lifecycle gate in `AGYCore` was verified by `FiniteStateModelChecker.explore` (`Tests/AGYCoreTests/FormalInvariantTests.swift`), which performs:
+Every finite-state reducer and lifecycle gate in `KeelCore` was verified by `FiniteStateModelChecker.explore` (`Tests/KeelCoreTests/FormalInvariantTests.swift`), which performs:
 1. **Forward BFS** over all reachable states from initial states under a complete finite input alphabet, checking **state safety invariants** $P(s)$ at every state and **transition/effect invariants** $Q(s, e, s', \text{eff})$ on every edge.
 2. **Reverse-BFS Global Liveness / Recoverability** from clean/idle target states $T$: proves $\forall s \in \text{Reach}(s_0),\; s \xrightarrow{*} T$ (zero deadlock, livelock, or stuck trap states).
 3. **Shortest-Trace Witness Reconstruction**: any failure returns the BFS-minimal event trace.
@@ -126,7 +126,7 @@ Every finite-state reducer and lifecycle gate in `AGYCore` was verified by `Fini
 Every counterexample below is a **genuine, reproducible violation of an implicit invariant** on `HEAD` `5d4b208`. All 13 families were reported immediately on the swarm board (`#9`) to `@coordinator`, `@perf-engine`, and `@core-diet`.
 
 > **Test Strategy (Pre-Merge & Post-Merge Green CI)**:
-> - In `Tests/AGYCoreTests/FormalInvariantTests.swift` (`Suite "KnownCounterexample Witnesses (HEAD 5d4b208)"`), every Swift witness asserts the **true, unweakened invariant** wrapped in `withKnownIssue("CE-XX ...", isIntermittent: true)`.
+> - In `Tests/KeelCoreTests/FormalInvariantTests.swift` (`Suite "KnownCounterexample Witnesses (HEAD 5d4b208)"`), every Swift witness asserts the **true, unweakened invariant** wrapped in `withKnownIssue("CE-XX ...", isIntermittent: true)`.
 > - In `Tests/test_formal_invariants.py` (`TestKnownCounterexamplesPython`), every Python witness asserts the **true, unweakened invariant** via `_with_intermittent_known_issue(...)` (verifying the exact pre-fix witness on failure, and passing cleanly once fixed).
 > - **Post-merge action**: Once `@perf-engine` and `@core-diet`'s fixes merge into `main`, remove the `withKnownIssue` / `_with_intermittent_known_issue` wrappers to lock every counterexample permanently as a strict regression test.
 
@@ -277,11 +277,11 @@ Every counterexample below is a **genuine, reproducible violation of an implicit
 
 ---
 
-## 5. v3.4.0 Formal Proof Expansion (`AGYCore` + Multi-Harness & Security Invariants)
+## 5. v3.4.0 Formal Proof Expansion (`KeelCore` + Multi-Harness & Security Invariants)
 
 As of **`v3.4.0`**, the executable verification suite expanded to **543 Swift tests across 40 suites** (including **45 formal proof tests** emitting **47 `FORMAL_METRIC` rows** with `0` violations, `0` unrecoverable states, and `0` truncations) plus **66 Python parity, symbolic, and style tests**:
 
-- **Domain 16 — Typed `SessionDeckMachine`, Targeted Replay & Notch Trigger-Source BFS Proofs** (`Tests/AGYCoreTests/FormalInvariantTests.swift`):
+- **Domain 16 — Typed `SessionDeckMachine`, Targeted Replay & Notch Trigger-Source BFS Proofs** (`Tests/KeelCoreTests/FormalInvariantTests.swift`):
   - Exhaustively explores typed `SessionKey` / `DelegationKey` selection, `.initialUnselected | .selected | .selectionInvalidated` lifecycle, single inline detail drawer mutual exclusion, `expandedMoreParents` scroll-target generation cancellation, immutable `DelegationActionFingerprint` staleness guards, and Notch trigger-source priority / 120s acoustic deduplication (`0` violations).
 - **Multi-Harness Authorization & Sandboxing Invariants**:
   - Atomic lock-protected `(enabledSources, sourceAuthEpoch)` revocation via `ExternalAuthGuard.runCritical` across `SessionMonitor`, `SessionReplayService`, `UsageStore`, and `ExternalUsageScanner`.

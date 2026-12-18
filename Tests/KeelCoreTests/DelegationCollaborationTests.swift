@@ -772,7 +772,7 @@ struct DelegationCollaborationTests {
     @Test("mergeDelegatedTracks merges Codex track into AGY timeline with AGY→CDX & CDX→AGY beams, totals, radar, and episodes")
     func crossHarnessReplayMergeAndBeams() {
         let t0 = Self.baseEpoch
-        let parentMeta = ReplayMissionMeta(conversationId: "agy-root", title: "Ship feature", workspaceLabel: "AGYMonitor")
+        let parentMeta = ReplayMissionMeta(conversationId: "agy-root", title: "Ship feature", workspaceLabel: "Keel")
         let parentSteps: [ReplayRawStep] = [
             ReplayRawStep(stepIndex: 0, timestamp: t0, type: "USER_INPUT", status: "DONE", model: "gemini-2.5-pro", inputTokens: 1000, outputTokens: 0),
             ReplayRawStep(stepIndex: 1, timestamp: t0 + 10, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-2.5-pro", inputTokens: 2000, outputTokens: 500, toolNames: ["run_command"]),
@@ -806,7 +806,7 @@ struct DelegationCollaborationTests {
         let childTimeline = ReplayTimeline(
             id: "cdx:thread-cdx-1",
             title: "Build replay UI",
-            workspaceLabel: "AGYMonitor",
+            workspaceLabel: "Keel",
             topology: .solo,
             dateLabel: "2026-06-01",
             totalDurationSec: 50,

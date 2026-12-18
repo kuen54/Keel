@@ -5,7 +5,7 @@ import Testing
 // =============================================================================
 // Historical Bug Property-Based Test Suites (v1.0.0 dfe6038 -> v2.0.4 5d4b208)
 //
-// Every bug fix ever landed in AGYMonitor's 21-commit git history is encoded
+// Every bug fix ever landed in Keel's 21-commit git history is encoded
 // below as a universal randomized property (>= 200 trials/property, seeded PRNG,
 // automatic minimal-counterexample shrinking). See docs/BUG_PROPERTY_CATALOG.md
 // for the complete commit -> root-cause -> property traceability matrix.

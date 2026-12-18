@@ -363,7 +363,7 @@ struct NativeScannerTests {
         let home = "/Users/alice"
         #expect(NativeScannerLogic.pickBestWorkspace(["file:///Users/alice", "file:///Users/alice/Developer/Repo%20Beta"], homeDir: home) == "~/Developer/Repo Beta")
         #expect(NativeScannerLogic.pickBestWorkspace(["file:///Users/alice"], homeDir: home) == "~")
-        #expect(NativeScannerLogic.workspaceDisplayName("~/Developer/AGYMonitor/", homeDir: home) == "AGYMonitor")
+        #expect(NativeScannerLogic.workspaceDisplayName("~/Developer/Keel/", homeDir: home) == "Keel")
         #expect(NativeScannerLogic.workspaceDisplayName("/Users/alice", homeDir: home) == "~")
         #expect(NativeScannerLogic.workspaceDisplayName("", homeDir: home) == "unknown")
     }
@@ -449,7 +449,7 @@ struct NativeScannerTests {
         let genericLine = #"{"step_index":0,"source":"TOOL","type":"GENERIC","status":"DONE","created_at":"2026-11-16T04:00:00Z","payload":"padding_to_exceed_64_bytes_xxxxxxxx"}"#
         let lines = [
             genericLine,
-            #"{"step_index":1,"type":"USER_INPUT","created_at":"2026-11-16T04:00:05Z","content":"  <user_request>Build   AGYMonitor   v3.0   pure native</USER_REQUEST>  "}"#,
+            #"{"step_index":1,"type":"USER_INPUT","created_at":"2026-11-16T04:00:05Z","content":"  <user_request>Build   Keel   v3.0   pure native</USER_REQUEST>  "}"#,
             // Sentinel line skipped cleanly
             #"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"0001-01-01T00:00:00Z","model":"gemini-4-carbon","input_tokens":99999,"output_tokens":99999}"#,
             // cache_read_tokens: 0 shadows legacy cache_read: 99999!
@@ -480,7 +480,7 @@ struct NativeScannerTests {
         #expect(entry.prefilteredLines == 1)
         #expect(entry.sentinelTsLines == 1)
         #expect(entry.skippedLines == 3)
-        #expect(entry.firstMsg == "Build AGYMonitor v3.0 pure native")
+        #expect(entry.firstMsg == "Build Keel v3.0 pure native")
         #expect(entry.sqliteSupplementedSteps == 1)
         #expect(entry.cpSteps == [4])
         #expect(entry.cpByDay["2026-11-16"] == 1)
@@ -579,8 +579,8 @@ struct NativeScannerTests {
 
         let eCli = NativeScannerLogic.parseTranscriptData(Data(cliLines.utf8), convId: "dup-conv", timeZone: utc)
         let eDesk = NativeScannerLogic.parseTranscriptData(Data(deskLines.utf8), convId: "dup-conv", timeZone: utc)
-        let fCli = NativeDiscoveredFile(path: "/cli/dup", convId: "dup-conv", surface: "antigravity-cli", project: "~/Developer/AGYMonitor", dbPath: nil, inode: 10, mtimeNs: 1, size: 1, dbSig: .zero)
-        let fDesk = NativeDiscoveredFile(path: "/desk/dup", convId: "dup-conv", surface: "antigravity", project: "~/Developer/AGYMonitor", dbPath: nil, inode: 11, mtimeNs: 1, size: 1, dbSig: .zero)
+        let fCli = NativeDiscoveredFile(path: "/cli/dup", convId: "dup-conv", surface: "antigravity-cli", project: "~/Developer/Keel", dbPath: nil, inode: 10, mtimeNs: 1, size: 1, dbSig: .zero)
+        let fDesk = NativeDiscoveredFile(path: "/desk/dup", convId: "dup-conv", surface: "antigravity", project: "~/Developer/Keel", dbPath: nil, inode: 11, mtimeNs: 1, size: 1, dbSig: .zero)
 
         let report = NativeScannerLogic.aggregate(
             entries: [(fCli, eCli), (fDesk, eDesk)],
@@ -603,7 +603,7 @@ struct NativeScannerTests {
         #expect(report.diagnostics.uniqueMessages == 2)
         #expect(report.diagnostics.checkpointSteps == 1)
         #expect(report.diagnostics.skippedEncryptedPB == 2)
-        #expect(report.period.workspaces == [WorkspaceUsage(name: "AGYMonitor", cost: report.period.cost, tokens: 32_900, sessions: 1)])
+        #expect(report.period.workspaces == [WorkspaceUsage(name: "Keel", cost: report.period.cost, tokens: 32_900, sessions: 1)])
         #expect(report.sessions?.count == 1)
         #expect(report.sessions?.first?.firstMessage == "Dedup test")
         #expect(report.time.days["2026-11-16"]?.totalSeconds == 60)

@@ -66,7 +66,7 @@ struct SessionsTests {
             "user-uuid": {
               "summary": {
                 "ID": "user-uuid",
-                "Title": "Build AGYMonitor",
+                "Title": "Build Keel",
                 "Preview": "Implement Core_QuotaParser",
                 "NumSteps": 24,
                 "UpdatedAt": "2026-11-16T11:49:08.816501Z",
@@ -103,7 +103,7 @@ struct SessionsTests {
     func swarmMembersParsing() throws {
         let raw = """
         {
-          "title": "AGYMonitor",
+          "title": "Keel",
           "members": {
             "core": {
               "conversation_id": "727871e8-2dd2-4f82-a590-0cd1475c6d7d",
@@ -124,7 +124,7 @@ struct SessionsTests {
         }
         """
         let parsed = try #require(SessionLogic.parseSwarmMembersJSON(Data(raw.utf8)))
-        #expect(parsed.title == "AGYMonitor")
+        #expect(parsed.title == "Keel")
         #expect(parsed.members.count == 2)
         #expect(SessionLogic.anySwarmWorkerBusy(parsed.members) == true)
     }

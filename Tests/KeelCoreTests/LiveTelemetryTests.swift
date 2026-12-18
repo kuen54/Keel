@@ -1571,13 +1571,13 @@ struct LiveTelemetryTests {
         #expect(hungSnap.isPrefillThinking == false)
 
         // NotchLiveTelemetryWingResolver total priority order: waiting(tool) > streaming > thinking > done > fallback
-        let waitWing = NotchWingKind.waiting(sessionId: "s1", workspace: "AGYMonitor", surface: "CLI", needsConfirm: true)
-        let doneWing = NotchWingKind.done(sessionId: "s2", workspace: "AGYMonitor", surface: "CLI")
+        let waitWing = NotchWingKind.waiting(sessionId: "s1", workspace: "Keel", surface: "CLI", needsConfirm: true)
+        let doneWing = NotchWingKind.done(sessionId: "s2", workspace: "Keel", surface: "CLI")
 
         // 1. Waiting with tool name beats streaming and thinking
         #expect(
             NotchLiveTelemetryWingResolver.resolve(activeWing: waitWing, waitingToolName: "run_command", liveTPS: snapStream)
-                == .waiting(sessionId: "s1", workspace: "AGYMonitor", surface: "CLI", needsConfirm: true, toolTag: "CMD")
+                == .waiting(sessionId: "s1", workspace: "Keel", surface: "CLI", needsConfirm: true, toolTag: "CMD")
         )
         // 2. Streaming beats done banner
         if case .streaming(let rate) = NotchLiveTelemetryWingResolver.resolve(activeWing: doneWing, waitingToolName: nil, liveTPS: snapStream) {
@@ -1593,7 +1593,7 @@ struct LiveTelemetryTests {
         // 4. Done banner beats fallback when idle
         #expect(
             NotchLiveTelemetryWingResolver.resolve(activeWing: doneWing, waitingToolName: nil, liveTPS: .idle)
-                == .done(sessionId: "s2", workspace: "AGYMonitor", surface: "CLI")
+                == .done(sessionId: "s2", workspace: "Keel", surface: "CLI")
         )
         // 5. Idle with no wing falls back to menuBarValue
         #expect(

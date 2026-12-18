@@ -1,4 +1,4 @@
-# AGYMonitor 下一阶段演进方案（v2.3 → v3.4 已全部落地）
+# Keel 下一阶段演进方案（v2.3 → v3.4 已全部落地）
 
 > 基于 `v2.2.0`（commit `61d3399`）基线制定；**截至 `v3.4.0`，本文档规划的三大阶段及后续多设备云同步、120Hz GPU 引擎、多 Harness UX 重构均已完整交付上线**：
 > - ✅ **`v2.3.0`**（第一阶段）：Cost 日期/项目点穿 Top 5 会话、可读黑匣子步骤摘要、只读本地 Git 产出对照
@@ -11,9 +11,9 @@
 
 # 一、背景
 
-「AGYMonitor」在 `v2.0` 至 `v2.2.0` 期间完成了底层状态机形式化重构与 SQLite 深度信号接入，已覆盖「Google Antigravity」（含 `agy` CLI、Desktop 2.0、IDE 三个端面）的开销核算、活跃工时、实时会话雷达、套餐配额预测与「黑匣子」回放
+「Keel」在 `v2.0` 至 `v2.2.0` 期间完成了底层状态机形式化重构与 SQLite 深度信号接入，已覆盖「Google Antigravity」（含 `agy` CLI、Desktop 2.0、IDE 三个端面）的开销核算、活跃工时、实时会话雷达、套餐配额预测与「黑匣子」回放
 
-当前核心链路为：**本地落盘日志与状态库（`~/.gemini/` + `state.vscdb`）→ 常驻 Python 扫描子进程与 Swift 实时探针（只读解析）→ 11 组 `AGYCore` 纯状态机归约 → 菜单栏弹窗 /「刘海屏（Notch）」5 个 Tab 呈现**
+当前核心链路为：**本地落盘日志与状态库（`~/.gemini/` + `state.vscdb`）→ 常驻 Python 扫描子进程与 Swift 实时探针（只读解析）→ 11 组 `KeelCore` 纯状态机归约 → 菜单栏弹窗 /「刘海屏（Notch）」5 个 Tab 呈现**
 
 | 模块 | 当前能力（`v2.2.0`） | 关键代码落点 |
 |---|---|---|
@@ -24,7 +24,7 @@
 | **05 · Plan（配额）** | 双 270°「轨道相位盘（Orbital Phase）」、6 样本环形窗口配额耗尽 `ETA` 预测、并发拓扑驱动标签与 Google One AI Credits | `QuotaService.swift`、`Views_InstrumentPlan.swift` |
 | **归档与工艺外设** | 按月持久归档、7 套主题、4 语言国际化、「标本卡导出（`⌘E`）」、Force Touch 触觉反馈、44 字节合成和弦与每日等高线壁纸 | `UsageArchive.swift`、`CraftEngine.swift`、`SpecimenExporter.swift` |
 
-**<font style="color:#DF2A3F;">综上所述：「AGYMonitor」已完成「单生态实时态势 + 宏观开销统计」的基础建设，下一阶段不再是补齐基础监控指标，而是解决重度多智能体工作流下的「查账断层」「多工具割裂」与「子进程运行时包袱」</font>**
+**<font style="color:#DF2A3F;">综上所述：「Keel」已完成「单生态实时态势 + 宏观开销统计」的基础建设，下一阶段不再是补齐基础监控指标，而是解决重度多智能体工作流下的「查账断层」「多工具割裂」与「子进程运行时包袱」</font>**
 
 ---
 
@@ -34,7 +34,7 @@
 
 ### 1. 本机多工具真实落盘规模
 
-| 本地数据源 | 落盘路径 | 会话文件数 | 磁盘占用 | 当前「AGYMonitor」可见度 |
+| 本地数据源 | 落盘路径 | 会话文件数 | 磁盘占用 | 当前「Keel」可见度 |
 |---|---|---:|---:|---|
 | **Google Antigravity（CLI + Desktop）** | `~/.gemini/antigravity*/conversations/*.db` + `brain/` | **697 个** DB（**682 个**唯一会话） | **6,233.22 MB**（约 **6.09 GB**） | **100%** 已接入（累计核算 **27,648 轮**回复、等效 **$3,444.85**） |
 | **OpenAI Codex** | `~/.codex/sessions/**/*.jsonl` | **517 个**会话 JSONL | **1,895.16 MB**（约 **1.85 GB**） | **0%**（完全盲区，开销、工时与活跃会话均未纳入） |
@@ -44,7 +44,7 @@
 
 | 观测维度 | `v2.2.0` 实测数值 | 对比基准 / 口径说明 |
 |---|---|---|
-| **常驻进程总内存（RSS）** | 主进程 **99.45 MB**（物理 dirty **49.0 MB**）+ Python 子进程 **44.94 MB** | `ps -axo rss` 实测 `/Applications/AGYMonitor.app` 与常驻 `analyze_usage.py --server`；Python 子进程独占近 **31%** 驻留内存 |
+| **常驻进程总内存（RSS）** | 主进程 **99.45 MB**（物理 dirty **49.0 MB**）+ Python 子进程 **44.94 MB** | `ps -axo rss` 实测 `/Applications/Keel.app` 与常驻 `analyze_usage.py --server`；Python 子进程独占近 **31%** 驻留内存 |
 | **全量冷扫描耗时** | **3,114.63 ms**（热缓存单次 **132.09 ms**，内存常驻命中 **2.49 ms**） | 扫描本机 **682 个** Antigravity 会话；若直接把 **1.85 GB** Codex 日志塞进现有 Python 脚本，冷启动将突破 **4.5 s** |
 | **账单异常集中度** | **235 个**会话（占总数 **34.46%**）贡献了全部 **925 次**「缓存断崖」（等效损耗 **$608.01**）；Top 1 项目独占 **$989.55**（占总开销 **28.73%**） | 来自 `wave2_corpus_backtest.json` 全量回测；开销高度集中在少数重度任务与长会话 |
 | **从「开销尖峰」点穿到「具体会话」的点击步数** | **不可达（∞）** | `Cost` 与 `Tokens` 页无任何会话级下钻入口；「黑匣子」仅支持按时间倒序逐个点 `‹` / `›` 翻页 |
@@ -60,7 +60,7 @@
 
 ## 问题一：「黑匣子」只有心电图色块，且与账单完全断联 —— 查不了账，也看不明白过程
 
-类比银行信用卡账单：如果你月底看到周二刷出去 ¥1,300，正常的账单一定允许你点开周二，看到是哪三笔消费、在什么商户买了什么。但现在的「AGYMonitor」就像一张只画了每日消费柱状图却不给交易明细的对账单；而「黑匣子」则像一段擦掉了字幕的监控录像——只看到进度条上红绿块在闪，却不知道里面发生了什么
+类比银行信用卡账单：如果你月底看到周二刷出去 ¥1,300，正常的账单一定允许你点开周二，看到是哪三笔消费、在什么商户买了什么。但现在的「Keel」就像一张只画了每日消费柱状图却不给交易明细的对账单；而「黑匣子」则像一段擦掉了字幕的监控录像——只看到进度条上红绿块在闪，却不知道里面发生了什么
 
 > 「我看到周二突然烧了 $180，到底是哪几个任务烧掉的？总不能让我去黑匣子里按左箭头连翻 40 次自己对日期吧」（场景示意）
 > 「这个 worker 轨道显示跑了 15 分钟、花了 $14、中间还红了一截重试，它当时到底在改哪几个文件、跑哪条命令卡住了？」（场景示意）
@@ -71,7 +71,7 @@
 
 类比汽车仪表盘：如果仪表盘只显示「今天烧了 40 升油」，却不显示「开了 500 公里还是原地怠速堵了 6 小时」，驾驶者根本无法判断这箱油花得值不值。在 Agent 越来越自治的背景下，后台跑完 **$150** 的任务，既可能是顺畅合入了 **20 个** Commit，也可能是反复改坏测试最后全被 `git reset` 清空
 
-> 「列表告诉我这周在 AGYMonitor 仓库花了 $989，但这笔钱到底沉淀成了多少真实提交，还是有一半都在跟编译报错死磕？」（场景示意）
+> 「列表告诉我这周在 Keel 仓库花了 $989，但这笔钱到底沉淀成了多少真实提交，还是有一半都在跟编译报错死磕？」（场景示意）
 
 **<font style="color:#DF2A3F;">因此：项目开销旁需补齐纯只读的本地 Git 产出对照（提交数与代码净变动），让「花费」与「工程成果」同屏闭环</font>**
 
@@ -106,11 +106,11 @@
 
 ### 1. 绝对只读观察者 ≠ 反向控制 Agent
 
-「AGYMonitor」是精密天文望远镜，不是方向盘。随着沙箱隔离与 Harness 自治能力快速成熟，人工逐条点审批、手动发信号踩刹车都属于过渡期的短命需求，且一旦介入进程控制就会与 Harness 协议强耦合
+「Keel」是精密天文望远镜，不是方向盘。随着沙箱隔离与 Harness 自治能力快速成熟，人工逐条点审批、手动发信号踩刹车都属于过渡期的短命需求，且一旦介入进程控制就会与 Harness 协议强耦合
 
 所以：
 - ✅ 所有外部数据库、日志与 `.git` 仓库一律以严格只读方式打开（`?mode=ro` / `?mode=ro&immutable=1` / `mmap(PROT_READ)` / `git --no-optional-locks`）
-- ✅ 卸载或退出「AGYMonitor」对任何正在运行的 Agent 会话产生 **0 副作用**
+- ✅ 卸载或退出「Keel」对任何正在运行的 Agent 会话产生 **0 副作用**
 - ❌ 不做「刘海屏原地点击放行/驳回权限审批」（不注入 PTY / 不调写操作 RPC）
 - ❌ 不做「失控会话自动熔断器」（不向 Agent 进程发送 `SIGSTOP` / `SIGINT`）
 - ❌ 不做「反向暴露本地 Socket / MCP 让 Agent 查询配额自限流」
@@ -147,10 +147,10 @@
 
 #### Q1：为什么「跨工具账本」要做成设置里的开关，而不是默认自动扫描所有已安装工具？
 
-**A1：做成默认关闭的显式开关，才能同时保住「AGYMonitor 的品牌纯粹性」与「多工具用户的统一视图」，且避免无预期的跨目录磁盘扫描**
+**A1：做成默认关闭的显式开关，才能同时保住「Keel 的品牌纯粹性」与「多工具用户的统一视图」，且避免无预期的跨目录磁盘扫描**
 
 1. **体验零噪音**：本机实测 `~/.claude` 目录虽存在（装有插件与技能），但项目会话数为 **0**。若靠检测目录存在就自动开启，界面上会凭空多出空的 `Claude` 筛选项与无数据的配额区；交给用户显式勾选，开哪个就只渲染哪个
-2. **隐私边界透明**：部分用户装了多个 CLI 但只想用「AGYMonitor」盯 Antigravity，显式开关意味着「未经勾选绝不触碰 `~/.codex` 或 `~/.claude`」
+2. **隐私边界透明**：部分用户装了多个 CLI 但只想用「Keel」盯 Antigravity，显式开关意味着「未经勾选绝不触碰 `~/.codex` 或 `~/.claude`」
 3. **可逆不脏数据**：配合按数据源分片存储的归档结构，用户随时试开或关掉某个工具，历史统计秒级重算，不会把几家账单永久糊成一锅粥
 
 #### Q2：开启多个工具后，5 个 Tab 分别展示什么？只是后台存起来还是前台全打通？
@@ -210,7 +210,7 @@
 | **03 · Time** | 仅统计 Antigravity 活跃区间 | 按已开启数据源做跨源区间并集（Union）后再跑 10 分钟间隔合并，真实反映全天 AI 协作总时长 |
 | **04 · Sessions（Live & Black Box）** | Live 仅展示 AGY；黑匣子仅靠 `‹` `›` 盲翻，悬停色块无具体动作内容 | ① Live 合并已开启工具的活跃会话（带 `AGY`/`CDX`/`CC` 微标）与终端跳转<br/>② 黑匣子顶部支持按日期/项目过滤定位，悬停瀑布图色块弹出「动作摘要卡」（改了什么文件、跑了什么命令、报了什么错） |
 | **05 · Plan** | 仅展示 Antigravity 双轨道盘与 Google One AI Credits | 开启多源时顶部常驻「多源 `5H` 水位速览条」，下方支持按 `AGY · CODEX · CLAUDE` 切换完整的 270°「轨道相位盘」与 `7D` / Extra Usage 明细 |
-| **后台进程模型** | `AGYMonitor` + 常驻 `Python analyze_usage.py --server`（双进程约 **144 MB** RSS） | 单一 `AGYMonitor` 原生进程（**0** 子进程，目标常驻 RSS **`< 28 MB`**） |
+| **后台进程模型** | `Keel` + 常驻 `Python analyze_usage.py --server`（双进程约 **144 MB** RSS） | 单一 `Keel` 原生进程（**0** 子进程，目标常驻 RSS **`< 28 MB`**） |
 
 ---
 
@@ -249,7 +249,7 @@
 
 | 工作区状态 | Top Workspaces 行展示格式 | 悬停补充说明 |
 |---|---|---|
-| **正常 Git 仓库且周期内有提交** | `AGYMonitor` 居左，右侧展示 `$142.80 · 18c +2.4k/-680` | 展示完整周期提交数、新增行数、删除行数及平均每 Commit 等效成本 |
+| **正常 Git 仓库且周期内有提交** | `Keel` 居左，右侧展示 `$142.80 · 18c +2.4k/-680` | 展示完整周期提交数、新增行数、删除行数及平均每 Commit 等效成本 |
 | **正常 Git 仓库但周期内 0 提交** | 仅展示 `$38.20 · 0 commits`（弱化灰字） | 若工作区存在未提交改动（`git status --porcelain` 非空），标注「含未提交本地改动」 |
 | **非 Git 目录（如 `~` 或普通文件夹）** | 仅展示 `$19.50`（隐藏 Git 字段，不显示报错或占位横线） | 仅展示会话数与 Token 总量 |
 | **目录已移动或删除** | 仅展示 `$64.00`（隐藏 Git 字段） | 标注「本地目录已移除」 |
@@ -262,7 +262,7 @@
    - 移除 `Resources/analyze_usage.py` 与 `Sources/UsageScriptClient.swift`，新增纯算法层 `Sources/Core_NativeScanner.swift` 与轻量文件调度壳 `Sources/NativeUsageScanner.swift`
    - **JSONL 解析**：复用并扩展 `Core_Transcript.swift` 已验证的 `memchr` + 8 字节 SWAR 零拷贝 UTF-8 扫描器，配合 `mmap(PROT_READ)` 顺序预读（`POSIX_MADV_SEQUENTIAL`），跳过无关行（`GENERIC` / `SYSTEM_MESSAGE` 前缀字节短路）后仅解构计费与时间戳字段
    - **SQLite 补充解析**：直接链接 macOS 系统自带 `libsqlite3.dylib`，沿用 `AGYLocator.sqliteReadOnlyURIs` 双级只读回退（`?mode=ro` → `?mode=ro&immutable=1`），批量提取 `gen_metadata` 中的 `cache_write`、`CHECKPOINT` 与 `conversation_summaries.db` 工作区映射
-   - **增量缓存兼容与升级**：保留 `~/Library/Caches/AGYMonitor/scan-cache-v3.bin`（紧凑二进制或确定性 JSON 缓存，按 `(inode, mtime_ns, size)` 命中），热扫描在后台 `DispatchQueue(qos: .utility)` 内 `< 1.5 ms` 完成
+   - **增量缓存兼容与升级**：保留 `~/Library/Caches/Keel/scan-cache-v3.bin`（紧凑二进制或确定性 JSON 缓存，按 `(inode, mtime_ns, size)` 命中），热扫描在后台 `DispatchQueue(qos: .utility)` 内 `< 1.5 ms` 完成
 
 2. **等价性与安全护栏**
    - 在退役 `analyze_usage.py` 前，将 `analyze_usage.py` 移入 `Tests/Fixtures/reference_scanner.py` 作为测试期黄金参照（Golden Oracle），在本机语料与合成边界用例上验证「原生引擎 vs 参考脚本」在总金额、模型分档、跨日时区切分（含夏令时跳变 `CE-09a/b`）与「缓存断崖」计数上 **100% 逐位一致**，打包 `.app` 时完全剔除任何 `.py` 文件
@@ -287,7 +287,7 @@
 | **Claude Code** | `~/.claude/projects/**/*.jsonl`（按 `message.id` + `requestId` 去重计费，区分 `cache_creation_input_tokens` 与 `cache_read_input_tokens`） | `libproc` 扫描运行中 `claude` 进程 TTY / CWD + 活跃项目 JSONL 尾状态 | 复用「CCCostMonitor」已验证方案：通过 `CredentialLocator` 探测 `CLAUDE_CODE_OAUTH_TOKEN`、`~/.claude/.credentials.json` 或 Keychain `Claude Code-credentials*`（属性探测不带 `-w` 零无故弹窗，按 `mdat` 选最新项），查询 `api.anthropic.com/api/oauth/usage`（5 分钟缓存 + `429 Retry-After` 冷却），展示 `5h`、`7d`、`7d Sonnet/Opus` 与 Extra Usage |
 
 3. **分源无损归档（`UsageArchive` Schema v3）**
-   - 将 `~/Library/Application Support/AGYMonitor/archive/YYYY-MM.json` 从「扁平日汇总」升级为「按 `AgentSource` 分桶存储」（旧 `v2` 归档在首次启动时无损自动迁移至 `.antigravity` 桶下，不丢历史）
+   - 将 `~/Library/Application Support/Keel/archive/YYYY-MM.json` 从「扁平日汇总」升级为「按 `AgentSource` 分桶存储」（旧 `v2` 归档在首次启动时无损自动迁移至 `.antigravity` 桶下，不丢历史）
    - 视图层展示时按当前勾选的 `enabledSources` 实时求和：打开 `Codex` 立即合入历史与当月 Codex 账单；关掉 `Codex` 立即只显示 Antigravity 账单，两边历史数据互不覆盖
 
 4. **空值兜底矩阵（模块 4）**
@@ -317,10 +317,10 @@
 
 | 层级 | 新增 / 修改文件 | 核心职责与不变量约束 |
 |---|---|---|
-| **纯 Foundation 核心（`AGYCore`）** | `Core_Models.swift`、`Core_UsageArchive.swift` | 引入 `AgentSource`、`SessionSummaryDigest`、`WorkspaceGitOutcome`；归档升级至 `schemaVersion = 3` 分源无损结构 |
-| **纯 Foundation 核心（`AGYCore`）** | `Core_UIState.swift`、`Core_UsageState.swift` | 新增 `CostDrillDownState`（单点互斥展开、切 Tab 自动复位）与 `DataSourceSelectionState`（零阴影布尔值） |
-| **纯 Foundation 核心（`AGYCore`）** | `Core_Replay.swift` | 扩展 `ReplaySegment` 挂载脱敏 `ReplayStepDigest`（路径强制相对化、命令参数强制剥离） |
-| **纯 Foundation 核心（`AGYCore`）** | `Core_NativeScanner.swift`、`Core_ExternalParsers.swift`、`Core_CredentialLocator.swift`（新增） | 纯字节输入输出的多源 JSONL / Protobuf 计费、缓存断崖、时区切分与外部凭据定位编码逻辑（`import Foundation` only，同步注册进 `Package.swift` `sources:`） |
+| **纯 Foundation 核心（`KeelCore`）** | `Core_Models.swift`、`Core_UsageArchive.swift` | 引入 `AgentSource`、`SessionSummaryDigest`、`WorkspaceGitOutcome`；归档升级至 `schemaVersion = 3` 分源无损结构 |
+| **纯 Foundation 核心（`KeelCore`）** | `Core_UIState.swift`、`Core_UsageState.swift` | 新增 `CostDrillDownState`（单点互斥展开、切 Tab 自动复位）与 `DataSourceSelectionState`（零阴影布尔值） |
+| **纯 Foundation 核心（`KeelCore`）** | `Core_Replay.swift` | 扩展 `ReplaySegment` 挂载脱敏 `ReplayStepDigest`（路径强制相对化、命令参数强制剥离） |
+| **纯 Foundation 核心（`KeelCore`）** | `Core_NativeScanner.swift`、`Core_ExternalParsers.swift`、`Core_CredentialLocator.swift`（新增） | 纯字节输入输出的多源 JSONL / Protobuf 计费、缓存断崖、时区切分与外部凭据定位编码逻辑（`import Foundation` only，同步注册进 `Package.swift` `sources:`） |
 | **App I/O 外壳层** | `NativeUsageScanner.swift`、`GitOutcomeService.swift`（新增，同步加入 `Package.swift` `exclude:`）及 `QuotaService.swift` 扩展 | 封装 `mmap`、`sqlite3` C API、带超时的只读 `git log` 与按数据源隔离的多源 `QuotaService` 调度；退役 `UsageScriptClient.swift` 与 `Resources/analyze_usage.py` |
 | **视图与菜单层** | `Views_Menus.swift`、`Views_InstrumentCost.swift`、`Views_SessionReplay.swift`、`Views_Plan.swift`、`Localization.swift` | 落地数据源开关、账单点穿抽屉、黑匣子摘要槽、多源筛选条与 4 语言（简/繁/英/日）完整词条对齐 |
 

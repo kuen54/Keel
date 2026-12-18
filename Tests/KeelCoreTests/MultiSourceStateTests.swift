@@ -529,7 +529,7 @@ struct MultiSourceStateTests {
     func replayStorePruneDisabledSources() {
         let now = Date(timeIntervalSince1970: 1_780_000_000)
         let agyMission = ReplayMissionSummary(
-            id: "agy-1", title: "AGY Swarm", workspaceLabel: "AGYMonitor", topology: .swarm,
+            id: "agy-1", title: "AGY Swarm", workspaceLabel: "Keel", topology: .swarm,
             startedAt: 100, lastActiveAt: 200, durationSec: 100, trackCount: 2, stepCount: 20, isLive: false, source: .antigravity
         )
         let cdxMission = ReplayMissionSummary(

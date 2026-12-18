@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Property-based regression test suite for every historical Python & cross-language bug
-in AGYMonitor (v1.0.0 dfe6038 -> v2.0.4 5d4b208).
+in Keel (v1.0.0 dfe6038 -> v2.0.4 5d4b208).
 
 Uses a deterministic seeded PRNG, rich randomized & adversarial generators, automatic
 minimal-counterexample shrinking, and >= 200 trials per fast property (Python 3.9+ stdlib).
@@ -835,7 +835,7 @@ class TestHistoricalBugPropertiesPython(unittest.TestCase):
     def test_prop_bug009_workspace_map_envelope_and_uri_decoding(self) -> None:
         def gen(rng: random.Random) -> Tuple[str, str, bool]:
             cid = f"conv-{rng.randint(1000, 9999)}"
-            seg = rng.choice(["my project", "AGY Monitor", "test%20dir", "sub dir 42", "repo-alpha"])
+            seg = rng.choice(["my project", "Keel App", "test%20dir", "sub dir 42", "repo-alpha"])
             under_home = rng.random() < 0.5
             return (cid, seg, under_home)
 

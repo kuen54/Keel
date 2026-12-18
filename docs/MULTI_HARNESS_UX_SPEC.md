@@ -1,6 +1,6 @@
-# AGYMonitor Multi-Harness UX & Visual Architecture (`v3.4.0`)
+# Keel Multi-Harness UX & Visual Architecture (`v3.4.0`)
 
-This document records the shipped architectural and visual design decisions for **AGYMonitor v3.4.0** across Antigravity (`AGY`), OpenAI Codex (`agy2codex` `app-server` v2), and Claude Code.
+This document records the shipped architectural and visual design decisions for **Keel v3.4.0** across Antigravity (`AGY`), OpenAI Codex (`agy2codex` `app-server` v2), and Claude Code.
 
 ---
 
@@ -9,7 +9,7 @@ This document records the shipped architectural and visual design decisions for 
 1. **Craft & Theme Integrity**: Every glyph, swatch, focus indicator, and chart layer obeys the active Studio Theme preset (`Monolith`, `Google`, `Blueprint`, `Risograph`, `Amber`, `Racing`, `Volt` × Light / Dark / Notch). No macOS default focus rings bleed through custom chrome, no alien third hues break 2-ink palettes, and no redundant prefixes (`≈`) clutter narrow telemetry wings.
 2. **Glanceable & Zero Redundant Chrome**: As a menu bar / notch instrument, core status must be readable in under one second — flat stacked multi-source quotas on Plan, one unified `26pt` source filter strip on Cost / Tokens, and one unified `28pt` range + source toolbar on Time.
 3. **Tactile & Physical Honesty**: Hovering discrete daily data on smooth ridge plots snaps magnetically to exact daily data coordinates (`crosshair elevation === HUD readout === clicked drill-down day`), pairing silky transitions with crisp haptic detents.
-4. **Strict Read-Only Security Boundary**: AGYMonitor never executes shell commands on behalf of the user, never injects keystrokes into terminal panes, and never writes to `agy2codex` control sockets.
+4. **Strict Read-Only Security Boundary**: Keel never executes shell commands on behalf of the user, never injects keystrokes into terminal panes, and never writes to `agy2codex` control sockets.
 
 ---
 

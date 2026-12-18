@@ -203,7 +203,7 @@ struct UsageParserTests {
             "cache_cliff_cost": 3.42,
             "workspaces": [
                 ["name": "SmallRepo", "cost": 1.0, "tokens": 10_000, "sessions": 1],
-                ["name": "AGYMonitor", "cost": 28.5, "tokens": 200_000, "sessions": 6],
+                ["name": "Keel", "cost": 28.5, "tokens": 200_000, "sessions": 6],
                 ["name": "   ", "cost": 99.0, "tokens": 1_000, "sessions": 1], // blank name ignored
                 ["name": "~", "cost": 9.0, "tokens": 70_000, "sessions": 3],
                 ["name": "RepoC", "cost": 4.0, "tokens": 40_000, "sessions": 2],
@@ -219,7 +219,7 @@ struct UsageParserTests {
                     "cache_cliffs": 2,
                     "cache_cliff_cost": 1.10,
                     "workspaces": [
-                        ["name": "AGYMonitor", "cost": 15.0, "tokens": 100_000, "sessions": 3],
+                        ["name": "Keel", "cost": 15.0, "tokens": 100_000, "sessions": 3],
                         ["name": "~", "cost": 5.0, "tokens": 40_000, "sessions": 2],
                     ],
                     "models": ["carbon": ["input_tokens": 50_000, "output_tokens": 5_000, "cache_read": 100_000, "cache_write": 0, "messages": 5, "cost": 20.0]],
@@ -229,7 +229,7 @@ struct UsageParserTests {
                     "cache_cliffs": 5,
                     "cache_cliff_cost": 2.32,
                     "workspaces": [
-                        ["name": "AGYMonitor", "cost": 13.5, "tokens": 100_000, "sessions": 3],
+                        ["name": "Keel", "cost": 13.5, "tokens": 100_000, "sessions": 3],
                         ["name": "RepoC", "cost": 4.0, "tokens": 40_000, "sessions": 2],
                     ],
                     "models": ["carbon": ["input_tokens": 50_000, "output_tokens": 5_000, "cache_read": 100_000, "cache_write": 0, "messages": 5, "cost": 25.0]],
@@ -244,18 +244,18 @@ struct UsageParserTests {
         #expect(period.cacheCliffs == 7)
         #expect(abs(period.cacheCliffCost - 3.42) < 1e-6)
         #expect(period.workspaces.count == 5)
-        #expect(period.workspaces.map(\.name) == ["AGYMonitor", "~", "RepoC", "RepoD", "SmallRepo"])
+        #expect(period.workspaces.map(\.name) == ["Keel", "~", "RepoC", "RepoD", "SmallRepo"])
 
         let days = try #require(UsageParser.parseDailyBreakdown(dict, yearMonth: "2026-12"))
         #expect(days.count == 2)
         #expect(days[0].cacheCliffs == 2)
         #expect(abs(days[0].cacheCliffCost - 1.10) < 1e-6)
-        #expect(days[0].workspaces.first?.name == "AGYMonitor")
+        #expect(days[0].workspaces.first?.name == "Keel")
 
         let merged = UsageParser.mergeDailyUsages(days)
         #expect(merged.cacheCliffs == 7)
         #expect(abs(merged.cacheCliffCost - 3.42) < 1e-6)
-        #expect(merged.workspaces.map(\.name) == ["AGYMonitor", "~", "RepoC"])
+        #expect(merged.workspaces.map(\.name) == ["Keel", "~", "RepoC"])
         #expect(abs(merged.workspaces[0].cost - 28.5) < 1e-6)
         #expect(merged.workspaces[0].tokens == 200_000)
         #expect(merged.workspaces[0].sessions == 6)

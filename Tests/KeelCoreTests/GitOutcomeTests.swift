@@ -395,15 +395,15 @@ struct GitOutcomeTests {
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice///", homeDir: "/Users/alice/") == "~")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("~", homeDir: home) == "~")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("~/", homeDir: home) == "~")
-        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/AGYMonitor", homeDir: home) == "AGYMonitor")
-        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/AGYMonitor/", homeDir: home) == "AGYMonitor")
-        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("~/Developer/AGYMonitor///", homeDir: home) == "AGYMonitor")
+        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/Keel", homeDir: home) == "Keel")
+        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice/Developer/Keel/", homeDir: home) == "Keel")
+        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("~/Developer/Keel///", homeDir: home) == "Keel")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/opt/repos/widget", homeDir: home) == "widget")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice2", homeDir: home) == "alice2")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice2/proj", homeDir: home) == "proj")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/", homeDir: home) == "/")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("///", homeDir: home) == "/")
-        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("AGYMonitor", homeDir: home) == "AGYMonitor")
+        #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("Keel", homeDir: home) == "Keel")
         #expect(GitOutcomeLogic.resolveWorkspaceDisplayName("/Users/alice/   /", homeDir: home) == "~/   ")
     }
 
@@ -420,8 +420,8 @@ struct GitOutcomeTests {
         #expect(
             GitOutcomeLogic.resolveGitDirPath(
                 dotGitPath: "/tmp/wt/.git",
-                dotGitFileContents: "gitdir: /Users/alice/Developer/AGYMonitor/.git/worktrees/git-outcome\n"
-            ) == "/Users/alice/Developer/AGYMonitor/.git/worktrees/git-outcome"
+                dotGitFileContents: "gitdir: /Users/alice/Developer/Keel/.git/worktrees/git-outcome\n"
+            ) == "/Users/alice/Developer/Keel/.git/worktrees/git-outcome"
         )
         #expect(
             GitOutcomeLogic.resolveGitDirPath(
@@ -535,11 +535,11 @@ struct GitOutcomeTests {
 
     @Test("WorkspaceGitOutcome clamps negative counts and derives status properties")
     func workspaceGitOutcomeProperties() {
-        let active = WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: 3, insertions: 10, deletions: 2)
+        let active = WorkspaceGitOutcome(workspaceName: "Keel", status: .gitRepo, commitCount: 3, insertions: 10, deletions: 2)
         #expect(active.isGitRepo)
         #expect(active.hasCommits)
 
-        let zeroDirty = WorkspaceGitOutcome(workspaceName: "AGYMonitor", status: .gitRepo, commitCount: -1, insertions: -5, deletions: -2, hasUncommittedChanges: true)
+        let zeroDirty = WorkspaceGitOutcome(workspaceName: "Keel", status: .gitRepo, commitCount: -1, insertions: -5, deletions: -2, hasUncommittedChanges: true)
         #expect(zeroDirty.isGitRepo)
         #expect(!zeroDirty.hasCommits)
         #expect(zeroDirty.commitCount == 0)

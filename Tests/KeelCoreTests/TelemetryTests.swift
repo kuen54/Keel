@@ -114,7 +114,7 @@ struct TelemetryTests {
         )
         let done = NotchWingSessionSnapshot(
             sessionId: "s-done",
-            workspace: "AGYMonitor",
+            workspace: "Keel",
             surface: "ide",
             isWaiting: false,
             needsConfirm: false,
@@ -134,7 +134,7 @@ struct TelemetryTests {
         // Fresh done triggers 5s auto-retract while dismissed waiting stays quiet
         let e3 = NotchLiveWingMachine.reduce(&state, event: .sessionsUpdated([done, waiting], now: t0.addingTimeInterval(1)))
         #expect(e3 == [.scheduleDoneRetract(after: 5.0)])
-        #expect(state.activeWing == .done(sessionId: "s-done", workspace: "AGYMonitor", surface: "ide"))
+        #expect(state.activeWing == .done(sessionId: "s-done", workspace: "Keel", surface: "ide"))
 
         // Early tick before 5s does not retract
         let eEarly = NotchLiveWingMachine.reduce(&state, event: .doneTimerFired(now: t0.addingTimeInterval(4)))
@@ -176,7 +176,7 @@ struct TelemetryTests {
 
         let doneSnap = NotchWingSessionSnapshot(
             sessionId: "s-1",
-            workspace: "AGYMonitor",
+            workspace: "Keel",
             surface: "cli",
             isWaiting: false,
             needsConfirm: false,
@@ -186,12 +186,12 @@ struct TelemetryTests {
         // Show .done wing for s-1
         let eShow = NotchLiveWingMachine.reduce(&state, event: .sessionsUpdated([doneSnap], now: t0))
         #expect(eShow == [.scheduleDoneRetract(after: 5.0)])
-        #expect(state.activeWing == .done(sessionId: "s-1", workspace: "AGYMonitor", surface: "cli"))
+        #expect(state.activeWing == .done(sessionId: "s-1", workspace: "Keel", surface: "cli"))
 
         // Dismissing an unrelated ID is a no-op and does NOT poison dismissedWaitingIds
         let eOther = NotchLiveWingMachine.reduce(&state, event: .dismissed(sessionId: "unrelated"))
         #expect(eOther == [])
-        #expect(state.activeWing == .done(sessionId: "s-1", workspace: "AGYMonitor", surface: "cli"))
+        #expect(state.activeWing == .done(sessionId: "s-1", workspace: "Keel", surface: "cli"))
         #expect(state.dismissedWaitingIds.isEmpty)
 
         // Tapping/dismissing .done wing clears activeWing + cancels retract, NEVER inserts into dismissedWaitingIds
@@ -204,7 +204,7 @@ struct TelemetryTests {
         // Immediately afterwards, s-1 enters .waiting -> MUST appear without being suppressed!
         let waitingSnap = NotchWingSessionSnapshot(
             sessionId: "s-1",
-            workspace: "AGYMonitor",
+            workspace: "Keel",
             surface: "cli",
             isWaiting: true,
             needsConfirm: true,
@@ -212,7 +212,7 @@ struct TelemetryTests {
         )
         let eWait = NotchLiveWingMachine.reduce(&state, event: .sessionsUpdated([waitingSnap], now: t0.addingTimeInterval(1)))
         #expect(eWait == [])
-        #expect(state.activeWing == .waiting(sessionId: "s-1", workspace: "AGYMonitor", surface: "cli", needsConfirm: true))
+        #expect(state.activeWing == .waiting(sessionId: "s-1", workspace: "Keel", surface: "cli", needsConfirm: true))
 
         // Dismissing active .waiting wing DOES insert into dismissedWaitingIds
         let eDismissWait = NotchLiveWingMachine.reduce(&state, event: .dismissed(sessionId: "s-1"))
