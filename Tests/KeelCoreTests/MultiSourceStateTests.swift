@@ -1171,7 +1171,8 @@ struct MultiSourceStateTests {
     func flatCodexRows() {
         let now = Date(timeIntervalSince1970: 1_800_500_000)
         let reset = now.addingTimeInterval(300)
-        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument, expanded: Bool = false) -> PlanDetailLayoutBucket {
+        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument,
+                    expanded: Bool = false, single: Bool = false) -> PlanDetailLayoutBucket {
             let windows = (0...count).map { index in
                 CodexQuotaUsage.Window(limitId: index == 0 ? "codex" : "other-\(index)", slot: 0,
                     displayName: "test", isMain: index == 0, usedPercent: 20,
@@ -1184,32 +1185,35 @@ struct MultiSourceStateTests {
                 phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
                 burnProjector: QuotaBurnProjector(), now: date)
             return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode,
-                                                         isOverflowExpanded: expanded)
+                                                         isOverflowExpanded: expanded, isSingleSource: single)
         }
         #expect(layout(2, at: now) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 1, extrasMask: 1))
         #expect(layout(2, at: reset) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 1, extrasMask: 9))
         #expect(layout(0, at: reset).detailPhase != 0)
         #expect(layout(20, at: now).vernierRows == 3)
         #expect(layout(20, at: now, mode: .classic).vernierRows == 4)
-        var buckets = Set<PlanDetailLayoutBucket>()
-        for count in [0, 6, 8, 9, 21] {
-            let date = count == 0 ? reset : now
-            let index = max(0, count - 1)
-            let collapsed = layout(index, at: date, mode: .pila)
-            let expanded = layout(index, at: date, mode: .pila, expanded: true)
-            #expect(collapsed.dialRows == 0)
-            #expect(collapsed.vernierRows == min(count, 6))
-            #expect(collapsed.extrasMask & 1 == 1)
-            #expect((collapsed.extrasMask & (1 << 5) != 0) == (count > 6))
-            #expect(collapsed.extrasMask & (1 << 6) == 0)
-            #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
-            #expect((expanded != collapsed) == (count > 6))
-            #expect(expanded.vernierRows == collapsed.vernierRows)
-            #expect(expanded.extrasMask & ~(1 << 6) == collapsed.extrasMask)
-            buckets.insert(collapsed)
-            buckets.insert(expanded)
+        for single in [false, true] {
+            var buckets = Set<PlanDetailLayoutBucket>()
+            for count in [0, 1, 2, 3, 4, 5, 6, 8, 9, 21] {
+                let date = count == 0 ? reset : now
+                let index = max(0, count - 1)
+                let collapsed = layout(index, at: date, mode: .pila, single: single)
+                let expanded = layout(index, at: date, mode: .pila, expanded: true, single: single)
+                #expect(collapsed.dialRows == (count == 0 ? 0 : single && (3...4).contains(count) ? 2 : 1))
+                #expect(collapsed.vernierRows == (single && count <= 4 ? 0 : min(4, max(0, count - 2))))
+                #expect(collapsed.extrasMask & 1 == 1)
+                #expect((collapsed.extrasMask & (1 << 5) != 0) == (count > 6))
+                #expect(collapsed.extrasMask & (1 << 6) == 0)
+                #expect(collapsed.extrasMask >> 7 == max(0, count - 6))
+                #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
+                #expect(expanded.dialRows == collapsed.dialRows && expanded.vernierRows == collapsed.vernierRows)
+                #expect(expanded.extrasMask & ~(1 << 6) == collapsed.extrasMask)
+                buckets.insert(collapsed)
+                buckets.insert(expanded)
+            }
+            #expect(buckets.count == (single ? 11 : 12))
         }
-        #expect(buckets.count == 8)
+        #expect(layout(100, at: now, mode: .pila).extrasMask >> 7 == 31)
         #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
     }
 

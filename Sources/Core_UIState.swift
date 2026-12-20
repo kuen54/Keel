@@ -267,22 +267,28 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
                         sectionHeaderPt: 34, parentRowPt: 42, compactChildRowPt: 32,
                         tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
         case .pila:
-            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: 172, sectionHeaderPt: 18,
+            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: PilaLiveGeometry.topologyTopDeckPt, sectionHeaderPt: 18,
                         parentRowPt: PilaLiveGeometry.contentHeight + 2 * PilaLiveGeometry.parentInset,
-                        compactChildRowPt: 46, tallChildRowPt: 58, moreRowPt: 32, detailDrawerPt: 104)
+                        compactChildRowPt: 34, tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
         }
     }
 }
 
 /// The strip includes its top inset. In the deck one gap separates the strip
-/// from Path, and one precedes each section, card and navigation hint.
+/// from the overview, and one precedes each section, card and navigation hint.
 /// Child rows share a single padded lower pane, including any open detail.
 enum PilaLiveGeometry {
     static let metrics = LiveLayoutHeightMetrics.forVisualMode(.pila)
     static let spacing = 8.0, hintHeight = 18.0
-    static let contentHeight = 38.0, parentInset = 12.0
-    static let tagSpacing = 4.0, tagHeight = 24.0
+    static let contentHeight = 34.0, parentInset = 10.0
+    static let tagSpacing = 4.0, tagHeight = 18.0
     static let secondaryInset = 8.0, relayInset = 6.0
+
+    static let compactTopDeckPt = 86.0, topologyTopDeckPt = 118.0
+
+    static func topDeckHeight(hasTopology: Bool) -> Double {
+        hasTopology ? topologyTopDeckPt : compactTopDeckPt
+    }
 
     static func hasTags(_ group: LiveRootGroupProjection, hasContext: Bool) -> Bool {
         let s = group.session
@@ -332,7 +338,7 @@ extension DelegationItem {
     }
 
     func pilaDetailHeight(codexAvailable: Bool) -> Double {
-        // Header, STATE/ROUND, controls and insets form the minimum 104pt drawer.
+        // Header, STATE/ROUND, controls and insets form the minimum 96pt drawer.
         var height = PilaLiveGeometry.metrics.detailDrawerPt
         if !pilaModelLabel.isEmpty { height += 17 }
         if workDir != nil { height += 17 }

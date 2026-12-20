@@ -109,4 +109,136 @@ struct PilaPlanSourceInput {
     let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
     let topologyDriver: ActiveTopologyDriver
     let actions: PilaPlanSourceActions
+    var isSingleSource: Bool = false
+}
+
+// MARK: - Value snapshots and shell-owned routes
+
+/// Revisions identify the data and action epoch rendered on screen. Hover and
+/// countdown ticks are deliberately local to the components that display them.
+struct PilaRenderContext: Equatable {
+    let revision: UInt64
+    let effectiveUsageSources: Set<AgentSource>
+    let usageFilter: UsageSourceFilter
+    let deviceScopeRevision: UInt64
+    let theme: AGYTheme.CacheKey
+    let language: AppLanguage
+}
+
+struct PilaUsageRenderSnapshot: Equatable {
+    let context: PilaRenderContext
+    let metric: DisplayTab
+    let usage: PeriodUsage
+    let bundle: CurrentMonthBundle?
+    let daily: [DailyUsage]?
+    let selectedScope: UsagePeriodScope?
+    let year, month: Int
+    let todayKey: String
+    let sourceBreakdown: UsageSourceBreakdown?
+    let splitSummary: UsageSourceSplitSummary?
+    let dailyModelSources: [String: [String: Set<AgentSource>]]
+    let gitOutcomes: [String: WorkspaceGitOutcome]
+    let drillDownPhase: CostDrillDownPhase
+    let focusedModel: ModelFocusTarget?
+    let showSourceBadge: Bool
+    let canToggleDay, canToggleWorkspace, canCollapseDrillDown, canOpenReplay: Bool
+}
+
+struct PilaTimeRenderSnapshot: Equatable {
+    let context: PilaRenderContext
+    let timeRange: TimeRange
+    let viewingYear, viewingMonth: Int
+    let todayKey: String
+    let timeData: TimeData?
+    let weekChartData: WeekTimeChartData?
+    let weekGrid: PilaTimeWeekGridLayout?
+    let monthGrid: PilaTimeMonthGridLayout?
+    let yearSecondsByDay: [String: Int]?
+    let yearGrid: PilaTimeYearGridLayout?
+    let selection: PilaTimeSelection?
+    let canDecrementRange, canIncrementRange: Bool
+    let isLoading, loadFailed: Bool
+}
+
+struct PilaLiveRenderSnapshot: Equatable {
+    let context: PilaRenderContext
+    let projection: LiveProjection
+    let topology: PilaTopologyStripLayout
+    let titlesByKey, instructionsByKey: [SessionKey: String]
+    let contextSnapshotsByKey: [SessionKey: SessionContextSnapshot]
+    let sourceAuthEpoch: UInt64
+    let selectedRowKey: LiveRowKey?
+    let expandedParentKeys: Set<SessionKey>
+    let filter: SessionStatusFilter
+    let deckMode: SessionDeckMode
+    let expandedDetailKey: DelegationKey?
+    let expandedOrphanKey: SessionKey?
+    let showSourceBadges, codexAvailable: Bool
+
+    func fingerprint(for item: DelegationItem, copyAction: LiveCopyAction? = nil) -> DelegationActionFingerprint {
+        let command = copyAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) }
+        return .init(item: item, expectedCommand: command, sourceAuthEpoch: sourceAuthEpoch)
+    }
+}
+
+struct PilaPlanSourceRenderSnapshot: Equatable {
+    let context: PilaRenderContext
+    let source: AgentSource
+    let phase: QuotaPhase<OAuthUsage>
+    let summary: PlanSourceSummary
+    let isOverflowExpanded, isSingleSource: Bool
+    let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
+    let topologyDriver: ActiveTopologyDriver
+}
+
+// Keep each router alive for the shell's lifetime. Resolve actions on dispatch
+// so an unchanged value snapshot cannot freeze an old binding or callback.
+@MainActor final class PilaUsageRouter {
+    var actions: PilaUsageActions
+    var onSelectScope: (UsagePeriodScope) -> Void
+    var onFocus: (ModelFocusTarget?) -> Void
+
+    init(actions: PilaUsageActions, onSelectScope: @escaping (UsagePeriodScope) -> Void,
+         onFocus: @escaping (ModelFocusTarget?) -> Void) {
+        self.actions = actions
+        self.onSelectScope = onSelectScope
+        self.onFocus = onFocus
+    }
+}
+
+@MainActor final class PilaTimeRouter {
+    var actions: PilaTimeActions
+    var onSelectMonth: (Int) -> Void
+
+    init(actions: PilaTimeActions, onSelectMonth: @escaping (Int) -> Void) {
+        self.actions = actions
+        self.onSelectMonth = onSelectMonth
+    }
+}
+
+@MainActor final class PilaLiveRouter {
+    var actions: PilaLiveDeckActions
+    init(actions: PilaLiveDeckActions) { self.actions = actions }
+}
+
+@MainActor final class PilaPlanSourceRouter {
+    var actions: PilaPlanSourceActions
+    init(actions: PilaPlanSourceActions) { self.actions = actions }
+}
+
+@MainActor final class PilaLiveTPSChannel: ObservableObject {
+    @Published private(set) var snapshot: LiveTPSSnapshot
+    private(set) var isFilteredScope: Bool
+
+    init(snapshot: LiveTPSSnapshot = .idle, isFilteredScope: Bool = false) {
+        self.snapshot = snapshot
+        self.isFilteredScope = isFilteredScope
+    }
+
+    func update(_ next: LiveTPSSnapshot, isFilteredScope: Bool) {
+        guard snapshot != next || self.isFilteredScope != isFilteredScope else { return }
+        // A scope-only change still needs to refresh the strip. Publish once.
+        self.isFilteredScope = isFilteredScope
+        snapshot = next
+    }
 }

@@ -212,17 +212,7 @@ public struct PilaBarcodeBar: Hashable, Sendable {
 public enum PilaBarcodeLayout {
     public static func build(slots: [PilaCalendarBarInput], availableWidth: Double) -> [PilaBarcodeBar] {
         guard availableWidth.isFinite, availableWidth > 0 else { return [] }
-        var days = slots.sorted { $0.dayOfMonth < $1.dayOfMonth }
-        // Complete internal gaps for sparse inputs. Preserve explicit shorter periods.
-        if let first = days.first, let last = days.last, first.dayOfMonth >= 1, last.dayOfMonth <= 31,
-           last.dayOfMonth - first.dayOfMonth + 1 > days.count,
-           let date = AppDate.parseDayKeyComponents(first.dayKey, minYear: 1, maxYear: 9999) {
-            let supplied = Dictionary(days.map { ($0.dayOfMonth, $0) }, uniquingKeysWith: { a, _ in a })
-            days = (first.dayOfMonth...last.dayOfMonth).map { day in
-                supplied[day] ?? .init(dayKey: AppDate.formatDayKey(year: date.year, month: date.month, day: day),
-                                       dayOfMonth: day, value: 0, isMissing: true)
-            }
-        }
+        let days = orderedSlots(slots, fillInternalDayGaps: true)
         let peak = days.map(\.measured).max() ?? 0
         let count = Double(days.count)
         guard count > 0, availableWidth / count * 0.25 > 0 else { return [] }
@@ -239,6 +229,22 @@ public enum PilaBarcodeLayout {
                                   normalizedValue: value, alpha: alpha, isMissing: day.isMissing,
                                   isFuture: day.isFuture, isToday: day.isToday, isPeak: peak > 0 && day.measured == peak)
         }
+    }
+
+    fileprivate static func orderedSlots(_ slots: [PilaCalendarBarInput], fillInternalDayGaps: Bool) -> [PilaCalendarBarInput] {
+        var days = slots.sorted { $0.dayOfMonth < $1.dayOfMonth }
+        // Complete internal gaps for sparse inputs. Preserve explicit shorter periods.
+        if fillInternalDayGaps, let first = days.first, let last = days.last, first.dayOfMonth >= 1, last.dayOfMonth <= 31,
+           last.dayOfMonth - first.dayOfMonth + 1 > days.count,
+           let date = AppDate.parseDayKeyComponents(first.dayKey, minYear: 1, maxYear: 9999),
+           days.allSatisfy({ $0.dayKey.prefix(7) == first.dayKey.prefix(7) }) {
+            let supplied = Dictionary(days.map { ($0.dayOfMonth, $0) }, uniquingKeysWith: { a, _ in a })
+            days = (first.dayOfMonth...last.dayOfMonth).map { day in
+                supplied[day] ?? .init(dayKey: AppDate.formatDayKey(year: date.year, month: date.month, day: day),
+                                       dayOfMonth: day, value: 0, isMissing: true)
+            }
+        }
+        return days
     }
 
     public static func hitTest(x: Double, bars: [PilaBarcodeBar]) -> PilaBarcodeBar? {
@@ -285,7 +291,17 @@ struct PilaTimeSelection: Equatable, Sendable {
 
     static func overlap(_ interval: ActiveInterval, hour: Int) -> Int {
         guard (0..<24).contains(hour) else { return 0 }
-        return max(0, min(interval.endSec, (hour + 1) * 3600) - max(interval.startSec, hour * 3600))
+        let start = max(interval.startSec, hour * 3600)
+        let end = min(interval.endSec, (hour + 1) * 3600)
+        return end > start ? end - start : 0
+    }
+
+    static func activeSeconds(in intervals: [ActiveInterval], hour: Int) -> Int {
+        intervals.reduce(0) { min(3600, $0 + overlap($1, hour: hour)) }
+    }
+
+    static func activeMinutes(_ seconds: Int) -> Int {
+        seconds > 0 ? min(60, max(1, Int((Double(seconds) / 60).rounded()))) : 0
     }
 
     static func interval(in intervals: [ActiveInterval], hour: Int? = nil) -> ActiveInterval? {
@@ -308,13 +324,22 @@ struct PilaTimeSelection: Equatable, Sendable {
         let interval: ActiveInterval?
         let seconds: Int
         let isPeak: Bool
-        var duration: String { seconds == 0 ? "0m" : TimeLogic.formatDurationShort(seconds) }
+        var hourMinutes: Int?
+        var duration: String {
+            if let hourMinutes { return "\(hourMinutes)m" }
+            return seconds == 0 ? "0m" : TimeLogic.formatDurationShort(seconds)
+        }
     }
 
     func readout(intervals: [ActiveInterval], dayTotal: Int, weekLongest: Int, peakHour: Bool) -> Readout {
         let interval = Self.interval(in: intervals, hour: hour)
-        let seconds = interval?.durationSeconds ?? (hour == nil ? dayTotal : 0)
-        let peak = interval != nil && seconds > 0 && (seconds == weekLongest || (hour != nil && peakHour))
+        if let hour {
+            let sum = Self.activeSeconds(in: intervals, hour: hour)
+            return Readout(interval: interval, seconds: sum, isPeak: sum > 0 && peakHour,
+                           hourMinutes: Self.activeMinutes(sum))
+        }
+        let seconds = interval?.durationSeconds ?? dayTotal
+        let peak = interval != nil && seconds > 0 && seconds == weekLongest
         return Readout(interval: interval, seconds: seconds, isPeak: peak)
     }
 }
@@ -620,5 +645,635 @@ public struct PilaMetaballGeometry: Hashable, Sendable {
         return Self(center1: point(-d / 2, 0), center2: point(d / 2, 0), r1: r1, r2: r2, distance: d,
                     halfNeck: neck, holeRadius1: r1 * hole, holeRadius2: r2 * hole,
                     upper: bridge(sign: -1), lower: bridge(sign: 1))
+    }
+}
+
+// MARK: - Stable artwork identities
+
+/// FNV-1a, with fixed little-endian words and length-prefixed UTF-8 strings.
+/// Computed once during layout. Never use Swift's per-process hashValue for artwork.
+public struct PilaGeometryDigest: Hashable, Sendable {
+    public private(set) var value: UInt64 = 0xcbf29ce484222325
+
+    public init() {}
+
+    private mutating func append(_ byte: UInt8) {
+        value = (value ^ UInt64(byte)) &* 0x100000001b3
+    }
+
+    public mutating func combine(_ word: UInt64) {
+        var little = word.littleEndian
+        withUnsafeBytes(of: &little) { bytes in
+            for byte in bytes { append(byte) }
+        }
+    }
+
+    public mutating func combine(_ number: Int) { combine(UInt64(bitPattern: Int64(number))) }
+    public mutating func combine(_ flag: Bool) { append(flag ? 1 : 0) }
+    public mutating func combine(_ number: Double) {
+        combine(number.isFinite && number != 0 ? number.bitPattern : UInt64(0))
+    }
+
+    public mutating func combine(_ text: String) {
+        combine(text.utf8.count)
+        for byte in text.utf8 { append(byte) }
+    }
+}
+
+extension Point2D: Hashable {
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(x)
+        hasher.combine(y)
+    }
+}
+
+extension ActiveInterval: Hashable {
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(startSec)
+        hasher.combine(endSec)
+        hasher.combine(model)
+    }
+}
+
+// MARK: - Open quota dial
+
+public struct PilaRingDot: Hashable, Sendable {
+    public let index: Int
+    public let xNorm, yNorm, fillFraction: Double
+}
+
+public struct PilaDotRingDialLayout: Hashable, Sendable {
+    public static let dotCount = 40
+    public static let startAngleDeg = 130.0
+    public static let sweepAngleDeg = 280.0
+
+    public let dots: [PilaRingDot]
+    public let remainingFraction: Double
+    public let expectedRemainingFraction, paceDelta, earlyDepletionSeconds: Double?
+    public let expectedMarkerPoint: Point2D?
+    public let geometryDigest: UInt64
+
+    public static func build(remainingFraction: Double, expectedRemainingFraction: Double? = nil,
+                             secondsToReset: Double? = nil, secondsToExhaustion: Double? = nil) -> Self {
+        func point(_ fraction: Double, radius: Double) -> Point2D {
+            let angle = (startAngleDeg + sweepAngleDeg * fraction) * .pi / 180
+            return Point2D(x: 0.5 + radius * cos(angle), y: 0.5 + radius * sin(angle))
+        }
+        let remaining = remainingFraction.isFinite ? min(1, max(0, remainingFraction)) : 0
+        let expected = expectedRemainingFraction.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
+        let scaled = remaining * Double(dotCount)
+        let dots = (0..<dotCount).map { index in
+            let p = point(Double(index) / Double(dotCount - 1), radius: 0.39)
+            return PilaRingDot(index: index, xNorm: p.x, yNorm: p.y, fillFraction: min(1, max(0, scaled - Double(index))))
+        }
+        var early: Double?
+        if let reset = secondsToReset, let eta = secondsToExhaustion,
+           reset.isFinite, eta.isFinite, eta > 0, eta < reset {
+            early = reset - eta
+        }
+        var digest = PilaGeometryDigest()
+        digest.combine(remaining)
+        digest.combine(expected ?? -1)
+        // Countdown text lives outside the bitmap. Only the risk transition affects ink.
+        digest.combine(early != nil)
+        return Self(dots: dots, remainingFraction: remaining, expectedRemainingFraction: expected,
+                    paceDelta: expected.map { remaining - $0 }, earlyDepletionSeconds: early,
+                    expectedMarkerPoint: expected.map { point($0, radius: 0.465) }, geometryDigest: digest.value)
+    }
+}
+
+// MARK: - Fixed-scale calendar columns
+
+public enum PilaDailyColumnState: String, Hashable, Sendable { case value, zero, missing, future }
+
+public struct PilaDailyColumn: Hashable, Sendable {
+    public let dayKey: String
+    public let dayOfMonth: Int
+    public let x, width, heightFraction, focusedHeightFraction, hitMinX, hitMaxX: Double
+    public let state: PilaDailyColumnState
+    public let isPeak, isToday: Bool
+    public let value, focusedValue: Double
+}
+
+public struct PilaDailyColumnLayout: Hashable, Sendable {
+    public let columns: [PilaDailyColumn]
+    public let availableWidth, maxValue, activeAverageValue, activeAverageFraction: Double
+    public let peakColumn: PilaDailyColumn?
+    public let hasFocusedOverlay: Bool
+    public let geometryDigest: UInt64
+    private let indexByKey: [String: Int]
+
+    public func column(dayKey: String) -> PilaDailyColumn? {
+        indexByKey[dayKey].map { columns[$0] }
+    }
+
+    public func hitTest(x: Double) -> PilaDailyColumn? {
+        guard x.isFinite, x >= 0, x <= availableWidth, !columns.isEmpty else { return nil }
+        if x == availableWidth { return columns.last }
+        let slotWidth = availableWidth / Double(columns.count)
+        var i = min(columns.count - 1, Int(floor(x / slotWidth)))
+        // Division may round across an edge by one ULP. Respect the published half-open bounds.
+        if x < columns[i].hitMinX { i -= 1 }
+        else if x >= columns[i].hitMaxX { i += 1 }
+        return columns[i]
+    }
+
+    /// Positional focus follows the original input, before sorting or filling calendar gaps.
+    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
+                             focusedValues: [Double]? = nil, fillInternalDayGaps: Bool = true) -> Self {
+        let lookup = focusedValues.map {
+            Dictionary(zip(slots.map(\.dayKey), $0), uniquingKeysWith: { first, _ in first })
+        }
+        return build(slots: slots, availableWidth: availableWidth, focusedValuesByDayKey: lookup,
+                     fillInternalDayGaps: fillInternalDayGaps)
+    }
+
+    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
+                             focusedValuesByDayKey focus: [String: Double]?, fillInternalDayGaps: Bool = true) -> Self {
+        let width = availableWidth.isFinite ? max(0, availableWidth) : 0
+        let days = PilaBarcodeLayout.orderedSlots(slots, fillInternalDayGaps: fillInternalDayGaps)
+        let pitch = width / Double(max(1, days.count))
+        var digest = PilaGeometryDigest()
+        digest.combine(width)
+        digest.combine(focus != nil)
+        guard !days.isEmpty, pitch * 0.25 > 0 else {
+            return Self(columns: [], availableWidth: width, maxValue: 0, activeAverageValue: 0,
+                        activeAverageFraction: 0, peakColumn: nil, hasFocusedOverlay: focus != nil,
+                        geometryDigest: digest.value, indexByKey: [:])
+        }
+        let peak = days.map(\.measured).max() ?? 0
+        let barWidth = min(14, pitch * 0.68)
+        var active = 0, mean = 0.0
+        var lookup = [String: Int]()
+        let columns = days.enumerated().map { i, day -> PilaDailyColumn in
+            let value = day.measured
+            let raw = focus?[day.dayKey] ?? 0
+            let focused = raw.isFinite ? min(value, max(0, raw)) : 0
+            let state: PilaDailyColumnState = day.isFuture ? .future : day.isMissing ? .missing : value > 0 ? .value : .zero
+            if value > 0 {
+                active += 1
+                mean += (value - mean) / Double(active)
+            }
+            let lo = Double(i) * pitch
+            let hi = i == days.count - 1 ? width : Double(i + 1) * pitch
+            lookup[day.dayKey] = i
+            digest.combine(day.dayKey)
+            digest.combine(day.dayOfMonth)
+            digest.combine(state.rawValue)
+            digest.combine(value)
+            digest.combine(focused)
+            digest.combine(day.isToday)
+            return .init(dayKey: day.dayKey, dayOfMonth: day.dayOfMonth, x: lo + (hi - lo - barWidth) / 2,
+                         width: barWidth, heightFraction: peak > 0 ? value / peak : 0,
+                         focusedHeightFraction: peak > 0 ? focused / peak : 0, hitMinX: lo, hitMaxX: hi,
+                         state: state, isPeak: peak > 0 && value == peak, isToday: day.isToday,
+                         value: value, focusedValue: focused)
+        }
+        return Self(columns: columns, availableWidth: width, maxValue: peak, activeAverageValue: mean,
+                    activeAverageFraction: peak > 0 ? mean / peak : 0, peakColumn: columns.first(where: \.isPeak),
+                    hasFocusedOverlay: focus != nil, geometryDigest: digest.value, indexByKey: lookup)
+    }
+
+    public static func buildYearMonths(year: Int, monthlyValues: [Double], availableWidth: Double,
+                                       currentMonth: Int? = nil) -> Self {
+        let slots = (1...12).map { month in
+            PilaCalendarBarInput(dayKey: AppDate.formatDayKey(year: year, month: month, day: 1),
+                dayOfMonth: month, value: month <= monthlyValues.count ? monthlyValues[month - 1] : 0,
+                isMissing: month > monthlyValues.count, isFuture: month > (currentMonth ?? 12), isToday: month == currentMonth)
+        }
+        return build(slots: slots, availableWidth: availableWidth, fillInternalDayGaps: false)
+    }
+}
+
+// MARK: - Token area matrix
+
+public struct PilaTokenMatrixCell: Hashable, Sendable {
+    public let rowIndex, colIndex: Int
+    public let modelId: String
+    public let channel: TokenChannel
+    public let value: Int
+    public let radiusNorm, shareOfRow, shareOfColumn, shareOfTotal: Double
+    public let isTinyNonZero, isZero: Bool
+}
+
+public struct PilaTokenMatrixRow: Hashable, Sendable {
+    public let index: Int
+    public let id, label, shortCode: String
+    public let focusTarget: ModelFocusTarget
+    public let totalTokens: Int
+    public let shareOfTotal: Double
+    public let cells: [PilaTokenMatrixCell]
+}
+
+public struct PilaTokenMatrixColumn: Hashable, Sendable {
+    public let index: Int
+    public let channel: TokenChannel
+    public let totalTokens: Int
+    public let shareOfTotal: Double
+}
+
+public struct PilaTokenMatrixLayout: Hashable, Sendable {
+    public static let tinyNonZeroRadiusThreshold = 0.14
+    public let rows: [PilaTokenMatrixRow]
+    public let columns: [PilaTokenMatrixColumn]
+    public let totalTokens, maxCellValue: Int
+    public let inputCacheHitPercent: Double?
+    public let geometryDigest: UInt64
+
+    public func cell(row: Int, col: Int) -> PilaTokenMatrixCell? {
+        guard rows.indices.contains(row), columns.indices.contains(col) else { return nil }
+        return rows[row].cells[col]
+    }
+
+    public static func build(models: [ModelUsage]) -> Self {
+        let entries = InstrumentMath.tokenFlowDisplayEntries(models: models, maxModels: 6)
+        let channels = TokenChannel.allCases
+        let counts = entries.map { entry in
+            channels.map { channel -> Int in
+                switch channel {
+                case .cacheRead: return max(0, entry.usage.cacheRead)
+                case .input: return max(0, entry.usage.inputTokens)
+                case .output: return max(0, entry.usage.outputTokens)
+                case .cacheWrite: return max(0, entry.usage.cacheWrite)
+                }
+            }
+        }
+        let peak = counts.joined().max() ?? 0
+        let totals = channels.indices.map { col in counts.reduce(0) { $0 + $1[col] } }
+        let total = totals.reduce(0, +)
+        func share(_ count: Int, _ denominator: Int) -> Double {
+            denominator > 0 ? Double(count) / Double(denominator) : 0
+        }
+        let columns = channels.enumerated().map { col, channel in
+            PilaTokenMatrixColumn(index: col, channel: channel, totalTokens: totals[col], shareOfTotal: share(totals[col], total))
+        }
+        var digest = PilaGeometryDigest()
+        let rows = entries.enumerated().map { row, entry -> PilaTokenMatrixRow in
+            let sum = counts[row].reduce(0, +)
+            let id = entry.usage.id
+            digest.combine(id)
+            let cells = channels.enumerated().map { col, channel -> PilaTokenMatrixCell in
+                let value = counts[row][col]
+                digest.combine(value)
+                let radius = sqrt(share(value, peak))
+                return .init(rowIndex: row, colIndex: col, modelId: id, channel: channel, value: value,
+                             radiusNorm: radius, shareOfRow: share(value, sum), shareOfColumn: share(value, totals[col]),
+                             shareOfTotal: share(value, total), isTinyNonZero: value > 0 && radius < tinyNonZeroRadiusThreshold,
+                             isZero: value == 0)
+            }
+            return .init(index: row, id: id, label: entry.usage.name, shortCode: entry.focusTarget.shortCode,
+                         focusTarget: entry.focusTarget, totalTokens: sum, shareOfTotal: share(sum, total), cells: cells)
+        }
+        let hit = UsageTelemetryLogic.cacheHitPercent(input: totals[TokenChannel.input.rawValue],
+                                                       cacheRead: totals[TokenChannel.cacheRead.rawValue])
+        return Self(rows: rows, columns: columns, totalTokens: total, maxCellValue: peak,
+                    inputCacheHitPercent: hit, geometryDigest: digest.value)
+    }
+}
+
+// MARK: - Independent throughput and session topology
+
+public struct PilaThroughputBar: Hashable, Sendable {
+    public let index: Int
+    public let tps, heightFraction: Double
+    public let isFrontier: Bool
+}
+
+public struct PilaThroughputBarsLayout: Hashable, Sendable {
+    public let bars: [PilaThroughputBar]
+    public let capacity: Int
+    public let currentTPS, peakTPS, maxBarTPS: Double
+    public let frontierIndex: Int?
+    public let isWorking, isPrefillThinking, isObserved, isFilteredScope: Bool
+    public let geometryDigest: UInt64
+
+    public static func build(snapshot: LiveTPSSnapshot, isFilteredScope: Bool = false, capacity: Int = 20) -> Self {
+        func rate(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
+        let limit = min(20, max(1, capacity))
+        let current = rate(snapshot.currentTPS)
+        let generating = snapshot.isWorking && !snapshot.isPrefillThinking && current > 0
+        let samples = snapshot.sparkline.suffix(limit).map { generating ? rate($0) : 0 }
+        let peak = samples.max() ?? 0
+        let frontier = (samples.last ?? 0) > 0 ? samples.count - 1 : nil
+        var digest = PilaGeometryDigest()
+        digest.combine(limit)
+        let bars = samples.enumerated().map { index, tps in
+            digest.combine(tps)
+            return PilaThroughputBar(index: index, tps: tps, heightFraction: peak > 0 ? tps / peak : 0,
+                                     isFrontier: index == frontier)
+        }
+        return Self(bars: bars, capacity: limit, currentTPS: current, peakTPS: rate(snapshot.peakTPS),
+                    maxBarTPS: peak, frontierIndex: frontier, isWorking: snapshot.isWorking,
+                    isPrefillThinking: snapshot.isPrefillThinking, isObserved: peak > 0,
+                    isFilteredScope: isFilteredScope, geometryDigest: digest.value)
+    }
+}
+
+public struct PilaTopologyNode: Hashable, Sendable {
+    public let rowKey: LiveRowKey?
+    public let label: String
+    public let source: AgentSource
+    public let statusTone: PilaLiveStatusTone
+    public let isCrossSource: Bool
+    public let childSessionKey: SessionKey?
+    public let round: Int?
+}
+
+public struct PilaTopologyTrack: Hashable, Sendable {
+    public let id: SessionKey
+    public let rootRowKey: LiveRowKey?
+    public let rootLabel: String
+    public let rootSource: AgentSource
+    public let rootTone: PilaLiveStatusTone
+    public let branches: [PilaTopologyNode]
+    public let swarmWorkerCount: Int
+    public let isPassthroughCluster: Bool
+}
+
+public struct PilaTopologyStripLayout: Hashable, Sendable {
+    public let tracks: [PilaTopologyTrack]
+    public var shouldShowTopology: Bool { !tracks.isEmpty }
+    public let attentionCount, totalActiveRoots: Int
+    public let geometryDigest: UInt64
+
+    public static func build(projection: LiveProjection, titlesByKey: [SessionKey: String] = [:]) -> Self {
+        let titles = PilaLivePathInput(projection: projection, titlesByKey: titlesByKey)
+        var tracks = [PilaTopologyTrack]()
+        var digest = PilaGeometryDigest()
+
+        func appendTrack(_ session: SessionInfo, title: String, tone: PilaLiveStatusTone,
+                         items: [DelegationItem], relay: Bool) {
+            let workers = relay ? 0 : session.swarmWorkerCount
+            guard workers > 0 || !items.isEmpty else { return }
+            digest.combine(relay)
+            digest.combine(session.source.rawValue)
+            digest.combine(tone.rawValue)
+            digest.combine(workers)
+            digest.combine(items.count)
+            let branches = items.map { item in
+                let status = PilaLiveStatusTone.tone(item)
+                digest.combine(item.childSource.rawValue)
+                digest.combine(status.rawValue)
+                digest.combine(item.round)
+                return PilaTopologyNode(rowKey: .delegation(item.key), label: titles.delegationTitle(for: item),
+                                        source: item.childSource, statusTone: status,
+                                        isCrossSource: session.source != item.childSource,
+                                        childSessionKey: item.childSessionKey, round: item.round)
+            }
+            tracks.append(.init(id: session.sessionKey, rootRowKey: relay ? nil : .root(session.sessionKey),
+                                rootLabel: title, rootSource: session.source, rootTone: tone, branches: branches,
+                                swarmWorkerCount: workers, isPassthroughCluster: relay))
+        }
+
+        let groups = projection.attentionGroups + projection.workspaceSections.flatMap(\.groups)
+        for group in groups {
+            var items = group.allChildren
+            if let orphan = group.orphanDelegation, !items.contains(where: { $0.key == orphan.key }) {
+                items.append(orphan)
+            }
+            let state = group.originalParentState
+            let tone: PilaLiveStatusTone = state.hasError ? .error :
+                state.status == .waiting || state.isStalled ? .waiting :
+                state.status == .busy ? .running : group.isDoneUnseen ? .done : .idle
+            appendTrack(group.session, title: titles.title(for: group), tone: tone, items: items, relay: false)
+        }
+
+        // A filtered parent may have children in both attention and workspace sections.
+        // Preserve first appearance and never expose a clickable filtered root.
+        let relays = projection.attentionPassthroughRows + projection.workspaceSections.flatMap(\.passthroughRows)
+        let clusters = Dictionary(grouping: relays, by: \.parentSessionKey)
+        var visited = Set<SessionKey>()
+        for row in relays where visited.insert(row.parentSessionKey).inserted {
+            let items = clusters[row.parentSessionKey]?.map(\.item) ?? []
+            appendTrack(row.parentSession, title: row.viaSource.displayName, tone: .idle, items: items, relay: true)
+        }
+        return Self(tracks: tracks, attentionCount: projection.filterCounts.waiting,
+                    totalActiveRoots: projection.totalTopLevelCount, geometryDigest: digest.value)
+    }
+}
+
+public struct PilaLiveOverviewLayout: Hashable, Sendable {
+    public let throughput: PilaThroughputBarsLayout
+    public let topology: PilaTopologyStripLayout
+    public var geometryDigest: UInt64 {
+        var digest = PilaGeometryDigest()
+        digest.combine(throughput.geometryDigest)
+        digest.combine(topology.geometryDigest)
+        return digest.value
+    }
+
+    public init(throughput: PilaThroughputBarsLayout, topology: PilaTopologyStripLayout) {
+        self.throughput = throughput
+        self.topology = topology
+    }
+}
+
+// MARK: - Civil time grids
+
+public struct PilaDayTimelineSegment: Hashable, Sendable {
+    public let startMinute, endMinute, startFraction, endFraction: Double
+    public let interval: ActiveInterval
+}
+
+public struct PilaDayTimelineLayout: Hashable, Sendable {
+    public let dayKey: String
+    public let segments: [PilaDayTimelineSegment]
+    public let totalSeconds: Int
+    public let geometryDigest: UInt64
+
+    public static func build(dayKey: String, intervals: [ActiveInterval]) -> Self {
+        var digest = PilaGeometryDigest()
+        var total = 0
+        let segments = intervals.sorted { $0.startSec < $1.startSec }.compactMap { item -> PilaDayTimelineSegment? in
+            let start = max(0, item.startSec), end = min(86_400, item.endSec)
+            guard end > start else { return nil }
+            total += end - start
+            digest.combine(start)
+            digest.combine(end)
+            return .init(startMinute: Double(start) / 60, endMinute: Double(end) / 60,
+                         startFraction: Double(start) / 86_400, endFraction: Double(end) / 86_400,
+                         interval: .init(startSec: start, endSec: end, model: item.model))
+        }
+        return Self(dayKey: dayKey, segments: segments, totalSeconds: total, geometryDigest: digest.value)
+    }
+}
+
+public enum PilaTimeGridLayout {
+    static func index(_ coordinate: Double, count: Int) -> Int? {
+        guard count > 0, coordinate.isFinite, (0...1).contains(coordinate) else { return nil }
+        return min(count - 1, Int(coordinate * Double(count)))
+    }
+}
+
+public struct PilaTimeHourCell: Hashable, Sendable {
+    public let dayIndex, hour: Int
+    public let dayKey: String
+    public let hourActiveSeconds, hourActiveMinutes: Int
+    public let normalizedIntensity: Double
+    public let containingInterval: ActiveInterval?
+    public let isPeakHour, isToday: Bool
+}
+
+public struct PilaTimeWeekGridLayout: Hashable, Sendable {
+    public let dayKeys: [String]
+    public let dayTotals: [Int]
+    public let cells: [PilaTimeHourCell]
+    public let maxHourSeconds, weekLongestIntervalSeconds: Int
+    public let geometryDigest: UInt64
+
+    public func cell(dayIndex: Int, hour: Int) -> PilaTimeHourCell? {
+        guard dayKeys.indices.contains(dayIndex), (0..<24).contains(hour) else { return nil }
+        return cells[dayIndex * 24 + hour]
+    }
+
+    public func hitTest(normX: Double, normY: Double) -> PilaTimeHourCell? {
+        guard let hour = PilaTimeGridLayout.index(normX, count: 24),
+              let day = PilaTimeGridLayout.index(normY, count: dayKeys.count) else { return nil }
+        return cell(dayIndex: day, hour: hour)
+    }
+
+    public static func build(monday: Date, days: [String: DayTimeUsage], todayKey: String? = nil) -> Self {
+        build(dayKeys: TimeLogic.weekDayKeys(monday: monday), days: days, todayKey: todayKey)
+    }
+
+    public static func build(dayKeys: [String], days: [String: DayTimeUsage], todayKey: String? = nil) -> Self {
+        let keys = (0..<7).map { dayKeys.indices.contains($0) ? dayKeys[$0] : "" }
+        let totals = keys.map { max(0, days[$0]?.totalSeconds ?? 0) }
+        var longest = 0
+        var seconds = [Int]()
+        var containing = [ActiveInterval?]()
+        var digest = PilaGeometryDigest()
+        for key in keys {
+            digest.combine(key)
+            digest.combine(key == todayKey)
+            let intervals = days[key]?.intervals ?? []
+            for item in intervals where item.endSec > item.startSec {
+                longest = max(longest, min(86_400, max(0, item.endSec)) - max(0, item.startSec))
+            }
+            for hour in 0..<24 {
+                let sum = PilaTimeSelection.activeSeconds(in: intervals, hour: hour)
+                seconds.append(sum)
+                containing.append(PilaTimeSelection.interval(in: intervals, hour: hour))
+                digest.combine(sum)
+            }
+        }
+        let peak = seconds.max() ?? 0
+        let cells = seconds.enumerated().map { index, sum -> PilaTimeHourCell in
+            let key = keys[index / 24]
+            let minutes = PilaTimeSelection.activeMinutes(sum)
+            return .init(dayIndex: index / 24, hour: index % 24, dayKey: key,
+                         hourActiveSeconds: sum, hourActiveMinutes: minutes,
+                         normalizedIntensity: Double(sum) / Double(max(1, peak)), containingInterval: containing[index],
+                         isPeakHour: sum > 0 && sum == peak, isToday: key == todayKey)
+        }
+        return Self(dayKeys: keys, dayTotals: totals, cells: cells, maxHourSeconds: peak,
+                    weekLongestIntervalSeconds: longest, geometryDigest: digest.value)
+    }
+}
+
+public struct PilaTimeMonthCell: Hashable, Sendable {
+    public let col, row: Int
+    public let dayKey: String?
+    public let dayOfMonth: Int?
+    public let isInMonth: Bool
+    public let seconds: Int
+    public let normalizedIntensity: Double
+    public let isToday: Bool
+}
+
+public struct PilaTimeMonthGridLayout: Hashable, Sendable {
+    public let year, month: Int
+    public let columnCount = 7, rowCount = 6
+    public let cells: [PilaTimeMonthCell]
+    public let weekTotals: [Int]
+    public let activeDayCount, elapsedDayCount, monthTotalSeconds: Int
+    public let geometryDigest: UInt64
+
+    public func cell(col: Int, row: Int) -> PilaTimeMonthCell? {
+        guard (0..<columnCount).contains(col), (0..<rowCount).contains(row) else { return nil }
+        return cells[row * columnCount + col]
+    }
+
+    public func hitTest(normX: Double, normY: Double) -> PilaTimeMonthCell? {
+        guard let col = PilaTimeGridLayout.index(normX, count: columnCount),
+              let row = PilaTimeGridLayout.index(normY, count: rowCount),
+              let hit = cell(col: col, row: row), hit.isInMonth else { return nil }
+        return hit
+    }
+
+    public static func build(year: Int, month: Int, days: [String: DayTimeUsage], todayKey: String? = nil) -> Self {
+        build(year: year, month: month, secondsByDay: days.mapValues(\.totalSeconds), todayKey: todayKey)
+    }
+
+    public static func build(year: Int, month: Int, secondsByDay: [String: Int], todayKey: String? = nil) -> Self {
+        let valid = (1...9999).contains(year) && (1...12).contains(month)
+        let count = valid ? AppDate.gregorianDaysInMonth(year: year, month: month) : 0
+        let offset = valid ? AppDate.daysFromMonday(civilDays: AppDate.daysFromCivil(year: year, month: month, day: 1)) : 0
+        let keys = (0..<count).map { AppDate.formatDayKey(year: year, month: month, day: $0 + 1) }
+        let values = keys.map { max(0, secondsByDay[$0] ?? 0) }
+        let peak = values.max() ?? 0
+        var totals = [Int](repeating: 0, count: 6)
+        var digest = PilaGeometryDigest()
+        digest.combine(year)
+        digest.combine(month)
+        let cells = (0..<42).map { index -> PilaTimeMonthCell in
+            let day = index - offset
+            let inside = keys.indices.contains(day)
+            let key = inside ? keys[day] : nil
+            let value = inside ? values[day] : 0
+            let today = inside && key == todayKey
+            totals[index / 7] += value
+            digest.combine(value)
+            digest.combine(today)
+            return .init(col: index % 7, row: index / 7, dayKey: key, dayOfMonth: inside ? day + 1 : nil,
+                         isInMonth: inside, seconds: value, normalizedIntensity: Double(value) / Double(max(1, peak)),
+                         isToday: today)
+        }
+        let elapsed = todayKey.map { today in keys.prefix { $0 <= today }.count } ?? count
+        return Self(year: year, month: month, cells: cells, weekTotals: totals, activeDayCount: values.filter { $0 > 0 }.count,
+                    elapsedDayCount: elapsed, monthTotalSeconds: totals.reduce(0, +), geometryDigest: digest.value)
+    }
+}
+
+public struct PilaTimeYearGridLayout: Hashable, Sendable {
+    public let year, columnCount: Int
+    public let rowCount = 7
+    public let cells: [PilaYearHalftoneCell]
+    public let monthlyPeakPoints: [PilaGridCoord]
+    public let monthlyPeakDayKeys: [String]
+    public let hasPeakPolyline = false
+    public let monthlyColumns: PilaDailyColumnLayout
+    public let geometryDigest: UInt64
+
+    public func cell(col: Int, row: Int) -> PilaYearHalftoneCell? {
+        guard (0..<columnCount).contains(col), (0..<rowCount).contains(row) else { return nil }
+        return cells[col * rowCount + row]
+    }
+
+    public func hitTest(normX: Double, normY: Double) -> PilaYearHalftoneCell? {
+        guard let col = PilaTimeGridLayout.index(normX, count: columnCount),
+              let row = PilaTimeGridLayout.index(normY, count: rowCount),
+              let hit = cell(col: col, row: row), hit.isInYear else { return nil }
+        return hit
+    }
+
+    public static func build(year: Int, secondsByDay: [String: Int], todayKey: String? = nil,
+                             monthlyColumnsWidth: Double = 368) -> Self {
+        let field = PilaYearHalftoneField.build(year: year, secondsByDay: secondsByDay, todayKey: todayKey)
+        let today = todayKey.flatMap { AppDate.parseDayKeyComponents($0, minYear: 1, maxYear: 9999) }
+        let month = today.map { $0.year == year ? $0.month : $0.year < year ? 0 : 13 }
+        let columns = PilaDailyColumnLayout.buildYearMonths(year: year,
+            monthlyValues: InstrumentMath.yearMonthlyHours(days: secondsByDay, year: year),
+            availableWidth: monthlyColumnsWidth, currentMonth: month)
+        var digest = PilaGeometryDigest()
+        digest.combine(year)
+        digest.combine(columns.geometryDigest)
+        for cell in field.cells {
+            digest.combine(cell.seconds)
+            digest.combine(cell.isToday)
+        }
+        return Self(year: year, columnCount: field.columnCount, cells: field.cells,
+                    monthlyPeakPoints: field.peakPathPoints, monthlyPeakDayKeys: field.peakPathDayKeys,
+                    monthlyColumns: columns, geometryDigest: digest.value)
     }
 }

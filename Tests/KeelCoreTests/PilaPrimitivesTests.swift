@@ -20,7 +20,9 @@ struct PilaPrimitivesTests {
             #expect(!empty.isPeak)
         }
         #expect(inspect(13).interval == morning)
+        #expect(inspect(13).seconds == 1260 && inspect(13).duration == "21m")
         #expect(inspect(14).interval == peak)
+        #expect(inspect(14).duration == "60m" && !inspect(14).isPeak)
         #expect(inspect(nil).interval == peak && inspect(nil).isPeak)
         let dayOnly = PilaTimeSelection(dayKey: day)
         #expect(dayOnly.readout(intervals: [], dayTotal: 120, weekLongest: 0, peakHour: false).seconds == 120)
@@ -367,6 +369,231 @@ struct PilaPrimitivesTests {
             let fallback = PilaMetaballGeometry.solve(.init(distanceRatio: ratio))
             #expect(!fallback.hasBridge)
             #expect(fallback.distance.isFinite && fallback.center1.x.isFinite && fallback.center2.y.isFinite)
+        }
+    }
+}
+
+@Suite("Pila v3 instruments")
+struct PilaFoundationTests {
+    @Test func openDial() throws {
+        for (raw, full, tail) in [(0.0, 0, 0.0), (0.025, 1, 0), (0.5, 20, 0), (0.78, 31, 0.2),
+                                  (1, 40, 0), (-1, 0, 0), (2, 40, 0), (.nan, 0, 0), (.infinity, 0, 0)] {
+            let ring = PilaDotRingDialLayout.build(remainingFraction: raw)
+            #expect(ring.dots.count == 40)
+            #expect(ring.dots.filter { $0.fillFraction == 1 }.count == full)
+            for dot in ring.dots {
+                let expected = dot.index < full ? 1 : dot.index == full ? tail : 0
+                #expect(abs(dot.fillFraction - expected) < 1e-12)
+                #expect(abs(hypot(dot.xNorm - 0.5, dot.yNorm - 0.5) - 0.39) < 1e-12)
+            }
+            #expect(ring.dots[0].xNorm < 0.5 && ring.dots[39].xNorm > 0.5)
+            #expect(ring.dots[0].yNorm > 0.5 && ring.dots[39].yNorm > 0.5)
+            #expect(ring.expectedMarkerPoint == nil && ring.paceDelta == nil)
+            #expect(ring.geometryDigest == PilaDotRingDialLayout.build(remainingFraction: ring.remainingFraction).geometryDigest)
+        }
+        func dial(_ eta: Double?, _ reset: Double? = 300, _ expected: Double = 0.5) -> PilaDotRingDialLayout {
+            .build(remainingFraction: 0.75, expectedRemainingFraction: expected, secondsToReset: reset, secondsToExhaustion: eta)
+        }
+        let risk = dial(100)
+        let point = try #require(risk.expectedMarkerPoint)
+        #expect(abs(point.x - 0.5) < 1e-10 && abs(point.y - 0.035) < 1e-10)
+        #expect(risk.paceDelta == 0.25 && risk.earlyDepletionSeconds == 200)
+        #expect(dial(nil, nil, .nan).expectedMarkerPoint == nil)
+        #expect(dial(100, 300, 2).expectedRemainingFraction == 1)
+        #expect(dial(100, 300, -1).expectedRemainingFraction == 0)
+        #expect(dial(100, 300, 0.4).geometryDigest != risk.geometryDigest)
+        #expect(dial(nil).geometryDigest != risk.geometryDigest)
+        for invalid: Double? in [nil, 0, -1, .nan, .infinity, 300, 301] {
+            #expect(dial(invalid).earlyDepletionSeconds == nil)
+            #expect(dial(301, invalid).earlyDepletionSeconds == nil)
+        }
+        var hashes = Set<UInt64>()
+        for value in [-0.0, 0, .nan, .infinity, -.infinity] {
+            var digest = PilaGeometryDigest()
+            digest.combine(value)
+            hashes.insert(digest.value)
+        }
+        #expect(hashes == [0xa8c7f832281a39c5])
+    }
+
+    @Test func dailyColumns() {
+        for (month, count) in [("2026-02", 28), ("2024-02", 29), ("2026-04", 30), ("2026-01", 31)] {
+            let slots = (1...count).map { day in
+                PilaCalendarBarInput(dayKey: month + String(format: "-%02d", day), dayOfMonth: day,
+                                     value: Double(day), isFuture: day > 3, isToday: day == 3)
+            }
+            for width in [0.1, 137.3, 368.0] {
+                let layout = PilaDailyColumnLayout.build(slots: slots.reversed(), availableWidth: width)
+                #expect(layout.columns.count == count)
+                #expect(Set(layout.columns.map(\.width)).count == 1)
+                #expect(layout.maxValue == 3 && layout.activeAverageValue == 2)
+                #expect(layout.activeAverageFraction == 2.0 / 3)
+                #expect(layout.peakColumn?.dayOfMonth == 3 && layout.peakColumn?.isToday == true)
+                #expect(layout.columns.last?.state == .future && layout.columns.last?.heightFraction == 0)
+                #expect(layout.geometryDigest == PilaDailyColumnLayout.build(slots: slots, availableWidth: width).geometryDigest)
+                for col in layout.columns {
+                    #expect(layout.hitTest(x: col.hitMinX) == col)
+                    #expect(layout.hitTest(x: col.hitMaxX.nextDown) == col)
+                }
+                #expect(layout.hitTest(x: width) == layout.columns.last)
+                for x in [-1, width.nextUp, .nan, .infinity] { #expect(layout.hitTest(x: x) == nil) }
+            }
+        }
+        func slot(_ day: Int, _ value: Double) -> PilaCalendarBarInput {
+            .init(dayKey: "2026-04-0\(day)", dayOfMonth: day, value: value)
+        }
+        let sparse = [slot(4, 10), slot(1, 5), slot(3, 0)]
+        let layout = PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310, focusedValues: [2, 7, 1])
+        #expect(layout.hasFocusedOverlay)
+        #expect(layout.columns.map(\.state) == [.value, .missing, .zero, .value])
+        #expect(layout.columns.map(\.heightFraction) == [0.5, 0, 0, 1])
+        #expect(layout.columns.map(\.focusedHeightFraction) == [0.5, 0, 0, 0.2])
+        #expect(layout == PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310,
+            focusedValuesByDayKey: ["2026-04-01": 5, "2026-04-04": 2]))
+        #expect(layout.geometryDigest != PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310).geometryDigest)
+        let zero = PilaDailyColumnLayout.build(slots: [slot(1, 0), slot(2, .nan)], availableWidth: 50)
+        #expect(zero.peakColumn == nil && zero.activeAverageFraction == 0)
+        let months = PilaDailyColumnLayout.buildYearMonths(year: 2026, monthlyValues: Array(repeating: 1, count: 12),
+                                                           availableWidth: 368, currentMonth: 7)
+        #expect(months.columns.map(\.dayOfMonth) == Array(1...12))
+        #expect(months.columns.last?.dayKey == "2026-12-01" && months.columns.last?.state == .future)
+        #expect(months.peakColumn?.dayOfMonth == 1)
+    }
+
+    @Test func matrix() throws {
+        let models = (1...8).map { n in
+            ModelUsage(id: "m\(n)", name: "M\(n)", cost: Double(9 - n), messages: 2,
+                       inputTokens: 100, outputTokens: 1, cacheRead: n * 1000)
+        }
+        let layout = PilaTokenMatrixLayout.build(models: models)
+        #expect(layout.rows.count == 6 && layout.columns.map(\.channel) == TokenChannel.allCases)
+        #expect(layout.rows.prefix(5).map(\.id) == ["m8", "m7", "m6", "m5", "m4"])
+        let other = try #require(layout.rows.last)
+        #expect(other.focusTarget.memberIds == ["m1", "m2", "m3"])
+        #expect(other.totalTokens == 6303)
+        #expect(layout.maxCellValue == 8000)
+        #expect(layout.totalTokens == models.reduce(0) { $0 + $1.totalTokens })
+        #expect(layout.totalTokens == layout.columns.reduce(0) { $0 + $1.totalTokens })
+        #expect(layout.inputCacheHitPercent == UsageTelemetryLogic.cacheHitPercent(input: 800, cacheRead: 36000))
+        #expect(layout.inputCacheHitPercent != layout.columns[0].shareOfTotal * 100)
+        for cell in layout.rows.flatMap(\.cells) {
+            #expect(layout.cell(row: cell.rowIndex, col: cell.colIndex) == cell)
+            #expect(abs(cell.radiusNorm * cell.radiusNorm - Double(cell.value) / 8000) < 1e-12)
+            #expect(cell.isZero == (cell.channel == .cacheWrite))
+            #expect(cell.isTinyNonZero == (cell.value > 0 && cell.value <= 100))
+            #expect(cell.shareOfRow == Double(cell.value) / Double(layout.rows[cell.rowIndex].totalTokens))
+            #expect(cell.shareOfTotal == Double(cell.value) / Double(layout.totalTokens))
+        }
+        #expect(layout.cell(row: -1, col: 2) == nil && layout.cell(row: 5, col: 4) == nil)
+        #expect(layout.geometryDigest == PilaTokenMatrixLayout.build(models: models.reversed()).geometryDigest)
+        #expect(layout.geometryDigest != PilaTokenMatrixLayout.build(models: Array(models.dropFirst())).geometryDigest)
+        #expect(PilaTokenMatrixLayout.build(models: []).inputCacheHitPercent == nil)
+    }
+
+    @Test func throughput() {
+        func bars(_ samples: [Double], working: Bool = true, thinking: Bool = false, current: Double = 22) -> PilaThroughputBarsLayout {
+            .build(snapshot: .init(currentTPS: current, peakTPS: 22, perSessionTPS: [:], sparkline: samples,
+                                   isWorking: working, shouldShowInNotch: !thinking, thinkingSessionCount: thinking ? 1 : 0),
+                   isFilteredScope: true)
+        }
+        let samples = (1...22).map(Double.init)
+        let live = bars(samples)
+        #expect(live.isFilteredScope && live.isObserved)
+        #expect(live.bars.count == 20 && live.bars.first?.tps == 3)
+        #expect(live.frontierIndex == 19 && live.bars.filter(\.isFrontier).count == 1)
+        #expect(live.bars.last?.heightFraction == 1)
+        #expect(bars([4, 0]).frontierIndex == nil)
+        #expect(bars(samples, thinking: true).isPrefillThinking)
+        for empty in [bars(samples, working: false), bars(samples, thinking: true), bars([]),
+                      bars([.nan, -1]), bars(samples, current: 0), .build(snapshot: .idle)] {
+            #expect(empty.frontierIndex == nil)
+            #expect(empty.bars.allSatisfy { !$0.isFrontier && $0.heightFraction == 0 })
+            #expect(empty.geometryDigest != live.geometryDigest)
+        }
+    }
+
+    @Test func topology() throws {
+        let parent = SessionInfo(pid: 1, sessionId: "root", cwd: "/work", status: .busy)
+        let other = SessionInfo(pid: 2, sessionId: "same workspace", cwd: "/work", status: .busy)
+        let swarm = SessionInfo(pid: 3, sessionId: "swarm", cwd: "/work", status: .busy, swarmWorkerCount: 4)
+        func strip(_ roots: [SessionInfo], _ children: [DelegationItem] = [],
+                   sources: Set<AgentSource> = [.antigravity, .codex]) -> PilaTopologyStripLayout {
+            let resolution = DelegationResolution(sessions: roots, delegationsByParent: [parent.sessionKey: children])
+            let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                                                  filter: .all, activeSources: sources, visualMode: .pila)
+            return .build(projection: projection)
+        }
+        #expect(!strip([parent]).shouldShowTopology)
+        #expect(strip([parent, other]).tracks.isEmpty)
+        let workers = try #require(strip([swarm]).tracks.first)
+        #expect(workers.swarmWorkerCount == 4 && workers.branches.isEmpty)
+        let child = SessionKey(source: .codex, rawId: "child")
+        let items = (1...2).map { round in
+            DelegationItem(key: .init(childSource: .codex, jobId: "job", round: round),
+                           parentSessionKey: parent.sessionKey, childSessionKey: round == 1 ? child : nil,
+                           childSource: .codex, round: round, state: .running, kind: .syntheticActive,
+                           urgency: round == 1 ? .waiting : .none)
+        }
+        for filtered in [false, true] {
+            let layout = strip([parent, other], items, sources: filtered ? [.codex] : [.antigravity, .codex])
+            let track = try #require(layout.tracks.first)
+            #expect(layout.tracks.count == 1 && track.id == parent.sessionKey)
+            #expect(track.isPassthroughCluster == filtered)
+            #expect(track.rootRowKey == (filtered ? nil : .root(parent.sessionKey)))
+            #expect(track.branches.map(\.childSessionKey) == [child, nil])
+            #expect(track.branches.map(\.rowKey) == items.map { .delegation($0.key) })
+            #expect(track.branches.allSatisfy { $0.isCrossSource })
+        }
+    }
+
+    @Test func hourCellsAndBand() throws {
+        let key = "2026-12-07"
+        let monday = try #require(TimeLogic.date(fromDayKey: key))
+        let span = ActiveInterval(startSec: 13 * 3600 + 59 * 60, endSec: 18 * 3600 + 40 * 60)
+        let short = [ActiveInterval(startSec: 0, endSec: 1), .init(startSec: 100, endSec: 189)]
+        let grid = PilaTimeWeekGridLayout.build(monday: monday,
+            days: [key: .init(intervals: [span] + short, totalSeconds: span.durationSeconds + 90)], todayKey: key)
+        #expect(grid.cells.count == 168 && grid.dayTotals.count == 7)
+        #expect(grid.weekLongestIntervalSeconds == span.durationSeconds && grid.maxHourSeconds == 3600)
+        #expect(grid.cell(dayIndex: 0, hour: 0)?.hourActiveMinutes == 2)
+        let first = try #require(grid.cell(dayIndex: 0, hour: 13))
+        #expect(first.hourActiveMinutes == 1 && first.hourActiveSeconds == 60 && !first.isPeakHour)
+        #expect(first.isToday && first.containingInterval == span)
+        #expect(grid.cell(dayIndex: 0, hour: 14)?.hourActiveMinutes == 60)
+        let empty = try #require(grid.cell(dayIndex: 0, hour: 19))
+        #expect(empty.hourActiveMinutes == 0 && empty.containingInterval == nil && !empty.isPeakHour)
+        #expect(grid.hitTest(normX: 13.5 / 24, normY: 0) == first)
+        #expect(grid.hitTest(normX: 1, normY: 1) == grid.cells.last)
+        #expect(grid.hitTest(normX: .nan, normY: 0) == nil && grid.cell(dayIndex: 0, hour: 24) == nil)
+        let band = PilaDayTimelineLayout.build(dayKey: key, intervals: [span, .init(startSec: 86399, endSec: 90000),
+            .init(startSec: -40, endSec: 60), .init(startSec: 2, endSec: 1), .init(startSec: 1, endSec: 1)])
+        #expect(band.segments.map(\.startMinute) == [0, 839, 86399.0 / 60])
+        #expect(band.segments.last?.endMinute == 1440 && band.segments.last?.endFraction == 1)
+        #expect(band.totalSeconds == span.durationSeconds + 61)
+    }
+
+    @Test func calendarGrids() {
+        let month = PilaTimeMonthGridLayout.build(year: 2024, month: 2,
+            secondsByDay: ["2024-01-31": 999, "2024-02-01": 30, "2024-02-04": 70, "2024-02-05": 90, "2024-02-29": 50],
+            todayKey: "2024-02-29")
+        #expect(month.cells.count == 42 && month.activeDayCount == 4 && month.elapsedDayCount == 29)
+        #expect(month.weekTotals == [100, 90, 0, 0, 50, 0] && month.monthTotalSeconds == 240)
+        #expect(month.hitTest(normX: 0, normY: 0) == nil && month.cell(col: 7, row: 0) == nil)
+        for cell in month.cells where cell.isInMonth {
+            #expect(month.hitTest(normX: (Double(cell.col) + 0.5) / 7, normY: (Double(cell.row) + 0.5) / 6) == cell)
+        }
+        for (year, count) in [(2012, 54), (2026, 53)] {
+            let times = ["\(year)-01-01": 3600, "\(year)-01-02": 3600, "\(year)-12-31": 1800]
+            let grid = PilaTimeYearGridLayout.build(year: year, secondsByDay: times)
+            #expect(grid.columnCount == count && grid.cells.count == count * 7)
+            #expect(!grid.hasPeakPolyline && grid.monthlyPeakDayKeys == ["\(year)-01-01", "\(year)-12-31"])
+            #expect(grid.monthlyPeakPoints.compactMap { grid.cell(col: $0.col, row: $0.row)?.dayKey } == grid.monthlyPeakDayKeys)
+            #expect(grid.monthlyColumns.columns.count == 12 && grid.monthlyColumns.columns.last?.heightFraction == 0.25)
+            for cell in grid.cells {
+                let hit = grid.hitTest(normX: (Double(cell.col) + 0.5) / Double(count), normY: (Double(cell.row) + 0.5) / 7)
+                #expect(hit?.dayKey == cell.dayKey)
+            }
+            #expect(grid.cell(col: -1, row: 1) == nil && grid.hitTest(normX: 0, normY: 2) == nil)
         }
     }
 }

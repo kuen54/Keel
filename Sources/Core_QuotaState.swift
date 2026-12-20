@@ -2138,7 +2138,8 @@ public enum PlanSummaryBuilder {
         for summary: PlanSourceSummary,
         snapshot: PlanQuotaSnapshot?,
         visualMode: TelemetryVisualMode,
-        isOverflowExpanded: Bool = false
+        isOverflowExpanded: Bool = false,
+        isSingleSource: Bool = false
     ) -> PlanDetailLayoutBucket {
         let phaseCode: Int
         switch summary.status {
@@ -2177,8 +2178,14 @@ public enum PlanSummaryBuilder {
                 vernierRows = min(3, rest > 0 ? (rest + 1) / 2 : 0)
             }
         case .pila:
-            dialRows = 0
-            vernierRows = min(PilaPlanConstants.maxCollapsedWindows, summary.activeWindows.count)
+            let count = summary.activeWindows.count
+            if isSingleSource && count <= 4 {
+                dialRows = (count + 1) / 2
+                vernierRows = 0
+            } else {
+                dialRows = count > 0 ? 1 : 0
+                vernierRows = min(4, max(0, count - 2))
+            }
         case .classic:
             dialRows = 0
             vernierRows = min(4, summary.activeWindows.count)
