@@ -5,11 +5,15 @@ import Testing
 @Suite("Core_Instruments")
 struct InstrumentTests {
 
-    @Test("TelemetryVisualMode defaults cleanly and toggles between instrument and classic")
+    @Test("Visual mode cycling and capabilities")
     func visualModeToggle() {
-        #expect(TelemetryVisualMode.allCases == [.instrument, .classic])
-        #expect(TelemetryVisualMode.instrument.toggled == .classic)
-        #expect(TelemetryVisualMode.classic.toggled == .instrument)
+        let modes = TelemetryVisualMode.allCases
+        #expect(modes == [.instrument, .pila, .classic])
+        #expect(modes.map(\.next) == [.pila, .classic, .instrument])
+        #expect(modes.map(\.toggled) == modes.map(\.next))
+        #expect(modes.map(\.locksThemePreset) == [false, true, false])
+        #expect(modes.map(\.supportsTactileHaptics) == [true, true, false])
+        #expect(modes.map(\.usesArchivalGrain) == [true, false, true])
     }
 
     @Test("Topographic ridges stay bounded in [0, 1], align flush edge-to-edge, preserve exact peak day, and stack layers monotonically")

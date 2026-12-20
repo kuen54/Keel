@@ -1171,7 +1171,7 @@ struct MultiSourceStateTests {
     func flatCodexRows() {
         let now = Date(timeIntervalSince1970: 1_800_500_000)
         let reset = now.addingTimeInterval(300)
-        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument) -> PlanDetailLayoutBucket {
+        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument, expanded: Bool = false) -> PlanDetailLayoutBucket {
             let windows = (0...count).map { index in
                 CodexQuotaUsage.Window(limitId: index == 0 ? "codex" : "other-\(index)", slot: 0,
                     displayName: "test", isMain: index == 0, usedPercent: 20,
@@ -1183,13 +1183,48 @@ struct MultiSourceStateTests {
             let summary = PlanSummaryBuilder.buildSourceSummary(source: .codex,
                 phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
                 burnProjector: QuotaBurnProjector(), now: date)
-            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode)
+            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode,
+                                                         isOverflowExpanded: expanded)
         }
         #expect(layout(2, at: now) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 1, extrasMask: 1))
         #expect(layout(2, at: reset) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 1, extrasMask: 9))
         #expect(layout(0, at: reset).detailPhase != 0)
         #expect(layout(20, at: now).vernierRows == 3)
         #expect(layout(20, at: now, mode: .classic).vernierRows == 4)
+        var buckets = Set<PlanDetailLayoutBucket>()
+        for count in [0, 6, 8, 9, 21] {
+            let date = count == 0 ? reset : now
+            let index = max(0, count - 1)
+            let collapsed = layout(index, at: date, mode: .pila)
+            let expanded = layout(index, at: date, mode: .pila, expanded: true)
+            #expect(collapsed.dialRows == 0)
+            #expect(collapsed.vernierRows == min(count, 6))
+            #expect(collapsed.extrasMask & 1 == 1)
+            #expect((collapsed.extrasMask & (1 << 5) != 0) == (count > 6))
+            #expect(collapsed.extrasMask & (1 << 6) == 0)
+            #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
+            #expect((expanded != collapsed) == (count > 6))
+            #expect(expanded.vernierRows == collapsed.vernierRows)
+            buckets.insert(collapsed)
+        }
+        #expect(buckets.count == 5)
+        #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
+    }
+
+    @Test("Pila non-ready plan phases cannot expand an empty list")
+    func pilaPlanPhases() {
+        let phases: [(PlanSourceRowStatus, Int)] = [
+            (.unobserved, 1), (.staleExpired, 1), (.loading, 2),
+            (.failed(error: .networkFailure, retryAt: nil), 3), (.noAccount, 3)
+        ]
+        for (status, code) in phases {
+            let summary = PlanSourceSummary(source: .codex, status: status, isRefreshing: false,
+                                            isOfflineCached: false, notice: .none, planTier: nil, updatedAt: nil,
+                                            activeWindows: [], expiredWindows: [])
+            let bucket = PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: nil, visualMode: .pila,
+                                                               isOverflowExpanded: true)
+            #expect(bucket == PlanDetailLayoutBucket(detailPhase: code, dialRows: 0, vernierRows: 0, extrasMask: 0))
+        }
     }
 
     @Test("Claude Code summary separates 5H, 7D, Sonnet 7D & custom scoped limits, backfills missing 7D with Sonnet, and produces finite layout buckets")

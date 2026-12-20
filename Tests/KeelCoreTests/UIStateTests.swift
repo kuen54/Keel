@@ -5,6 +5,41 @@ import Testing
 @Suite("Core_UIState")
 struct UIStateTests {
 
+    @Test("Pila budgets include expanded relays and use the available list height after banners")
+    func liveStyleHeights() {
+        let instrument = LiveLayoutHeightMetrics.forVisualMode(.instrument)
+        let classic = LiveLayoutHeightMetrics.forVisualMode(.classic)
+        let pila = LiveLayoutHeightMetrics.forVisualMode(.pila)
+        #expect([instrument.filterStripPt, instrument.topDeckPt, instrument.parentRowPt] == [30, 190, 42])
+        #expect([classic.filterStripPt, classic.topDeckPt, classic.parentRowPt] == [30, 0, 42])
+        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [34, 172, 68, 46])
+        #expect([instrument.chromePt, classic.chromePt, pila.chromePt] == [220, 30, 206])
+        let roots = (1...2).map { SessionInfo(pid: $0, sessionId: String($0), cwd: "/workspace", status: .busy) }
+        let parent = roots[0].sessionKey
+        let children = [1, 100, 101].map { round in
+            DelegationItem(key: .init(childSource: .codex, jobId: "child", round: round),
+                           parentSessionKey: parent, childSource: .codex, round: round,
+                           state: .running, kind: .syntheticActive, urgency: .none)
+        }
+        let resolution = DelegationResolution(sessions: roots, delegationsByParent: [parent: children])
+        func layout(_ mode: TelemetryVisualMode, height: Double, expanded: Bool = false) -> LiveLayoutSignature {
+            LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .all,
+                                 expandedMoreParents: expanded ? [parent] : [], expandedDetailKey: children[0].key,
+                                 availableListHeightPt: height, visualMode: mode).layoutSignature
+        }
+        let original = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .all,
+                                            expandedDetailKey: children[0].key, availableListHeightPt: 319)
+        #expect(original.layoutSignature == layout(.instrument, height: 319))
+        for mode in TelemetryVisualMode.allCases {
+            let threshold: Double = mode == .pila ? 402 : 318
+            #expect(layout(mode, height: threshold).isOverflow)
+            #expect(!layout(mode, height: threshold + 1).isOverflow)
+            #expect(layout(mode, height: threshold + 1, expanded: true).isOverflow)
+            #expect(!layout(mode, height: 520, expanded: true).isOverflow)
+            #expect(layout(mode, height: threshold - 32) == layout(mode, height: threshold))
+        }
+    }
+
     @Test("SessionDeckMachine clears stale selection on filter/list change so Return never jumps to hidden session")
     func sessionDeckReconcilesStaleSelection() {
         var deck = SessionDeckState()

@@ -387,7 +387,7 @@ private final class TimeIntervalHoverBox<Scope: Equatable & Sendable>: Observabl
 
 // MARK: - Classic Week Oscilloscope Chart
 
-private struct WeekTimeRowData: Equatable {
+struct WeekTimeRowData: Equatable {
     let index: Int
     let dayKey: String
     let inMonth: Bool
@@ -400,7 +400,7 @@ private struct WeekTimeRowData: Equatable {
     let digest: Int
 }
 
-private struct WeekTimeChartData: Equatable {
+struct WeekTimeChartData: Equatable {
     let dayKeys: [String]
     let rows: [WeekTimeRowData]
     let weekTotal: Int

@@ -1563,6 +1563,10 @@ public struct PlanSourceSummary: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum PilaPlanConstants {
+    public static let maxCollapsedWindows = 6
+}
+
 public struct PlanDetailLayoutBucket: Hashable, Equatable, Sendable {
     public let detailPhase: Int
     public let dialRows: Int
@@ -2132,7 +2136,8 @@ public enum PlanSummaryBuilder {
     public static func detailLayoutBucket(
         for summary: PlanSourceSummary,
         snapshot: PlanQuotaSnapshot?,
-        visualMode: TelemetryVisualMode
+        visualMode: TelemetryVisualMode,
+        isOverflowExpanded: Bool = false
     ) -> PlanDetailLayoutBucket {
         let phaseCode: Int
         switch summary.status {
@@ -2170,6 +2175,9 @@ public enum PlanSummaryBuilder {
                 let rest = summary.activeWindows.filter { $0.poolKind == .claudeAccount7d || $0.poolKind == .claudeCustomScoped }.count
                 vernierRows = min(3, rest > 0 ? (rest + 1) / 2 : 0)
             }
+        case .pila:
+            dialRows = 0
+            vernierRows = min(PilaPlanConstants.maxCollapsedWindows, summary.activeWindows.count)
         case .classic:
             dialRows = 0
             vernierRows = min(4, summary.activeWindows.count)
@@ -2181,6 +2189,14 @@ public enum PlanSummaryBuilder {
         if summary.notice != .none { extras |= 1 << 2 }
         if !summary.expiredWindows.isEmpty { extras |= 1 << 3 }
         if snapshot?.codex?.limitReasons.isEmpty == false { extras |= 1 << 4 }
+
+        if visualMode == .pila, summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows {
+            extras |= 1 << 5
+            if isOverflowExpanded { extras |= 1 << 6 }
+            // Distinguish overflow counts in a bounded five-bit bucket. The viewport
+            // itself stays at six rows even when the inner list is expanded.
+            extras |= min(31, summary.activeWindows.count - PilaPlanConstants.maxCollapsedWindows) << 7
+        }
 
         return PlanDetailLayoutBucket(
             // Keep visible rows during a refresh or a stale-data notice, but don't persist them.

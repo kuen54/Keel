@@ -252,6 +252,24 @@ public struct LiveWorkspaceSection: Equatable, Identifiable, Sendable {
     }
 }
 
+public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
+    public let filterStripPt, topDeckPt, sectionHeaderPt, parentRowPt: Double
+    public let compactChildRowPt, tallChildRowPt, moreRowPt, detailDrawerPt: Double
+    public var chromePt: Double { filterStripPt + topDeckPt }
+
+    public static func forVisualMode(_ mode: TelemetryVisualMode) -> Self {
+        switch mode {
+        case .instrument, .classic:
+            return Self(filterStripPt: 30, topDeckPt: mode == .instrument ? 190 : 0,
+                        sectionHeaderPt: 34, parentRowPt: 42, compactChildRowPt: 32,
+                        tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
+        case .pila:
+            return Self(filterStripPt: 34, topDeckPt: 172, sectionHeaderPt: 34, parentRowPt: 68,
+                        compactChildRowPt: 46, tallChildRowPt: 58, moreRowPt: 32, detailDrawerPt: 96)
+        }
+    }
+}
+
 public struct LiveProjection: Equatable, Sendable {
     public static let defaultVisibleOrdinaryChildrenPerParent = 2
     public static let overflowEstimatedHeightPt = 520
@@ -344,7 +362,8 @@ public struct LiveProjection: Equatable, Sendable {
         maxOrdinaryChildrenPerParent: Int = LiveProjection.defaultVisibleOrdinaryChildrenPerParent,
         availableListHeightPt: Double? = nil,
         usesLargeTypeForChildren: Bool = false,
-        activeSources: Set<AgentSource> = Set(AgentSource.allCases)
+        activeSources: Set<AgentSource> = Set(AgentSource.allCases),
+        visualMode: TelemetryVisualMode = .instrument
     ) -> LiveProjection {
         let cap = max(1, maxOrdinaryChildrenPerParent)
         let roots = SessionLogic.topLevelSessions(resolution.sessions)
@@ -598,12 +617,14 @@ public struct LiveProjection: Equatable, Sendable {
         } ?? false
         let activeExpandedMore = !expandedMoreParents.intersection(visibleRootKeys).isEmpty
         let visibleCompactChildCount = max(0, visibleChildCount - visibleTallChildCount)
-        let estHeight = sectionCount * 34
-            + visibleParentCount * 42
-            + visibleCompactChildCount * 32
-            + visibleTallChildCount * 44
-            + moreRowCount * 28
-            + ((activeDetailVisible || activeOrphanDetailVisible) ? 96 : 0)
+        // availableListHeightPt already excludes the filter strip and top deck.
+        let metrics = LiveLayoutHeightMetrics.forVisualMode(visualMode)
+        let estHeight = Double(sectionCount) * metrics.sectionHeaderPt
+            + Double(visibleParentCount) * metrics.parentRowPt
+            + Double(visibleCompactChildCount) * metrics.compactChildRowPt
+            + Double(visibleTallChildCount) * metrics.tallChildRowPt
+            + Double(moreRowCount) * metrics.moreRowPt
+            + ((activeDetailVisible || activeOrphanDetailVisible) ? metrics.detailDrawerPt : 0)
         let overflowThreshold = max(160.0, availableListHeightPt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil } ?? Double(overflowEstimatedHeightPt))
         let signature = LiveLayoutSignature(
             filter: filter,
@@ -617,7 +638,7 @@ public struct LiveProjection: Equatable, Sendable {
             hasExpandedDetail: activeDetailVisible,
             hasExpandedOrphanDetail: activeOrphanDetailVisible,
             hasExpandedMore: activeExpandedMore,
-            isOverflow: Double(estHeight) >= overflowThreshold,
+            isOverflow: estHeight >= overflowThreshold,
             viewportHeightBucket: LiveLayoutSignature.bucketForAvailableListHeight(availableListHeightPt)
         )
 

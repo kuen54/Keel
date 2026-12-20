@@ -5,6 +5,26 @@ import Testing
 @Suite("Core_Telemetry")
 struct TelemetryTests {
 
+    @Test("Pila locks only effective presentation and notch forces dark surfaces")
+    func visualPresentation() {
+        for mode in TelemetryVisualMode.allCases {
+            for preset in TelemetryThemePreset.allCases {
+                for (dark, notch) in [(false, false), (true, false), (false, true)] {
+                    let value = EffectiveVisualPresentation(visualMode: mode, persistedPreset: preset,
+                                                            isDark: dark, isNotch: notch)
+                    #expect(value.persistedPreset == preset)
+                    #expect(value.effectivePreset == (mode == .pila ? .monolith : preset))
+                    #expect(value.isNotch == notch)
+                    #expect(value.isDark == (dark || notch))
+                    #expect(value.showsThemeShortcutHint == (mode != .pila))
+                    #expect(value.usesArchivalGrain == (mode != .pila))
+                    #expect(value.popoverCornerRadius == (mode == .pila ? 18 : 12))
+                    #expect(value.specimenColophonStyleTag == (mode == .pila ? "PILA" : preset.rawValue.uppercased()))
+                }
+            }
+        }
+    }
+
     @Test("ModelClass.shortCode returns 3-letter codes for all 7 tiers")
     func modelShortCodes() {
         #expect(ModelClass.carbon.shortCode == "CRB")

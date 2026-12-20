@@ -1,0 +1,247 @@
+import Foundation
+import Testing
+@testable import KeelCore
+
+@Suite("Pila micrographics")
+struct PilaPrimitivesTests {
+    @Test("Independent, centered dot bands clear paper on both axes")
+    func ticket() throws {
+        for axis in [PilaSeamAxis.horizontalSeam, .verticalSeam] {
+            let m = PilaBridgeTicketMetrics(axis: axis)
+            for length in [172.0, 180, 200, 240, 280, 396] {
+                let horizontal = axis == .horizontalSeam
+                let w = horizontal ? length : 396
+                let h = horizontal ? 220 : length
+                let result = PilaBridgeTicketGeometry.dotSegments(inWidth: w, height: h, splitOffset: 116, metrics: m)
+                let dots = PilaBridgeTicketGeometry.dotCenters(inWidth: w, height: h, splitOffset: 116, metrics: m)
+                #expect(dots == result.leadingDots + result.trailingDots)
+                #expect(result.bridgeStart == length / 2 - 10)
+                #expect(result.bridgeEnd == length / 2 + 10)
+                #expect(result.leadingDots.count == result.trailingDots.count)
+                if length == 396 { #expect((12...16).contains(result.leadingDots.count)) }
+                for (band, coverage) in [(result.leadingDots, result.leadingCoverage), (result.trailingDots, result.trailingCoverage)] {
+                    let offsets = band.map { horizontal ? $0.x : $0.y }
+                    let first = try #require(offsets.first)
+                    let last = try #require(offsets.last)
+                    #expect((0.65...0.78).contains(coverage))
+                    #expect(abs((last - first) / result.bridgeStart - coverage) < 1e-10)
+                    let pitch = (last - first) / Double(offsets.count - 1)
+                    for (i, offset) in offsets.enumerated() {
+                        #expect(abs(offset - first - pitch * Double(i)) < 1e-10)
+                        #expect(offset >= 14 && offset <= length - 14)
+                        #expect(offset <= result.bridgeStart - 10 || offset >= result.bridgeEnd + 10)
+                        #expect((horizontal ? band[i].y : band[i].x) == 116)
+                    }
+                }
+            }
+        }
+        for dim in [0, -1, 8, 32, 60, Double.nan, .infinity] {
+            let bands = PilaBridgeTicketGeometry.dotSegments(inWidth: dim, height: 50, splitOffset: 20, metrics: .init())
+            #expect(bands.leadingDots.isEmpty && bands.trailingDots.isEmpty)
+            #expect(bands.bridgeStart.isFinite && bands.bridgeEnd.isFinite)
+            #expect(bands.leadingCoverage == 0 && bands.trailingCoverage == 0)
+        }
+    }
+
+    @Test("All icon masks and discrete stamp character bounds")
+    func matrices() {
+        let glyphs = PilaDotGlyphKind.allCases
+        #expect(glyphs.count == 10)
+        #expect(Set(glyphs.map(PilaDotGlyphCatalog.rows)).count == 10)
+        for kind in glyphs {
+            let grid = PilaDotGlyphCatalog.grid(for: kind)
+            #expect(grid.count == 9)
+            #expect(grid.allSatisfy { $0.count == 9 })
+            #expect(grid.joined().contains(true))
+            #expect(PilaDotGlyphCatalog.rows(for: kind).allSatisfy { $0 < 512 })
+            if kind == .cube { #expect(grid.allSatisfy { $0.contains(true) }) }
+        }
+        for ch in "0123456789%ABCDEFGHIJKLMNOPQRSTUVWXYZ-.:/+" {
+            let glyph = PilaDotStampFont.glyphPoints(for: String(ch))
+            #expect(glyph.width == 5 && glyph.height == 7)
+            #expect(!glyph.points.isEmpty)
+            #expect(glyph.points.allSatisfy { (0..<5).contains($0.col) && (0..<7).contains($0.row) })
+            #expect(glyph == PilaDotStampFont.glyphPoints(for: ch.lowercased()))
+        }
+        let stamp = PilaDotStampFont.glyphPoints(for: "200 OK")
+        #expect(stamp.width == 35)
+        #expect(PilaDotStampFont.glyphPoints(for: "0").points.contains(.init(col: 2, row: 3)))
+        #expect(PilaDotStampFont.glyphPoints(for: "A?B") == PilaDotStampFont.glyphPoints(for: "A B"))
+        #expect(PilaDotStampFont.glyphPoints(for: "").width == 0)
+    }
+
+    @Test("Real calendar slots conserve width and contiguous hit intervals")
+    func barcodes() {
+        for (month, count) in [("2026-02", 28), ("2024-02", 29), ("2026-04", 30), ("2026-01", 31)] {
+            for width in [0.1, 137.3, 368] {
+                let slots = (1...count).map { day in
+                    PilaCalendarBarInput(dayKey: month + String(format: "-%02d", day), dayOfMonth: day,
+                                         value: day == 7 ? 9 : 2, isMissing: day == 1,
+                                         isFuture: day > 14, isToday: day == 14)
+                }
+                let bars = PilaBarcodeLayout.build(slots: slots.reversed(), availableWidth: width)
+                #expect(bars.map(\.dayKey) == slots.map(\.dayKey))
+                #expect(bars.filter(\.isPeak).map(\.dayOfMonth) == [7])
+                #expect(bars[0].isMissing && bars[13].isToday && bars[14].isFuture)
+                #expect(bars[0].alpha != bars[14].alpha)
+                var edge = 0.0
+                for bar in bars {
+                    #expect(bar.hitMinX == edge)
+                    #expect(bar.x >= edge && bar.width > 0 && bar.x + bar.width <= bar.hitMaxX)
+                    #expect(abs(2 * bar.x + bar.width - bar.hitMinX - bar.hitMaxX) < 1e-9)
+                    #expect(PilaBarcodeLayout.hitTest(x: edge, bars: bars) == bar)
+                    #expect(PilaBarcodeLayout.hitTest(x: bar.hitMaxX.nextDown, bars: bars) == bar)
+                    edge = bar.hitMaxX
+                }
+                #expect(edge == width)
+                #expect(PilaBarcodeLayout.hitTest(x: width, bars: bars) == bars.last)
+                #expect(PilaBarcodeLayout.hitTest(x: width.nextUp, bars: bars) == nil)
+                #expect(PilaBarcodeLayout.hitTest(x: .nan, bars: bars) == nil)
+            }
+        }
+    }
+
+    @Test("Sparse input, uniform, zero and invalid values preserve positions")
+    func sparse() {
+        func slot(_ day: Int, _ value: Double) -> PilaCalendarBarInput {
+            .init(dayKey: String(format: "2026-01-%02d", day), dayOfMonth: day, value: value)
+        }
+        let sparse = PilaBarcodeLayout.build(slots: [slot(1, 2), slot(31, 7)], availableWidth: 310)
+        #expect(sparse.count == 31)
+        #expect(sparse.filter(\.isMissing).count == 29)
+        #expect(sparse.last?.hitMinX == 300)
+        for value in [0, -1, 2, Double.nan, .infinity, .greatestFiniteMagnitude] {
+            let bars = PilaBarcodeLayout.build(slots: (1...31).map { slot($0, value) }, availableWidth: 310)
+            #expect(bars.map(\.dayKey) == sparse.map(\.dayKey))
+            #expect(Set(bars.map(\.width)).count == 1)
+            #expect(bars.allSatisfy { $0.width > 0 && $0.alpha.isFinite && $0.normalizedValue.isFinite })
+            #expect(bars.allSatisfy { $0.normalizedValue == (value.isFinite && value > 0 ? 1 : 0) })
+        }
+        for width in [0, -1, Double.infinity, .nan] {
+            #expect(PilaBarcodeLayout.build(slots: [slot(1, 1)], availableWidth: width).isEmpty)
+        }
+    }
+
+    @Test("Year padding never hits. Monthly peak trail uses the same Monday grid")
+    func years() throws {
+        for (year, columns, count) in [(2026, 53, 365), (2012, 54, 366)] {
+            let first = "\(year)-01-01", last = "\(year)-12-31"
+            let times = [first: 1, "\(year)-01-02": 1, last: 4, "2025-04-01": 800, "\(year)-06-30": -1]
+            let field = PilaYearHalftoneField.build(year: year, secondsByDay: times, todayKey: last)
+            let start = try #require(TimeLogic.yearGridStartMonday(year: year))
+            #expect(field.columnCount == columns && field.rowCount == 7)
+            #expect(field.cells.count == columns * 7)
+            #expect(Set(field.cells.compactMap(\.dayKey)).count == count)
+            #expect(field.cells.filter(\.isToday).compactMap(\.dayKey) == [last])
+            #expect(field.peakPathDayKeys == [first, last])
+            #expect(field.peakPathPoints.count == 2)
+            for cell in field.cells {
+                let day = field.hitTest(col: cell.col, row: cell.row)
+                #expect(day == cell.dayKey)
+                #expect((day != nil) == cell.isInYear)
+                if let day {
+                    #expect(day.hasPrefix("\(year)-"))
+                    let pos = try #require(TimeLogic.gridPosition(dayKey: day, startMonday: start))
+                    #expect(pos.col == cell.col && pos.row == cell.row)
+                    #expect(cell.isPeakNode == field.peakPathDayKeys.contains(day))
+                    #expect((0...1).contains(cell.normalizedIntensity))
+                }
+            }
+            for (key, point) in zip(field.peakPathDayKeys, field.peakPathPoints) {
+                #expect(field.hitTest(col: point.col, row: point.row) == key)
+            }
+            #expect(field.hitTest(col: columns, row: 0) == nil)
+            #expect(field.hitTest(col: 0, row: -1) == nil)
+        }
+    }
+
+    @Test("Path keeps qualified identities, selected overflow, relay pass-through and a single accent")
+    func live() throws {
+        func root(_ id: String, _ status: SessionStatus, source: AgentSource = .antigravity,
+                  error: Bool = false) -> SessionInfo {
+            .init(pid: 1, sessionId: id, cwd: "/same", status: status, hasError: error, source: source)
+        }
+        let roots = [root("same", .busy), root("same", .busy, source: .codex), root("err", .idle, error: true),
+                     root("wait", .waiting), root("idle", .idle), root("done", .idle)]
+        let parent = roots[0].sessionKey
+        let child = DelegationItem(key: .init(childSource: .codex, jobId: "job", round: 1),
+                                   parentSessionKey: parent, childSource: .codex, round: 1,
+                                   state: .running, kind: .syntheticActive, urgency: .none)
+        func path(_ sessions: [SessionInfo], selection: LiveRowKey? = nil,
+                  sources: Set<AgentSource> = Set(AgentSource.allCases)) -> PilaLivePathLayout {
+            let resolution = DelegationResolution(sessions: sessions, delegationsByParent: [parent: [child]])
+            let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [roots[5].sessionKey],
+                                                  filter: .all, activeSources: sources, visualMode: .pila)
+            return .build(input: .init(projection: projection, selectedRowKey: selection))
+        }
+        let layout = path(roots)
+        #expect(layout == path(roots.reversed()))
+        #expect(layout.totalCandidateCount == 7 && layout.overflowCount == 2)
+        #expect(layout.visibleNodes.map(\.statusTone) == [.error, .waiting, .running, .running, .running])
+        #expect(layout.visibleNodes.map(\.indexLabel) == ["01", "02", "03", "04", "05"])
+        #expect(layout.visibleNodes[2].rowKey == .root(parent))
+        #expect(layout.visibleNodes[3].rowKey == .root(roots[1].sessionKey))
+        #expect(layout.primaryAccentTone == .error)
+        let relay = path(roots, sources: [.codex])
+        #expect(relay.totalCandidateCount == 2)
+        #expect(relay.visibleNodes.last?.identity == .delegation(delegationKey: child.key,
+                                                               parentSessionKey: parent, childSessionKey: nil))
+        for root in roots {
+            let pinned = path(roots, selection: .root(root.sessionKey))
+            #expect(pinned.visibleNodes.count == 5)
+            #expect(pinned.visibleNodes.filter(\.isSelected).map(\.rowKey) == [.root(root.sessionKey)])
+            #expect(pinned.visibleNodes.filter(\.isPrimaryAccent).count == 1)
+            if root.status == .busy { #expect(pinned.primaryAccentTone == .running) }
+            if root.sessionId == "done" || root.sessionId == "idle" {
+                #expect(pinned.visibleNodes.last?.isSelected == true)
+                #expect(pinned.primaryAccentTone == .error)
+            }
+        }
+        #expect(path([roots[4]]).primaryAccentTone == nil)
+        #expect(path([]).visibleNodes.isEmpty)
+        let pinnedChild = path(roots + [root("extra", .busy)], selection: .delegation(child.key))
+        #expect(pinnedChild.visibleNodes.last?.rowKey == .delegation(child.key))
+        #expect(pinnedChild.visibleNodes.last?.isSelected == true)
+        #expect(pinnedChild.visibleNodes.filter(\.isPrimaryAccent).map(\.rowKey) == [.delegation(child.key)])
+        #expect(pinnedChild.overflowCount == 3)
+        let quiet = path([roots[4], roots[5]])
+        #expect(quiet.visibleNodes.map(\.statusTone) == [.done, .idle])
+        #expect(quiet.visibleNodes.allSatisfy { !$0.isPrimaryAccent })
+        #expect(layout.visibleNodes.allSatisfy { (0.12...0.88).contains($0.xNorm) && (0.14...0.86).contains($0.yNorm) })
+        let dots = layout.halftoneGrid(cols: 41, rows: 33)
+        #expect(dots.count == 41 * 33)
+        #expect(dots.first?.xNorm == 0 && dots.first?.yNorm == 0)
+        #expect(dots.last?.xNorm == 1 && dots.last?.yNorm == 1)
+        #expect(dots.allSatisfy { (0...1).contains($0.density) && $0.radiusNorm > 0 })
+        #expect(try #require(dots.map(\.density).max()) > 0.95)
+    }
+
+    @Test("Contact bridge has tangent handles, calibrated waist and finite fallback")
+    func contact() throws {
+        let g = PilaMetaballGeometry.solve()
+        let mean = (g.r1 + g.r2) / 2
+        #expect(abs(hypot(g.center1.x - g.center2.x, g.center1.y - g.center2.y) / mean - 3.65) < 1e-12)
+        #expect(abs(g.halfNeck / mean - 0.36) < 1e-12)
+        #expect(abs(g.holeRadius1 / g.r1 - 0.13) < 1e-12)
+        #expect(abs(g.holeRadius2 / g.r2 - 0.13) < 1e-12)
+        let upper = try #require(g.upper)
+        let lower = try #require(g.lower)
+        func midpoint(_ curve: PilaMetaballGeometry.Cubic) -> PilaPoint2D {
+            .init(x: (curve.start.x + 3 * curve.control1.x + 3 * curve.control2.x + curve.end.x) / 8,
+                  y: (curve.start.y + 3 * curve.control1.y + 3 * curve.control2.y + curve.end.y) / 8)
+        }
+        let a = midpoint(upper), b = midpoint(lower)
+        #expect(abs(hypot(a.x - b.x, a.y - b.y) - 2 * g.halfNeck) < 1e-12)
+        for curve in [upper, lower] {
+            for (center, point, control) in [(g.center1, curve.start, curve.control1), (g.center2, curve.end, curve.control2)] {
+                let dot = (point.x - center.x) * (control.x - point.x) + (point.y - center.y) * (control.y - point.y)
+                #expect(abs(dot) < 1e-10)
+            }
+        }
+        for ratio in [0, 1, 2, 100, Double.infinity, .nan, .greatestFiniteMagnitude] {
+            let fallback = PilaMetaballGeometry.solve(.init(distanceRatio: ratio))
+            #expect(!fallback.hasBridge)
+            #expect(fallback.distance.isFinite && fallback.center1.x.isFinite && fallback.center2.y.isFinite)
+        }
+    }
+}

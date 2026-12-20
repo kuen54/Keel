@@ -1019,8 +1019,56 @@ public enum TelemetryThemePreset: String, CaseIterable, Codable, Sendable {
 }
 
 public enum TelemetryVisualMode: String, CaseIterable, Codable, Sendable {
-    case instrument, classic
-    public var toggled: TelemetryVisualMode { self == .instrument ? .classic : .instrument }
+    case instrument, pila, classic
+
+    /// Locks Studio Theme Preset selection (single gate for UsageStore, both menus, and ⌘T).
+    public var locksThemePreset: Bool { self == .pila }
+
+    /// Enables hardware tactile haptics (Instrument & Pila both receive tactile detents).
+    public var supportsTactileHaptics: Bool { self == .instrument || self == .pila }
+
+    /// Archival paper grain applies only to Classic & Instrument.
+    public var usesArchivalGrain: Bool { self != .pila }
+
+    /// Deterministic cycle order for ⌘I: instrument -> pila -> classic -> instrument.
+    public var next: TelemetryVisualMode {
+        let all = Self.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+
+    /// Backwards-compatible alias forwarding to `next`.
+    public var toggled: TelemetryVisualMode { next }
+}
+
+/// Single source of truth for effective theme/chrome resolution.
+public struct EffectiveVisualPresentation: Equatable, Hashable, Sendable {
+    public let visualMode: TelemetryVisualMode
+    public let persistedPreset: TelemetryThemePreset
+    public let effectivePreset: TelemetryThemePreset
+    public let isDark: Bool
+    public let isNotch: Bool
+
+    public init(
+        visualMode: TelemetryVisualMode,
+        persistedPreset: TelemetryThemePreset,
+        isDark: Bool,
+        isNotch: Bool
+    ) {
+        self.visualMode = visualMode
+        self.persistedPreset = persistedPreset
+        // Under Pila, effective preset is canonicalized so all 7 entry paths are byte-for-byte identical.
+        self.effectivePreset = visualMode.locksThemePreset ? .monolith : persistedPreset
+        self.isDark = isNotch || isDark
+        self.isNotch = isNotch
+    }
+
+    public var showsThemeShortcutHint: Bool { !visualMode.locksThemePreset }
+    public var usesArchivalGrain: Bool { visualMode.usesArchivalGrain }
+    public var popoverCornerRadius: Double { visualMode == .pila ? 18.0 : 12.0 }
+    /// Canonical specimen colophon tag so all 7 entry presets export identical Pila artifacts.
+    public var specimenColophonStyleTag: String {
+        visualMode == .pila ? "PILA" : effectivePreset.rawValue.uppercased()
+    }
 }
 
 public struct CurrencyParts: Equatable, Sendable {
