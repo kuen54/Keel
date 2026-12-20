@@ -697,6 +697,71 @@ extension ActiveInterval: Hashable {
 
 // MARK: - Open quota dial
 
+public struct PilaDotNumeralDot: Hashable, Sendable {
+    public let x, y, diameter: Double
+}
+
+public struct PilaDotNumeralLayout: Hashable, Sendable {
+    public let value: Int
+    public let dialDiameter, digitPitch, digitDotDiameter, percentPitch, percentDotDiameter: Double
+    public let digitDots, percentDots: [PilaDotNumeralDot]
+    public var allDots: [PilaDotNumeralDot] { digitDots + percentDots }
+    public let digitMinX, digitMaxX, minRingClearance: Double
+    public let trimmedLeadingColumns: Int
+    public let geometryDigest: UInt64
+
+    public static func build(value: Int, dialDiameter: Double = 128, includePercent: Bool = true,
+                             ringRadiusNorm: Double = PilaDotRingDialLayout.ringRadiusNorm,
+                             ringDotDiameterNorm: Double = 3.5 / 128.0) -> Self {
+        let value = min(100, max(0, value))
+        let diameter = dialDiameter.isFinite ? max(0, dialDiameter) : 0
+        let center = diameter / 2
+        let scale = diameter / 128
+        let pitch = (value < 100 ? 4.5 : 3.5) * scale
+        let dot = (value < 100 ? 2.5 : 2.0) * scale
+        let unit = (value < 100 ? 3.0 : 2.5) * scale
+        let percentDot = 1.5 * scale
+
+        // Only occupied digit columns determine the optical center. The suffix hangs outside.
+        let points = PilaDotStampFont.glyphPoints(for: String(value)).points
+        let left = points.map(\.col).min() ?? 0
+        let right = points.map(\.col).max() ?? 0
+        let middle = Double(left + right) / 2
+        let digits = points.map { point in
+            PilaDotNumeralDot(x: center + (Double(point.col) - middle) * pitch,
+                              y: center + Double(point.row - 3) * pitch, diameter: dot)
+        }
+        let halfWidth = (Double(right) - middle) * pitch + dot / 2
+        let start = halfWidth + unit + 0.75 * scale
+        let percent = includePercent ? PilaDotStampFont.glyphPoints(for: "%").points.map { point in
+            PilaDotNumeralDot(x: center + start + Double(point.col) * unit,
+                              y: center + 3 * pitch + Double(point.row - 6) * unit, diameter: percentDot)
+        } : []
+        let outermost = (digits + percent).reduce(0.0) { radius, point in
+            max(radius, hypot(point.x - center, point.y - center) + point.diameter / 2)
+        }
+        let innerRadius = diameter * (max(0, ringRadiusNorm) - max(0, ringDotDiameterNorm) / 2)
+        var digest = PilaGeometryDigest()
+        digest.combine(value)
+        digest.combine(diameter)
+        digest.combine(includePercent)
+        digest.combine(innerRadius)
+        return Self(value: value, dialDiameter: diameter, digitPitch: pitch, digitDotDiameter: dot,
+                    percentPitch: unit, percentDotDiameter: percentDot, digitDots: digits, percentDots: percent,
+                    digitMinX: center - halfWidth, digitMaxX: center + halfWidth,
+                    minRingClearance: innerRadius - outermost, trimmedLeadingColumns: left, geometryDigest: digest.value)
+    }
+}
+
+extension PilaDotStampFont {
+    public static func numeralLayout(for value: Int, dialDiameter: Double = 128, includePercent: Bool = true,
+                                     ringRadiusNorm: Double = PilaDotRingDialLayout.ringRadiusNorm,
+                                     ringDotDiameterNorm: Double = 3.5 / 128.0) -> PilaDotNumeralLayout {
+        .build(value: value, dialDiameter: dialDiameter, includePercent: includePercent,
+               ringRadiusNorm: ringRadiusNorm, ringDotDiameterNorm: ringDotDiameterNorm)
+    }
+}
+
 public struct PilaRingDot: Hashable, Sendable {
     public let index: Int
     public let xNorm, yNorm, fillFraction: Double
@@ -706,12 +771,30 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     public static let dotCount = 40
     public static let startAngleDeg = 130.0
     public static let sweepAngleDeg = 280.0
+    public static let ringRadiusNorm = 0.39
+    public static let urgentGlowRadiusNorm = 54.0 / 128.0
 
     public let dots: [PilaRingDot]
     public let remainingFraction: Double
     public let expectedRemainingFraction, paceDelta, earlyDepletionSeconds: Double?
     public let expectedMarkerPoint: Point2D?
     public let geometryDigest: UInt64
+
+    public var lastFilledDotIndex: Int? { dots.last(where: { $0.fillFraction > 0 })?.index }
+
+    public var urgentGlowPoint: Point2D? {
+        lastFilledDotIndex.map { Self.point(Double($0) / Double(Self.dotCount - 1), radius: Self.urgentGlowRadiusNorm) }
+    }
+
+    public static func ceramicMixFactor(index: Int, endIndex: Int) -> Double {
+        let t = Double(index) / Double(max(1, endIndex))
+        let tail = max(0, 1 - (Double(endIndex) - Double(index)) / 4)
+        return min(1, max(0, 0.77 * t + 0.23 * tail))
+    }
+
+    public func numeralLayout(dialDiameter: Double = 128, includePercent: Bool = true) -> PilaDotNumeralLayout {
+        .build(value: Int((remainingFraction * 100).rounded()), dialDiameter: dialDiameter, includePercent: includePercent)
+    }
 
     private static func point(_ fraction: Double, radius: Double) -> Point2D {
         let angle = (startAngleDeg + sweepAngleDeg * fraction) * .pi / 180
@@ -728,7 +811,7 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
         let expected = expectedRemainingFraction.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
         let scaled = remaining * Double(dotCount)
         let dots = (0..<dotCount).map { index in
-            let p = point(Double(index) / Double(dotCount - 1), radius: 0.39)
+            let p = point(Double(index) / Double(dotCount - 1), radius: ringRadiusNorm)
             return PilaRingDot(index: index, xNorm: p.x, yNorm: p.y, fillFraction: min(1, max(0, scaled - Double(index))))
         }
         var early: Double?
@@ -864,6 +947,121 @@ public struct PilaDailyColumnLayout: Hashable, Sendable {
     }
 }
 
+// MARK: - Bilateral mechanical aperture
+
+public struct PilaBilateralApertureSlot: Hashable, Sendable {
+    public let index: Int
+    public let dayKey: String
+    public let dayOfMonth: Int
+    public let centerX, hitMinX, hitMaxX, channelWidth: Double
+    public let state: PilaDailyColumnState
+    public let value, openingFraction: Double
+    public fileprivate(set) var focusedValue = 0.0
+    public fileprivate(set) var focusedOpeningFraction = 0.0
+    public let isPeak, isToday: Bool
+}
+
+public struct PilaBilateralApertureLayout: Hashable, Sendable {
+    public private(set) var slots: [PilaBilateralApertureSlot]
+    public let availableWidth, slotPitch, maxValue, activeAverageValue, activeAverageOpeningFraction, activeSpanMaxX: Double
+    public let keyLabelIndices: [Int]
+    public let geometryDigest: UInt64
+    public private(set) var hasFocusedOverlay = false
+    public private(set) var focusDigest: UInt64 = 0
+    private let indexByKey: [String: Int]
+    private let peakIndex, todayIndex: Int?
+
+    public var peakSlot: PilaBilateralApertureSlot? { peakIndex.map { slots[$0] } }
+    public var todaySlot: PilaBilateralApertureSlot? { todayIndex.map { slots[$0] } }
+
+    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
+                             focusedValues: [Double]?, fillInternalDayGaps: Bool = true) -> Self {
+        let lookup = focusedValues.map {
+            Dictionary(zip(slots.map(\.dayKey), $0), uniquingKeysWith: { first, _ in first })
+        }
+        return build(slots: slots, availableWidth: availableWidth, focusedValuesByDayKey: lookup,
+                     fillInternalDayGaps: fillInternalDayGaps)
+    }
+
+    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
+                             focusedValuesByDayKey: [String: Double]? = nil, fillInternalDayGaps: Bool = true) -> Self {
+        // Share calendar gap completion, state precedence, mean and hit intervals with daily columns.
+        let calendar = PilaDailyColumnLayout.build(slots: slots, availableWidth: availableWidth,
+                                                   fillInternalDayGaps: fillInternalDayGaps)
+        let columns = calendar.columns
+        let pitch = columns.isEmpty ? 0 : calendar.availableWidth / Double(columns.count)
+        let channelWidth = min(6, max(2, pitch * 0.56))
+        let peak = columns.firstIndex(where: \.isPeak)
+        let today = columns.firstIndex(where: \.isToday)
+        let labels = [columns.indices.first, peak, today, columns.indices.last].compactMap { $0 }
+        var lookup = [String: Int]()
+        let apertures = columns.enumerated().map { index, column in
+            lookup[column.dayKey] = index
+            return PilaBilateralApertureSlot(index: index, dayKey: column.dayKey, dayOfMonth: column.dayOfMonth,
+                centerX: column.hitMinX + (column.hitMaxX - column.hitMinX) / 2,
+                hitMinX: column.hitMinX, hitMaxX: column.hitMaxX, channelWidth: channelWidth,
+                state: column.state, value: column.value, openingFraction: column.heightFraction,
+                isPeak: index == peak, isToday: column.isToday)
+        }
+        let base = Self(slots: apertures, availableWidth: calendar.availableWidth, slotPitch: pitch,
+                        maxValue: calendar.maxValue, activeAverageValue: calendar.activeAverageValue,
+                        activeAverageOpeningFraction: calendar.activeAverageFraction,
+                        activeSpanMaxX: columns.last(where: { $0.state != .future })?.hitMaxX ?? 0,
+                        keyLabelIndices: Set(labels).sorted(), geometryDigest: calendar.geometryDigest,
+                        indexByKey: lookup, peakIndex: peak, todayIndex: today)
+        return focusedValuesByDayKey.map(base.focusing) ?? base
+    }
+
+    public func slot(dayKey: String) -> PilaBilateralApertureSlot? {
+        indexByKey[dayKey].map { slots[$0] }
+    }
+
+    public func hitTest(x: Double) -> PilaBilateralApertureSlot? {
+        guard x.isFinite, x >= 0, x <= availableWidth, !slots.isEmpty else { return nil }
+        if x == availableWidth { return slots.last }
+        var i = min(slots.count - 1, Int(x / slotPitch))
+        // Correct a one-ULP division error against the actual half-open interval.
+        if x < slots[i].hitMinX { i -= 1 }
+        else if x >= slots[i].hitMaxX { i += 1 }
+        return slots[i]
+    }
+
+    public func focusing(_ values: [String: Double]) -> Self {
+        var overlay = self
+        var digest = PilaGeometryDigest()
+        digest.combine(geometryDigest)
+        for slot in slots {
+            let raw = values[slot.dayKey] ?? 0
+            let amount = raw.isFinite ? min(slot.value, max(0, raw)) : 0
+            overlay.slots[slot.index].focusedValue = amount
+            overlay.slots[slot.index].focusedOpeningFraction = maxValue > 0 ? amount / maxValue : 0
+            digest.combine(amount)
+        }
+        overlay.hasFocusedOverlay = true
+        overlay.focusDigest = digest.value
+        return overlay
+    }
+
+    public func openingBounds(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
+        -> (topY: Double, bottomY: Double) {
+        let half = max(0, maxHalfHeight) * slot.openingFraction
+        return (midY - half, midY + half)
+    }
+
+    public func averageBounds(midY: Double, maxHalfHeight: Double) -> (upperY: Double, lowerY: Double)? {
+        guard activeAverageOpeningFraction > 0 else { return nil }
+        let half = max(0, maxHalfHeight) * activeAverageOpeningFraction
+        return (midY - half, midY + half)
+    }
+
+    public func innerShutterBounds(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
+        -> (upperY: Double, lowerY: Double)? {
+        guard hasFocusedOverlay, slot.focusedOpeningFraction > 0 else { return nil }
+        let half = max(0, maxHalfHeight) * slot.focusedOpeningFraction
+        return (midY - half, midY + half)
+    }
+}
+
 // MARK: - Token area matrix
 
 public struct PilaTokenMatrixCell: Hashable, Sendable {
@@ -947,6 +1145,138 @@ public struct PilaTokenMatrixLayout: Hashable, Sendable {
                                                        cacheRead: totals[TokenChannel.cacheRead.rawValue])
         return Self(rows: rows, columns: columns, totalTokens: total, maxCellValue: peak,
                     inputCacheHitPercent: hit, geometryDigest: digest.value)
+    }
+}
+
+// MARK: - Chromatic halftone mist
+
+public struct PilaLiveMistBead: Hashable, Sendable {
+    public let sampleIndex: Int
+    public let xNorm, valueNorm, rampMix: Double
+    public let isLatest: Bool
+}
+
+public struct PilaLiveMistDot: Hashable, Sendable {
+    public let x, y, diameter, density: Double
+    public let chromaticOpacity, rampMix, mintSpillOpacity: Double
+}
+
+public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
+    public let samples, slopes: [Double]
+    public let currentTPS, peakSampleTPS, mintSpillRadiusPt: Double
+    public let isActive: Bool
+    public var isFlat: Bool { !isActive }
+    public let frontierSampleCount, frontierStartIndex: Int
+    public let frontierBeads: [PilaLiveMistBead]
+    public let geometryDigest: UInt64
+
+    public static func build(snapshot: LiveTPSSnapshot, isStale: Bool = false, capacity: Int = 20,
+                             frontierSampleCount: Int = 4, mintSpillRadiusPt: Double = 16) -> Self {
+        func rate(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
+        let samples = snapshot.sparkline.suffix(min(20, max(1, capacity))).map(rate)
+        let peak = samples.max() ?? 0
+        let current = rate(snapshot.currentTPS)
+        // A single positive observation is a bead at the right edge with a constant crest.
+        let active = !isStale && snapshot.isWorking && !snapshot.isPrefillThinking && current > 0 && peak > 0
+        let count = min(20, max(1, frontierSampleCount))
+        let start = max(0, samples.count - count)
+        let spill = min(16, max(12, mintSpillRadiusPt))
+        var slopes = Array(repeating: 0.0, count: samples.count)
+        for j in samples.indices.dropFirst().dropLast() {
+            let a = samples[j] - samples[j - 1]
+            let b = samples[j + 1] - samples[j]
+            guard a != 0, b != 0, a.sign == b.sign else { continue }
+            // Harmonic mean 2ab/(a+b), factored to avoid overflow at extreme finite rates.
+            let small = abs(a) < abs(b) ? a : b
+            let large = abs(a) < abs(b) ? b : a
+            slopes[j] = small / (0.5 + 0.5 * (small / large))
+        }
+        let last = samples.count - 1
+        let beads = active ? (start..<samples.count).map { i in
+            PilaLiveMistBead(sampleIndex: i, xNorm: last > 0 ? Double(i) / Double(last) : 1,
+                             valueNorm: samples[i] / peak, rampMix: ramp(Double(i), start: start, count: count),
+                             isLatest: i == last)
+        } : []
+        var digest = PilaGeometryDigest()
+        digest.combine(active)
+        // Flat artwork has no dependency on the stale history or readout.
+        if active {
+            digest.combine(count)
+            digest.combine(spill)
+            for sample in samples { digest.combine(sample) }
+        }
+        return Self(samples: samples, slopes: slopes, currentTPS: current, peakSampleTPS: peak,
+                    mintSpillRadiusPt: spill, isActive: active, frontierSampleCount: count, frontierStartIndex: start,
+                    frontierBeads: beads, geometryDigest: digest.value)
+    }
+
+    public func interpolatedRate(atSamplePosition t: Double) -> Double {
+        guard isActive else { return 0 }
+        let last = samples.count - 1
+        let position = min(Double(last), max(0, t))
+        let i = Int(position)
+        let u = position - Double(i)
+        guard i < last, u > 0 else { return samples[i] }
+        let y0 = samples[i], y1 = samples[i + 1]
+        let blend = u * u * (3 - 2 * u)
+        let tangent = (1 - u) * slopes[i] - u * slopes[i + 1]
+        let value = (1 - blend) * y0 + blend * y1 + u * (1 - u) * tangent
+        // Enforce the closed interval even at floating-point rounding boundaries.
+        return min(max(y0, y1), max(min(y0, y1), value))
+    }
+
+    public func normalizedCrest(atNormalizedX xNorm: Double) -> Double {
+        guard isActive else { return 0 }
+        let t = min(1, max(0, xNorm)) * Double(samples.count - 1)
+        return min(1, max(0, interpolatedRate(atSamplePosition: t) / peakSampleTPS))
+    }
+
+    private static func ramp(_ t: Double, start: Int, count: Int) -> Double {
+        min(1, max(0, (t - Double(start)) / Double(max(1, count - 1))))
+    }
+
+    public func frontierChromaticWeight(atSamplePosition t: Double) -> (fade: Double, rampMix: Double) {
+        guard isActive else { return (0, 0) }
+        let fade = min(1, max(0, (t - Double(frontierStartIndex - 1)) / 0.95))
+        return (fade, Self.ramp(t, start: frontierStartIndex, count: frontierSampleCount))
+    }
+
+    public func mintSpillWeight(distancePt: Double) -> Double {
+        guard isActive else { return 0 }
+        return min(1, max(0, (mintSpillRadiusPt - distancePt) / 7))
+    }
+
+    /// Includes the last partial row and column for clipping at the die-cut edges.
+    public func sampleGrid(width: Double, height: Double, pitch: Double = 5.2) -> [PilaLiveMistDot] {
+        guard width > 0, height > 0, pitch > 0, pitch.isFinite else { return [] }
+        let columns = ceil(width / pitch) + 1
+        let rows = ceil(height / pitch) + 1
+        // Reject unrenderable grids before converting to Int or allocating the field.
+        guard columns * rows <= 1_000_000 else { return [] }
+        let xEnd = width - 12
+        let yEnd = height * (0.91 - 0.77 * normalizedCrest(atNormalizedX: 1))
+        var dots = [PilaLiveMistDot]()
+        dots.reserveCapacity(Int(columns) * Int(rows))
+        for col in 0..<Int(columns) {
+            let x = 0.8 + Double(col) * pitch
+            let xNorm = xEnd > 4 ? min(1, max(0, (x - 4) / (xEnd - 4))) : 1
+            let t = xNorm * Double(max(0, samples.count - 1))
+            let v = normalizedCrest(atNormalizedX: xNorm)
+            let crest = height * (0.91 - 0.77 * v)
+            let weight = frontierChromaticWeight(atSamplePosition: t)
+            for row in 0..<Int(rows) {
+                let y = Double(row) * pitch
+                let dy = y - crest
+                let dist = dy / (dy < 0 ? 13 + 5 * v : 19 + 14 * v)
+                let density = (0.73 + 0.27 * v) * exp(-0.5 * dist * dist)
+                let halo = weight.fade > 0 && x <= xEnd + 1 ? weight.fade * exp(-pow(dy / 9, 2)) : 0
+                let spill = isActive && abs(x - xEnd) < mintSpillRadiusPt
+                    ? mintSpillWeight(distancePt: hypot(x - xEnd, y - yEnd)) : 0
+                dots.append(.init(x: x, y: y, diameter: 0.96 + 3.85 * density, density: density,
+                                  chromaticOpacity: halo, rampMix: weight.rampMix, mintSpillOpacity: 0.96 * spill))
+            }
+        }
+        return dots
     }
 }
 

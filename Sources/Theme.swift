@@ -40,6 +40,8 @@ enum BoreholeLithology: Int, Equatable, Hashable, CaseIterable {
 }
 
 struct PilaSurfaceTokens: Equatable {
+    let isDark: Bool
+    private let isNotch: Bool
     // Surfaces
     let canvas, cardWarm, cardCool, cardElevated: Color
     // 4-tier inks + decorative
@@ -63,6 +65,8 @@ struct PilaSurfaceTokens: Equatable {
 
     init(isDark: Bool, isNotch: Bool) {
         let dark = isDark || isNotch
+        self.isDark = dark
+        self.isNotch = isNotch
         func color(_ light: UInt32, _ matte: UInt32) -> Color {
             Color(rgb: dark ? matte : light)
         }
@@ -99,6 +103,85 @@ struct PilaSurfaceTokens: Equatable {
         waitingPillFg = Color(rgb: 0x181715)
         donePillBg = Color(rgb: 0x28B894)
         donePillFg = Color(rgb: 0x141517)
+    }
+}
+
+// MARK: - Pila optical inks and mechanical surfaces
+
+extension PilaSurfaceTokens {
+    private var indigoRGB: UInt32 { isDark ? 0x8A8EF5 : 0x4549A3 }
+    private var cobaltRGB: UInt32 { isDark ? 0x5E92FF : 0x285CE4 }
+    private var fogRGB: UInt32 { isDark ? 0x2B303A : 0xD5D9DF }
+    private var glowRGB: UInt32 { isDark ? 0xFF8373 : 0xFB8476 }
+    private var sparseRGB: UInt32 { isDark ? 0x2B303A : 0xCFD4DA }
+    private var denseRGB: UInt32 { isDark ? 0x687080 : 0x9DA4AE }
+
+    var ceramicIndigo: Color { Color(rgb: indigoRGB) }
+    var ceramicCobalt: Color { Color(rgb: cobaltRGB) }
+    var ringTrackFog: Color { Color(rgb: fogRGB) }
+    var ringBandTrack: Color { Color(rgb: isDark ? 0x323844 : 0xC7CBD1) }
+    var opticalCoral: Color { Color(rgb: isDark ? 0xFF7D6E : 0xEB6B5C) }
+    var opticalCoralGlow: Color { Color(rgb: glowRGB) }
+    var opticalMint: Color { Color(rgb: isDark ? 0x4EDBB9 : 0x3EC8A8) }
+    var opticalMintSpill: Color { glowMint }
+    var mintPaperTapeBg: Color { Color(rgb: isDark ? 0x162622 : 0xE5F4EF) }
+    var mintPaperTapeInk: Color { Color(rgb: isDark ? 0x5FE3C1 : 0x187A62) }
+
+    var apertureChannelFill: Color { Color(rgb: isNotch ? 0x090A0D : isDark ? 0x0F1115 : 0xFDFDFD) }
+    var apertureChannelBorder: Color { isDark ? .white.opacity(0.14) : inkPrimary.opacity(0.13) }
+    var apertureShutterNormal: Color { Color(rgb: isDark ? 0x8E939D : 0x6A6C70) }
+    var apertureAxisLine: Color { Color(rgb: isDark ? 0x333740 : 0xD4D3CE) }
+    var apertureMeanDash: Color { Color(rgb: isDark ? 0x636874 : 0xA5A5A3) }
+    var apertureBracketCobalt: Color { Color(rgb: isDark ? 0x6FA3FF : 0x285CE4) }
+    var apertureFocusBlade: Color { Color(rgb: isDark ? 0x699BFF : 0x4D7FE8) }
+    var dotScaleActive: Color { Color(rgb: isDark ? 0xD4D7DD : 0x3A3B3E) }
+    var dotScaleEmpty: Color { Color(rgb: isDark ? 0x3C414C : 0xAEB3BA) }
+
+    var mistGraySparse: Color { Color(rgb: sparseRGB) }
+    var mistGrayDense: Color { Color(rgb: denseRGB) }
+    var waitChipBg: Color { Color(rgb: isDark ? 0x32181B : 0xFDECE9) }
+    var waitChipBorder: Color { Color(rgb: isDark ? 0x7A353D : 0xEFBAB4) }
+    var waitChipFg: Color { signalTextRed }
+    var branchRail: Color { Color(rgb: isDark ? 0x4A4E58 : 0xB9B8B4) }
+
+    var risoCacheRead: Color { Color(rgb: isDark ? 0x4EDBB9 : 0x168068) }
+    var risoInput: Color { Color(rgb: isDark ? 0x699BFF : 0x285CE4) }
+    var risoOutput: Color { Color(rgb: isDark ? 0x969AF8 : 0x4549A3) }
+    var risoCacheWrite: Color { Color(rgb: isDark ? 0xFF7B98 : 0xD64A6C) }
+    var risoCliffNotch: Color { opticalCoral }
+    var timeNightIndigo: Color { ceramicIndigo }
+    var timeDayCobalt: Color { ceramicCobalt }
+    var yearMonthHighlight: Color { Color(rgb: isDark ? 0x212630 : 0xDFE5EC) }
+
+    static func mixRGB(_ a: UInt32, _ b: UInt32, t: Double) -> Color {
+        let amount = min(1, max(0, t))
+        func channel(_ shift: Int) -> Double {
+            let start = Double((a >> shift) & 255)
+            let end = Double((b >> shift) & 255)
+            return (start * (1 - amount) + end * amount) / 255
+        }
+        return Color(.sRGB, red: channel(16), green: channel(8), blue: channel(0))
+    }
+
+    func ceramicInk(mix: Double) -> Color {
+        Self.mixRGB(indigoRGB, cobaltRGB, t: mix)
+    }
+
+    func ceramicInk(index: Int, endIndex: Int) -> Color {
+        ceramicInk(mix: PilaDotRingDialLayout.ceramicMixFactor(index: index, endIndex: endIndex))
+    }
+
+    func urgentNeighborInk(filled: Bool) -> Color {
+        Self.mixRGB(filled ? cobaltRGB : fogRGB, glowRGB, t: filled ? 0.36 : 0.48)
+    }
+
+    func mistGray(density: Double) -> Color {
+        Self.mixRGB(sparseRGB, denseRGB, t: density)
+    }
+
+    func timeHourInk(hour: Int) -> Color {
+        let h = Double(min(23, max(0, hour)))
+        return ceramicInk(mix: (1 - cos(h * .pi / 12)) / 2)
     }
 }
 

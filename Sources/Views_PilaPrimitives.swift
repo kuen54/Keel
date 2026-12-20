@@ -46,15 +46,14 @@ struct PilaBridgeTicketShape: Shape {
         guard top > 0, bottom < h, gap > 0, a > 0 else {
             return RoundedRectangle(cornerRadius: r, style: .continuous).path(in: rect)
         }
-        let f = min(metrics.bridgeFilletRadius, gap / 2, a)
+        let f = min(metrics.bridgeFilletRadius, gap / 2, max(0, a - r))
         var paper = Path()
         paper.addRoundedRect(in: CGRect(x: 0, y: 0, width: w, height: top),
                              cornerSize: CGSize(width: r, height: r), style: .continuous)
         paper.addRoundedRect(in: CGRect(x: 0, y: bottom, width: w, height: h - bottom),
                              cornerSize: CGSize(width: r, height: r), style: .continuous)
         // Each inner quarter arc is tangent to the pane and the solid central web.
-        paper.move(to: CGPoint(x: a - f, y: top))
-        paper.addLine(to: CGPoint(x: b + f, y: top))
+        paper.move(to: CGPoint(x: b + f, y: top))
         paper.addArc(tangent1End: CGPoint(x: b, y: top), tangent2End: CGPoint(x: b, y: bottom), radius: f)
         paper.addLine(to: CGPoint(x: b, y: bottom - f))
         paper.addArc(tangent1End: CGPoint(x: b, y: bottom), tangent2End: CGPoint(x: b + f, y: bottom), radius: f)
@@ -86,7 +85,7 @@ struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
             let depth = horizontal ? size.height : size.width
             let half = min(depth, metrics.seamGap) / 2
             let split = min(depth - half, max(half, depth * splitFraction))
-            let first = split - half, last = depth - split - half
+            let first = max(0, split - half), last = max(0, depth - split - half)
             let colors = theme.pila
             let other = secondaryTone ?? tone
             let shape = PilaBridgeTicketShape(splitOffset: split, metrics: metrics)
@@ -113,18 +112,21 @@ struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
             }
             .clipShape(shape)
             .overlay {
-                let key = PilaPerforationKey(splitHalfPt: (split * 2).rounded(), metrics: metrics,
-                                             tone: tone, theme: theme.cacheKey)
-                CachedCGTelemetryArtwork(key: key, width: size.width, height: size.height) { context, size in
-                    let dots = PilaBridgeTicketGeometry.dotCenters(inWidth: size.width, height: size.height,
-                        splitOffset: key.splitHalfPt / 2, metrics: metrics)
-                    let ink = tone == .cool ? colors.perforationCool : colors.perforationWarm
-                    context.setFillColor(resolveCGColor(ink, isDark: theme.isDark))
-                    for dot in dots {
-                        context.fillEllipse(in: pilaCircle(dot.x, dot.y, metrics.dotDiameter))
+                if first > 0, last > 0 {
+                    let key = PilaPerforationKey(splitHalfPt: (split * 2).rounded(), metrics: metrics,
+                                                 tone: tone, theme: theme.cacheKey)
+                    CachedCGTelemetryArtwork(key: key, width: size.width, height: size.height) { context, size in
+                        let dots = PilaBridgeTicketGeometry.dotCenters(inWidth: size.width, height: size.height,
+                            splitOffset: key.splitHalfPt / 2, metrics: metrics)
+                        let ink = tone == .cool ? colors.perforationCool : colors.perforationWarm
+                        context.setFillColor(resolveCGColor(colors.isDark ? colors.branchRail : ink, isDark: theme.isDark))
+                        for dot in dots {
+                            context.fillEllipse(in: pilaCircle(dot.x, dot.y, metrics.dotDiameter))
+                        }
                     }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
-                .allowsHitTesting(false)
             }
         }
     }
@@ -995,68 +997,47 @@ private func pilaCapsule(_ rect: CGRect) -> CGPath {
 
 // MARK: - Quota instruments
 
+typealias PilaDotRingDial = PilaDotRingDialView
+
 struct PilaDotRingDialView: View {
     let layout: PilaDotRingDialLayout
     var resetCountdown: String?
     var isCritical = false
     var warnsEarly = false
     var diameter: CGFloat = 144
+    var isUrgentFocus: Bool?
+    var showsExpectedPaceRing: Bool
+    var showsNumeral: Bool
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
-    private var gate = PilaMotionGate()
 
     init(layout: PilaDotRingDialLayout, resetCountdown: String? = nil,
-         isCritical: Bool = false, warnsEarly: Bool = false, diameter: CGFloat = 144) {
+         isCritical: Bool = false, warnsEarly: Bool = false, diameter: CGFloat = 144,
+         isUrgentFocus: Bool? = nil, showsExpectedPaceRing: Bool = true, showsNumeral: Bool = true) {
         self.layout = layout
         self.resetCountdown = resetCountdown
         self.isCritical = isCritical
         self.warnsEarly = warnsEarly
         self.diameter = diameter
+        self.isUrgentFocus = isUrgentFocus
+        self.showsExpectedPaceRing = showsExpectedPaceRing
+        self.showsNumeral = showsNumeral
     }
 
     var body: some View {
         let colors = theme.pila
-        let risk = isCritical ? colors.signalTextRed : colors.signalTextAmber
+        let showUrgentGlow = isUrgentFocus ?? (isCritical || warnsEarly || layout.earlyDepletionSeconds != nil)
         let percent = Int((layout.remainingFraction * 100).rounded())
-        let key = PilaArtworkKey(kind: .ring, digest: layout.geometryDigest, theme: theme.cacheKey,
-                                 variant: isCritical ? 1 : (warnsEarly ? 2 : 0))
+        let flags = (showUrgentGlow ? 1 : 0) | (showsExpectedPaceRing ? 2 : 0) | (showsNumeral ? 4 : 0)
+        let key = PilaArtworkKey(kind: .ring, digest: layout.geometryDigest, theme: theme.cacheKey, variant: flags)
         ZStack {
             CachedCGTelemetryArtwork(key: key, width: diameter, height: diameter) { context, size in
-                let d = size.width
-                let filled = isCritical || warnsEarly || layout.earlyDepletionSeconds != nil ? risk : colors.inkPrimary
-                let ink = resolveCGColor(filled, isDark: theme.isDark)
-                let empty = resolveCGColor(colors.decorativeInk.opacity(0.45), isDark: theme.isDark)
-                for dot in layout.dots {
-                    let x = d * dot.xNorm, y = d * dot.yNorm
-                    if dot.fillFraction < 1 {
-                        context.setFillColor(empty)
-                        context.fillEllipse(in: pilaCircle(x, y, d * 0.036))
-                    }
-                    if dot.fillFraction > 0 {
-                        // The filled area of the tail dot is the exact remaining fraction.
-                        context.setFillColor(ink)
-                        context.fillEllipse(in: pilaCircle(x, y, d * 0.036 * sqrt(dot.fillFraction)))
-                    }
-                }
-                if let marker = layout.expectedMarkerPoint {
-                    context.setStrokeColor(resolveCGColor(colors.inkSecondary, isDark: theme.isDark))
-                    context.setLineWidth(1.2)
-                    context.strokeEllipse(in: pilaCircle(d * marker.x, d * marker.y, d * 0.039))
-                }
+                drawFace(in: context, diameter: size.width, colors: colors, urgent: showUrgentGlow)
             }
-            .accessibilityHidden(true)
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(verbatim: String(percent))
-                    .font(.system(size: min(34, max(28, diameter * 0.22)), weight: .medium))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .animation(PilaMotion.gated(PilaMotion.dataSettle, gate: gate), value: percent)
-                Text(verbatim: "%").font(.system(size: 14, weight: .medium))
-            }
-            .foregroundStyle(colors.inkPrimary)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: "\(percent)%"))
             if let resetCountdown {
-                Text(verbatim: "RST \(resetCountdown)")
+                Text(verbatim: String(format: loc("planResetShortFmt"), resetCountdown))
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(colors.inkSecondary)
                     .lineLimit(1).minimumScaleFactor(0.8)
@@ -1064,16 +1045,145 @@ struct PilaDotRingDialView: View {
                     .offset(y: diameter * 0.35)
             }
             if let early = layout.earlyDepletionSeconds {
-                let duration = PlanSummaryBuilder.formatBurnETADuration(early, includeDays: true)
-                Text(verbatim: String(format: loc("pilaDepletesEarlyFmt"), duration))
+                Text(verbatim: earlyReadout(early))
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(risk)
+                    .foregroundStyle(colors.signalTextRed)
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .frame(width: diameter * 0.94)
                     .offset(y: diameter * 0.445)
             }
         }
         .frame(width: diameter, height: diameter)
+    }
+
+    private func earlyReadout(_ seconds: Double) -> String {
+        if loc.language == .en, let minutes = Int(exactly: (seconds / 60).rounded()) {
+            return minutes == 0 ? "EARLY  <1m" : "EARLY  −\(minutes / 60)h \(minutes % 60)m"
+        }
+        let duration = PlanSummaryBuilder.formatBurnETADuration(seconds, includeDays: true)
+        return String(format: loc("pilaDepletesEarlyFmt"), duration)
+    }
+
+    private func drawFace(in context: CGContext, diameter d: CGFloat, colors: PilaSurfaceTokens, urgent: Bool) {
+        let scale = d / 128
+        let end = layout.lastFilledDotIndex ?? -1
+        func ink(_ color: Color) -> CGColor { resolveCGColor(color, isDark: colors.isDark) }
+        if urgent, let point = layout.urgentGlowPoint {
+            let center = CGPoint(x: d * point.x, y: d * point.y)
+            let coral = ink(colors.opticalCoralGlow)
+            let stops = [1.0, 0.77, 0.29, 0.0].map { cgColorWithAlphaScale(coral, $0) }
+            if let glow = CGGradient(colorsSpace: agySRGBColorSpace, colors: stops as CFArray,
+                                     locations: [0, 0.32, 0.65, 1]) {
+                context.drawRadialGradient(glow, startCenter: center, startRadius: 0,
+                                           endCenter: center, endRadius: 8 * scale, options: [])
+            }
+        } else if !urgent, showsExpectedPaceRing, let point = layout.expectedMarkerPoint {
+            context.setStrokeColor(ink(colors.opticalMint))
+            context.setLineWidth(1.6 * scale)
+            context.strokeEllipse(in: pilaCircle(d * point.x, d * point.y, 5.5 * scale))
+        }
+        let fog = ink(colors.ringTrackFog)
+        for dot in layout.dots {
+            let filled = dot.fillFraction > 0
+            if urgent && end >= 0 && abs(end - dot.index) == 1 {
+                context.setFillColor(ink(colors.urgentNeighborInk(filled: filled)))
+            } else {
+                context.setFillColor(filled ? ink(colors.ceramicInk(index: dot.index, endIndex: end)) : fog)
+            }
+            // The partial tail has only its actual area, with no full-size underprint.
+            let diameter = 3.5 * scale * (filled ? sqrt(dot.fillFraction) : 1)
+            context.fillEllipse(in: pilaCircle(d * dot.xNorm, d * dot.yNorm, diameter))
+        }
+        guard showsNumeral else { return }
+        let stamp = layout.numeralLayout(dialDiameter: Double(d))
+        func drawDots(_ dots: [PilaDotNumeralDot], color: Color) {
+            context.setFillColor(ink(color))
+            for dot in dots { context.fillEllipse(in: pilaCircle(dot.x, dot.y, dot.diameter)) }
+        }
+        drawDots(stamp.digitDots, color: colors.inkPrimary)
+        drawDots(stamp.percentDots, color: colors.readableMetaInk)
+    }
+}
+
+struct PilaProportionalDotScale: View, Equatable {
+    let fraction: Double
+    var dotCount = 20
+    var activeDiameter: CGFloat = 3.2
+    var emptyDiameter: CGFloat = 1.6
+    var width: CGFloat = 90
+    var height: CGFloat = 8
+    @Environment(\.agyTheme) private var theme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.fraction == rhs.fraction && lhs.dotCount == rhs.dotCount &&
+        lhs.activeDiameter == rhs.activeDiameter && lhs.emptyDiameter == rhs.emptyDiameter &&
+        lhs.width == rhs.width && lhs.height == rhs.height
+    }
+
+    var body: some View {
+        let colors = theme.pila
+        Canvas { context, size in
+            guard dotCount > 0 else { return }
+            let step = size.width / CGFloat(dotCount)
+            let amount = min(1, max(0, fraction)) * Double(dotCount)
+            for j in 0..<dotCount {
+                let weight = min(1, max(0, amount - Double(j)))
+                let x = step * (CGFloat(j) + 0.5)
+                let d = weight > 0 ? activeDiameter * sqrt(weight) : emptyDiameter
+                context.fill(Path(ellipseIn: pilaCircle(x, size.height / 2, d)),
+                             with: .color(weight > 0 ? colors.dotScaleActive : colors.dotScaleEmpty))
+            }
+        }
+        .frame(width: width, height: height)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PilaCeramicDotBandView: View {
+    let fraction: Double
+    var expectedFraction: Double?
+    var dotCount = 40
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let colors = theme.pila
+        Canvas { context, size in
+            guard dotCount > 0 else { return }
+            let span = max(0, size.width - 4)
+            let step = span / CGFloat(max(1, dotCount - 1))
+            let amount = min(1, max(0, fraction)) * Double(dotCount)
+            let end = Int(ceil(amount)) - 1
+            for i in 0..<dotCount {
+                let f = min(1, max(0, amount - Double(i)))
+                let x = dotCount == 1 ? size.width / 2 : 2 + CGFloat(i) * step
+                let color = f > 0 ? colors.ceramicInk(index: i, endIndex: end) : colors.ringBandTrack
+                let d = f > 0 ? 2.7 * sqrt(f) : 2.5
+                context.fill(Path(ellipseIn: pilaCircle(x, size.height / 2, d)), with: .color(color))
+            }
+            if let expectedFraction, expectedFraction.isFinite {
+                let x = 2 + span * min(1, max(0, expectedFraction))
+                var tick = Path()
+                tick.move(to: CGPoint(x: x, y: 0))
+                tick.addLine(to: CGPoint(x: x, y: size.height))
+                context.stroke(tick, with: .color(colors.inkSecondary), lineWidth: 0.9)
+            }
+        }
+        .frame(height: 8)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PilaWaitPaperChip: View {
+    let text: String
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        monoText(text, 8.5, weight: .semibold, color: theme.pila.waitChipFg, tabular: true)
+            .lineLimit(1)
+            .padding(.horizontal, 7)
+            .frame(height: 18)
+            .background(theme.pila.waitChipBg, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.pila.waitChipBorder, lineWidth: 0.55))
     }
 }
 
