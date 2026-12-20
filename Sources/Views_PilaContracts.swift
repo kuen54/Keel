@@ -215,18 +215,36 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
 }
 
 @MainActor final class PilaLiveTPSChannel: ObservableObject {
+    struct ScopeKey: Hashable, Sendable {
+        var sources: Set<AgentSource> = []
+        var filter: SessionStatusFilter = .all
+        var sourceAuthEpoch: UInt64 = 0
+        var isFilteredScope = false
+    }
+
     @Published private(set) var snapshot: LiveTPSSnapshot
     private(set) var isFilteredScope: Bool
+    private var history = PilaSparklineHistory<ScopeKey>()
 
     init(snapshot: LiveTPSSnapshot = .idle, isFilteredScope: Bool = false) {
         self.snapshot = snapshot
         self.isFilteredScope = isFilteredScope
+        _ = history.update(snapshot.sparkline, isWorking: snapshot.isWorking,
+                           scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
     }
 
     func update(_ next: LiveTPSSnapshot, isFilteredScope: Bool) {
-        guard snapshot != next || self.isFilteredScope != isFilteredScope else { return }
+        update(next, scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
+    }
+
+    func update(_ next: LiveTPSSnapshot, scopeKey: ScopeKey) {
+        let curve = history.update(next.sparkline, isWorking: next.isWorking, scopeKey: scopeKey)
+        let display = next == .idle && !curve.isEmpty
+            ? LiveTPSSnapshot(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: curve, isWorking: false)
+            : next
+        guard snapshot != display || isFilteredScope != scopeKey.isFilteredScope else { return }
         // A scope-only change still needs to refresh the strip. Publish once.
-        self.isFilteredScope = isFilteredScope
-        snapshot = next
+        isFilteredScope = scopeKey.isFilteredScope
+        snapshot = display
     }
 }

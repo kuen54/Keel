@@ -1492,9 +1492,20 @@ struct PilaPlanDepletion: Equatable, Sendable {
 }
 
 extension PlanWindowSummary {
-    func pilaDepletion(updatedAt: Date?) -> PilaPlanDepletion? {
-        guard willExhaustBeforeReset, let resetAt, let eta = secondsToExhaustion, eta > 0,
-              let time = burnProjection?.projectedExhaustionAt ?? (sampledAt ?? updatedAt)?.addingTimeInterval(eta)
+    var pilaExhausted: Bool { (remainingPercent ?? (100 - usedPercent)) <= 0 }
+
+    func pilaPace(at now: Date) -> QuotaPaceSnapshot? {
+        guard observation == .observed, let durationSeconds else { return nil }
+        return QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt,
+                                      windowDurationSeconds: durationSeconds, now: now)
+    }
+
+    func pilaDepletion(updatedAt: Date?, now: Date? = nil) -> PilaPlanDepletion? {
+        // Structural ordering compares absolute estimates across samples. A live
+        // readout uses the same evaluation time + ETA as QuotaBurnProjector.
+        guard !pilaExhausted, willExhaustBeforeReset, let resetAt, let eta = secondsToExhaustion, eta > 0,
+              let time = now?.addingTimeInterval(eta) ?? burnProjection?.projectedExhaustionAt
+                ?? (sampledAt ?? updatedAt)?.addingTimeInterval(eta)
         else { return nil }
         let early = resetAt.timeIntervalSince(time)
         guard early.isFinite, early > 0 else { return nil }
@@ -1513,7 +1524,11 @@ struct PilaPlanWindows: Equatable, Sendable {
         primary = Array(windows.prefix(limit))
         secondary = Array(windows.dropFirst(limit))
         func earliest(_ group: [PlanWindowSummary]) -> (window: PlanWindowSummary, time: Date)? {
-            group.compactMap { window in
+            // Exhaustion is immediate even though the projector emits no ETA at zero.
+            if let exhausted = group.first(where: \.pilaExhausted) {
+                return (exhausted, Date(timeIntervalSince1970: 0))
+            }
+            return group.compactMap { window in
                 window.pilaDepletion(updatedAt: summary.updatedAt).map { (window, $0.time) }
             }.min { $0.1 < $1.1 }
         }

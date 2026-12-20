@@ -526,6 +526,33 @@ struct PilaFoundationTests {
         }
     }
 
+    @Test("Real tracker idle keeps only the dimmed curve within the same Live scope")
+    func trackerIdleHistory() {
+        var tracker = LiveTPSTracker()
+        var history = PilaSparklineHistory<String>()
+        let sample = OutputTokenSample(stepIndex: 1, timestamp: 100, outputTokens: 100, durationSeconds: 2)
+        let busy = tracker.update(busySessionIds: ["worker"], samplesBySession: ["worker": [sample]], now: 100)
+        let live = PilaThroughputBarsLayout.build(snapshot: busy)
+        #expect(live.frontierIndex != nil)
+        #expect(history.update(busy.sparkline, isWorking: busy.isWorking, scopeKey: "codex/all") == busy.sparkline)
+
+        let idle = tracker.update(busySessionIds: [], samplesBySession: [:], now: 105)
+        #expect(idle == .idle && idle.sparkline.isEmpty)
+        func idleCurve(_ scope: String) -> [Double] {
+            history.update(idle.sparkline, isWorking: idle.isWorking, scopeKey: scope)
+        }
+        let curve = idleCurve("codex/all")
+        let paused = PilaThroughputBarsLayout.build(snapshot: .init(currentTPS: idle.currentTPS,
+            peakTPS: idle.peakTPS, perSessionTPS: idle.perSessionTPS, sparkline: curve, isWorking: idle.isWorking))
+        #expect(paused.geometryDigest == live.geometryDigest && paused.isObserved)
+        #expect(paused.frontierIndex == nil && paused.bars.allSatisfy { !$0.isFrontier })
+        #expect(idleCurve("codex/all") == busy.sparkline)
+        #expect(idleCurve("codex/waiting").isEmpty)
+        #expect(idleCurve("codex/all").isEmpty)
+        _ = history.update(busy.sparkline, isWorking: true, scopeKey: "codex/all")
+        #expect(idleCurve("claude/all").isEmpty)
+    }
+
     @Test func pilaLiveBudgetFollowsVisibleTopology() {
         let solo = SessionInfo(pid: 1, sessionId: "solo", cwd: "/work", status: .busy)
         let swarm = SessionInfo(pid: 2, sessionId: "swarm", cwd: "/work", status: .idle, swarmWorkerCount: 2)

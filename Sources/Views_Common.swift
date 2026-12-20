@@ -197,7 +197,8 @@ struct AgentCommandStrip: View {
                 let selected = store.dataSources.isActive(source)
                 let ink = selected ? theme.inkPrimary : (hovered == source ? theme.inkSecondary : theme.inkMuted.opacity(0.42))
                 let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, statusLabel(status, summary: summary))
-                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+                // Reduced motion still breathes. Pila reserves continuous motion for the page.
+                AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
                                      isActive: selected, size: iconSize, color: ink, dotSize: 4.5)
                     .frame(height: 20)
                     .modifier(TelemetryStaticSafeActionModifier(
@@ -278,7 +279,7 @@ struct SingleSourceHeader: View {
     var body: some View {
         let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
         HStack(spacing: 6) {
-            AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+            AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
                                  size: 13.5, color: theme.inkPrimary, dotSize: 4.5)
             monoText("KEEL", 10.5, weight: .medium, color: theme.inkPrimary, tracking: 1.6)
         }
@@ -295,7 +296,7 @@ struct RelayMicroBridgeView: View {
 
     var body: some View {
         let chevron = RelayChevron(forward: forward)
-        if visible && !isStatic && !reduced && !systemReduced {
+        if theme.visualMode != .pila && visible && !isStatic && !reduced && !systemReduced {
             AnimatedRelayChevron(chevron: chevron, ink: theme.inkSecondary)
         } else {
             chevron.stroke(theme.inkSecondary.opacity(0.55), style: RelayChevron.strokeStyle)

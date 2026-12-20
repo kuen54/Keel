@@ -116,13 +116,27 @@ public struct ReplayBeamEvent: Equatable, Identifiable, Sendable {
     /// Native spawns carry dispatch evidence. Only job-qualified messages are returns.
     public var isDelegationConnector: Bool {
         guard timestampSec.isFinite, timestampSec >= 0, fromTrackId != toTrackId,
-              !id.hasPrefix("wf-synth-") else { return false }
+              !id.hasPrefix("wf-synth-"), !Self.syntheticEndpoint(fromTrackId),
+              !Self.syntheticEndpoint(toTrackId) else { return false }
         switch kind {
         case .spawn: return hasVerifiableRoundDispatch
         case .subagentMessage:
             return delegationChildSource != nil && delegationJobId != nil && delegationRound != nil
         case .workflowStage, .boardPost: return false
         }
+    }
+
+    private static func syntheticEndpoint(_ id: String) -> Bool {
+        if id.hasPrefix("wf-synth-") || id.hasPrefix("deleg-job:") { return true }
+        // buildTimeline names synthetic stages <mission>::wf-<index>.
+        if let marker = id.range(of: "::wf-", options: .backwards),
+           Int(id[marker.upperBound...]) != nil { return true }
+        return ReplayLogic.isTemporaryReplayThreadId(ReplayLogic.decodeReplayMissionKey(id)?.rawId ?? id)
+    }
+
+    func isDelegationConnector(from: ReplayTrack, to: ReplayTrack) -> Bool {
+        from.id == fromTrackId && to.id == toTrackId &&
+            from.kind != .workflowStage && to.kind != .workflowStage && isDelegationConnector
     }
 
     public init(
@@ -159,6 +173,22 @@ public struct SessionKey: Codable, Hashable, Equatable, Sendable {
     /// Canonical Black Box Replay mission ID at the Replay boundary (`bare`, `cdx:`, `cc:`).
     public var replayMissionId: String {
         ReplayLogic.replaySessionKey(source: source, sessionId: rawId)
+    }
+}
+
+/// Live session history belongs to one selection and authorization epoch.
+/// Keep only the curve, never the previous rate or session metadata.
+struct PilaSparklineHistory<Scope: Equatable & Sendable>: Equatable, Sendable {
+    private var scopeKey: Scope?
+    private var samples: [Double] = []
+
+    mutating func update(_ incoming: [Double], isWorking: Bool, scopeKey: Scope) -> [Double] {
+        if self.scopeKey != scopeKey {
+            self.scopeKey = scopeKey
+            samples = []
+        }
+        if !incoming.isEmpty { samples = incoming }
+        return isWorking ? incoming : samples
     }
 }
 
@@ -717,7 +747,7 @@ public enum ReplayLogic {
         return delegatedJobTrackKey(source: source, jobId: jobId)
     }
 
-    private static func isTemporaryReplayThreadId(_ id: String) -> Bool {
+    fileprivate static func isTemporaryReplayThreadId(_ id: String) -> Bool {
         id.hasPrefix("__agy_synth__\u{001F}")
             || id.hasPrefix("proc-")
             || id.hasPrefix("codex-proc-")

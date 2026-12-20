@@ -787,7 +787,10 @@ struct SessionTabView: View {
             expandedOrphanKey: expandedOrphanKey, showSourceBadges: showSourceBadges,
             codexAvailable: codexHandlerAvailable && snapshot.enabledSources.contains(.codex))
         let channel = lifetime.channel
-        if isStaticRender { channel.update(sessionStore.liveTPS, isFilteredScope: false) }
+        // The monitor aggregates all enabled agents. Selection scopes retained history only.
+        let scopeKey = PilaLiveTPSChannel.ScopeKey(sources: context.effectiveUsageSources,
+                                                    filter: render.filter, sourceAuthEpoch: render.sourceAuthEpoch)
+        if isStaticRender { channel.update(sessionStore.liveTPS, scopeKey: scopeKey) }
         return PilaLiveRenderedView(snapshot: render, router: router, tpsChannel: channel,
                                     hoverBox: isStaticRender ? nil : hoverBox,
                                     copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox)
@@ -795,9 +798,9 @@ struct SessionTabView: View {
             .background {
                 if !isStaticRender {
                     Color.clear.onReceive(sessionStore.$liveTPS.removeDuplicates()) { tps in
-                        // The monitor aggregates all enabled agents even when the list is filtered.
-                        channel.update(tps, isFilteredScope: false)
+                        channel.update(tps, scopeKey: scopeKey)
                     }
+                    .id(scopeKey) // Replay the current value even when both scopes are idle.
                 }
             }
     }

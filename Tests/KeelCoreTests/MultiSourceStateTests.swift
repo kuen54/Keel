@@ -1253,6 +1253,43 @@ struct MultiSourceStateTests {
         #expect(PilaPlanWindows(summary(86400), isSingleSource: false).riskBanner == nil)
     }
 
+    @Test("Pila ranks an exhausted dial before a one-hour secondary even with no primary ETA")
+    func pilaExhaustedRiskAndLiveClock() throws {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let reset = now.addingTimeInterval(7200)
+        func window(_ id: String, remaining: Int, eta: TimeInterval? = nil) -> PlanWindowSummary {
+            let burn = eta.map {
+                QuotaBurnProjection(burnPctPerHour: 10, projectedExhaustionAt: now.addingTimeInterval($0),
+                                    secondsToExhaustion: $0, willExhaustBeforeReset: true)
+            }
+            return PlanWindowSummary(id: id, source: .codex, poolKind: .codexScoped, poolId: id,
+                slot: 0, trackKey: id, label: id, durationSeconds: 18000, durationTag: "5H",
+                isMain: false, observation: .observed, usedPercent: 100 - remaining, remainingPercent: remaining,
+                resetAt: reset, sampledAt: now, pace: nil, burnProjection: burn)
+        }
+        func risk(_ windows: [PlanWindowSummary]) -> String? {
+            let summary = PlanSourceSummary(source: .codex, status: .ready, isRefreshing: false,
+                isOfflineCached: false, notice: .none, planTier: nil, updatedAt: now,
+                activeWindows: windows, expiredWindows: [])
+            return PilaPlanWindows(summary, isSingleSource: false).riskBanner?.id
+        }
+        let exhausted = window("empty", remaining: 0)
+        let unknown = window("unknown", remaining: 50)
+        let future = window("future", remaining: 10, eta: 3600)
+        #expect(risk([exhausted, unknown, future]) == nil)
+        #expect(risk([unknown, exhausted, window("also-empty", remaining: 0)]) == nil)
+        #expect(risk([future, unknown, exhausted]) == "empty")
+
+        let tick = now.addingTimeInterval(1800)
+        let start = try #require(future.pilaPace(at: now))
+        let later = try #require(future.pilaPace(at: tick))
+        #expect(later.expectedRemainingFraction < start.expectedRemainingFraction)
+        #expect(later.paceDeltaPercent == start.paceDeltaPercent - 10)
+        #expect(future.pilaDepletion(updatedAt: now, now: tick)?.secondsEarly == 1800)
+        #expect(future.pilaDepletion(updatedAt: now, now: now.addingTimeInterval(3600)) == nil)
+        #expect(future.pilaPace(at: reset) == nil)
+    }
+
     @Test("Pila non-ready plan phases cannot expand an empty list")
     func pilaPlanPhases() {
         let phases: [(PlanSourceRowStatus, Int)] = [

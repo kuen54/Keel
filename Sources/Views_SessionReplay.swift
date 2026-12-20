@@ -201,8 +201,8 @@ private final class ReplayTimelineIndex {
         eventBoundaries = boundaries.filter(\.isFinite).sorted()
         activity = Self.indexActivity(in: tl)
         crossTrackConnectors = tl.beams.compactMap { beam in
-            guard beam.isDelegationConnector,
-                  let from = positions[beam.fromTrackId], let to = positions[beam.toTrackId] else { return nil }
+            guard let from = positions[beam.fromTrackId], let to = positions[beam.toTrackId],
+                  beam.isDelegationConnector(from: tl.tracks[from], to: tl.tracks[to]) else { return nil }
             return Connector(timestampSec: beam.timestampSec, fromIndex: from, toIndex: to,
                              isCrossSource: tl.tracks[from].source != tl.tracks[to].source)
         }

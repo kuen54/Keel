@@ -282,8 +282,8 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         let windows = PilaPlanWindows(summary, isSingleSource: snapshot.isSingleSource)
         let primary = windows.primary
         let secondary = windows.secondary
-        if let risk = windows.riskBanner, let depletion = risk.pilaDepletion(updatedAt: summary.updatedAt) {
-            riskBanner(risk, depletion: depletion)
+        if let risk = windows.riskBanner {
+            riskBanner(risk)
         }
 
         VStack(spacing: 12) {
@@ -297,16 +297,19 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
-    private func riskBanner(_ window: PlanWindowSummary, depletion: PilaPlanDepletion) -> some View {
+    private func riskBanner(_ window: PlanWindowSummary) -> some View {
         let ink = window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber
-        let detail = depletion.text(loc)
         return HStack(spacing: 8) {
             monoText(loc("pilaOtherPoolRiskNote"), 8.5, color: ink)
                 .fixedSize()
             Spacer(minLength: 0)
             monoText(window.pilaTitle, 9, weight: .medium, color: ink)
                 .lineLimit(1).truncationMode(.middle)
-            monoText(detail, 8.5, color: ink, tabular: true).fixedSize()
+            PilaPlanClock(interval: window.pilaExhausted ? nil : 60) { now in
+                let detail = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)?.text(loc)
+                    ?? String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)
+                monoText(detail, 8.5, color: ink, tabular: true).fixedSize()
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -336,56 +339,59 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             diameter: diameter, themeKey: snapshot.context.theme, language: snapshot.context.language
         )
         .equatable()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(dialAccessibility(window, depletion: depletion))
+        .accessibilityHidden(true)
         .overlay(alignment: .bottom) {
-            // The elapsed-time reference moves between samples. Keep it and
-            // the pace/ETA text out of the cached 40-dot face.
-            ZStack {
-                if let pace = window.pace {
-                    let marker = PilaDotRingDialLayout.markerPoint(pace.expectedRemainingFraction)
-                    Circle().stroke(theme.pila.inkSecondary, lineWidth: 1.2)
-                        .frame(width: diameter * 0.039, height: diameter * 0.039)
-                        .offset(x: diameter * (marker.x - 0.5), y: diameter * (marker.y - 0.5))
-                }
-                if let depletion {
-                    Text(verbatim: depletion.text(loc))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                        .frame(width: diameter * 0.94)
-                        .offset(y: diameter * 0.445)
-                } else if let pace = window.pace {
-                    PilaPlanPaceReadout(pace: pace).offset(y: diameter * 0.445)
-                }
-            }
-            .frame(width: diameter, height: diameter)
-            .accessibilityHidden(true)
-            if let resetAt = window.resetAt {
-                PilaPlanClock { now in
-                    let duration = formatQuotaResetDuration(resetAt, now: now).uppercased()
-                    Text(verbatim: String(format: loc("planResetShortFmt"), duration))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.pila.inkSecondary)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                        .frame(width: diameter * 0.44)
-                        .offset(y: diameter * 0.325)
-                        .frame(height: diameter)
-                        .accessibilityLabel(String(format: loc("planResetA11yFmt"), duration))
-                }
+            PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
+                dialReadout(window, diameter: diameter, now: now)
             }
         }
-        .accessibilityElement(children: .combine)
         .modifier(burnHelp(window))
     }
 
-    private func dialAccessibility(_ window: PlanWindowSummary, depletion: PilaPlanDepletion?) -> String {
+    private func dialReadout(_ window: PlanWindowSummary, diameter: CGFloat, now: Date) -> some View {
+        let pace = window.pilaPace(at: now)
+        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
+        let reset = window.resetAt.map { formatQuotaResetDuration($0, now: now).uppercased() }
+        return ZStack {
+            if let pace {
+                let marker = PilaDotRingDialLayout.markerPoint(pace.expectedRemainingFraction)
+                Circle().stroke(theme.pila.inkSecondary, lineWidth: 1.2)
+                    .frame(width: diameter * 0.039, height: diameter * 0.039)
+                    .offset(x: diameter * (marker.x - 0.5), y: diameter * (marker.y - 0.5))
+            }
+            if let depletion {
+                Text(verbatim: depletion.text(loc))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: diameter * 0.94)
+                    .offset(y: diameter * 0.445)
+            } else if let pace {
+                PilaPlanPaceReadout(pace: pace).offset(y: diameter * 0.445)
+            }
+            if let reset {
+                Text(verbatim: String(format: loc("planResetShortFmt"), reset))
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.pila.inkSecondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: diameter * 0.44)
+                    .offset(y: diameter * 0.325)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(dialAccessibility(window, pace: pace, depletion: depletion, reset: reset))
+    }
+
+    private func dialAccessibility(_ window: PlanWindowSummary, pace: QuotaPaceSnapshot?,
+                                   depletion: PilaPlanDepletion?, reset: String?) -> String {
         var parts = [window.pilaTitle, String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)]
-        if let detail = depletion?.text(loc) ?? window.pilaPace(loc) { parts.append(detail) }
-        if let eta = window.secondsToExhaustion {
+        if let detail = depletion?.text(loc) ?? pace?.pilaText(loc) { parts.append(detail) }
+        if depletion != nil, let eta = window.secondsToExhaustion {
             parts.append(String(format: loc("planETAA11yFmt"), formatQuotaBurnETADuration(eta)))
         }
         parts.append(window.pilaCoverage)
+        if let reset { parts.append(String(format: loc("planResetA11yFmt"), reset)) }
         return parts.joined(separator: ", ")
     }
 
@@ -425,8 +431,6 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     private func secondaryRow(_ window: PlanWindowSummary) -> some View {
         let remaining = window.pilaRemaining
-        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt)
-        let risk = depletion?.text(loc) ?? window.pilaPace(loc)
         return HStack(alignment: .top, spacing: 6) {
             if window.pilaRisk || window.alertLevel == .warning {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -435,12 +439,14 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                     .padding(.top, 3)
                     .accessibilityLabel(loc("needsAttention"))
             }
-            VStack(alignment: .leading, spacing: 4) {
-                PilaCompactArcRowView(
-                    label: window.pilaTitle, value: "\(remaining)%", fraction: Double(remaining) / 100.0,
-                    direction: .remaining, expectedFraction: window.pace?.expectedRemainingFraction
-                )
-                PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
+            PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
+                let pace = window.pilaPace(at: now)
+                let risk = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)?.text(loc) ?? pace?.pilaText(loc)
+                VStack(alignment: .leading, spacing: 4) {
+                    PilaCompactArcRowView(
+                        label: window.pilaTitle, value: "\(remaining)%", fraction: Double(remaining) / 100.0,
+                        direction: .remaining, expectedFraction: pace?.expectedRemainingFraction
+                    )
                     let reset = window.resetAt.map {
                         String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased())
                     }
@@ -666,8 +672,7 @@ private struct PilaPlanPaceReadout: View {
     @Environment(\.localizer) private var loc
 
     var body: some View {
-        let text = String(format: loc("planPaceFmt"), formatSignedPaceDelta(pace.paceDeltaPercent))
-        monoText(text, 8.5, color: pace.isOverPaceWarning ? theme.pila.signalTextAmber : theme.pila.readableMetaInk,
+        monoText(pace.pilaText(loc), 8.5, color: pace.isOverPaceWarning ? theme.pila.signalTextAmber : theme.pila.readableMetaInk,
                  tabular: true)
             .lineLimit(1)
     }
@@ -695,15 +700,17 @@ private extension PilaPlanDepletion {
     }
 }
 
+private extension QuotaPaceSnapshot {
+    func pilaText(_ loc: Localizer) -> String {
+        String(format: loc("planPaceFmt"), formatSignedPaceDelta(paceDeltaPercent))
+    }
+}
+
 private extension PlanWindowSummary {
     var pilaRemaining: Int { remainingPercent ?? (100 - usedPercent) }
 
     var pilaCritical: Bool { pilaRemaining == 0 || usedPercent >= 100 || alertLevel == .critical }
     var pilaRisk: Bool { pilaCritical || willExhaustBeforeReset || isLowRisk }
-
-    func pilaPace(_ loc: Localizer) -> String? {
-        pace.map { String(format: loc("planPaceFmt"), formatSignedPaceDelta($0.paceDeltaPercent)) }
-    }
 
     var pilaTitle: String {
         let name: String
