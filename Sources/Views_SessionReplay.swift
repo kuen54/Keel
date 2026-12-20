@@ -1284,10 +1284,12 @@ private struct ReplayRadarInteractiveLayer: View {
 private struct ReplayWaterfallSection: View {
     private let rowSpacing: CGFloat = 4
     @Namespace private var pilaViewport
+    @Environment(\.layoutDirection) private var layoutDirection
 
     private struct PilaRowsSpanKey: PreferenceKey {
         struct Span: Equatable {
             let minX, width: CGFloat
+            var maxX: CGFloat { minX + width }
         }
 
         static var defaultValue: Span? { nil }
@@ -1457,10 +1459,15 @@ private struct ReplayWaterfallSection: View {
                 viewport
                     .padding(.top, 5)
                     .overlayPreferenceValue(PilaRowsSpanKey.self) { span in
-                        pilaCursor(.cap)
-                            .frame(width: span?.width, height: 5)
-                            .offset(x: span?.minX ?? 0)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        GeometryReader { viewport in
+                            // The span is measured from the left, but leading mirrors in RTL.
+                            let leading = span.map {
+                                layoutDirection == .rightToLeft ? max(0, viewport.size.width - $0.maxX) : $0.minX
+                            } ?? 0
+                            pilaCursor(.cap)
+                                .frame(width: span?.width, height: 5)
+                                .padding(.leading, leading)
+                        }
                     }
                     .coordinateSpace(name: pilaViewport)
             } else {
