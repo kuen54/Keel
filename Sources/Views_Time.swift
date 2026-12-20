@@ -75,6 +75,7 @@ struct TimeTabView: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.telemetryReduceMotion) private var reduceMotion
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var rangeTransition: TabTransitionState<TimeRange>
     @State private var stripHeight: CGFloat = 28
 
@@ -89,13 +90,19 @@ struct TimeTabView: View {
         let anim: Animation? = isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (theme.isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
 
         VStack(spacing: 0) {
-            TimeToolbar(range: $store.timeRange)
-                .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
-                .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
+            switch store.visualMode {
+            case .pila:
+                // PilaTimeView includes the range controls in its own measured height.
+                EmptyView()
+            case .classic, .instrument:
+                TimeToolbar(range: $store.timeRange)
+                    .background(GeometryReader { Color.clear.preference(key: TimeStripHeightKey.self, value: $0.size.height) })
+                    .onPreferenceChange(TimeStripHeightKey.self) { if $0 > 1, abs($0 - stripHeight) > 0.5 { stripHeight = $0 } }
+            }
 
             ZStack(alignment: .top) {
                 rangeContent(for: activeRange).id(activeRange)
-                    .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [activeKey: stripHeight + $0.size.height]) })
+                    .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [activeKey: toolbarHeight + $0.size.height]) })
                     .transition(TelemetryMotion.tabContentTransition(direction: rangeTransition.direction, isNotch: theme.isNotch, reduceMotion: reduceMotion))
             }
             .frame(maxWidth: .infinity, alignment: .top).clipped().animation(anim, value: rangeTransition)
@@ -107,23 +114,46 @@ struct TimeTabView: View {
         }
     }
 
+    private var toolbarHeight: CGFloat {
+        switch store.visualMode {
+        case .pila: return 0
+        case .classic, .instrument: return stripHeight
+        }
+    }
+
     @ViewBuilder
     private func rangeContent(for range: TimeRange) -> some View {
-        let timeData = store.activeTimeData(for: range)
-        let activeFilter = store.dataSources.usageFilter
-        let effectiveMask = store.dataSources.effectiveUsageSourcesMask
-        let deviceScopeRev = store.deviceScopeRevision
-        let todayKey = store.currentCalendarIdentity().localDayKey
         let interactionScope = TimeInteractionScope(
-            usageFilter: activeFilter,
-            effectiveSourcesMask: effectiveMask,
-            deviceScopeRevision: deviceScopeRev
+            usageFilter: store.dataSources.usageFilter,
+            effectiveSourcesMask: store.dataSources.effectiveUsageSourcesMask,
+            deviceScopeRevision: store.deviceScopeRevision
         )
-        VStack(spacing: 0) {
+        switch store.visualMode {
+        case .pila:
+            let input = pilaInput(for: range)
+            VStack(spacing: 8) {
+                PilaTimeView(input: input).id(interactionScope)
+                if input.timeData != nil || input.yearData != nil {
+                    pilaTimeDisclosure(for: range)
+                }
+            }
+            .padding(.vertical, 8)
+            .modifier(YearTimeLoader(store: store, enabled: range == .year))
+        case .classic:
+            legacyRangeContent(for: range, interactionScope: interactionScope, instrument: false)
+        case .instrument:
+            legacyRangeContent(for: range, interactionScope: interactionScope, instrument: true)
+        }
+    }
+
+    private func legacyRangeContent(for range: TimeRange, interactionScope: TimeInteractionScope, instrument: Bool) -> some View {
+        let timeData = store.activeTimeData(for: range)
+        let todayKey = store.currentCalendarIdentity().localDayKey
+        return VStack(spacing: 0) {
             switch range {
             case .week:
                 if let data = timeData {
-                    if store.visualMode == .instrument {
+                    if instrument {
                         PolarChronometerWeekChart(store: store, timeData: data).id(interactionScope)
                     } else {
                         WeekTimeChart(store: store, timeData: data)
@@ -132,7 +162,7 @@ struct TimeTabView: View {
                 } else { timeStateView }
             case .month:
                 if let data = timeData {
-                    if store.visualMode == .instrument {
+                    if instrument {
                         MonthElevationInstrumentChart(timeData: data, year: store.viewingYear, month: store.viewingMonth)
                             .equatable()
                             .id(interactionScope)
@@ -141,9 +171,9 @@ struct TimeTabView: View {
                             timeData: data,
                             year: store.viewingYear,
                             month: store.viewingMonth,
-                            usageFilter: activeFilter,
-                            effectiveSourcesMask: effectiveMask,
-                            deviceScopeRevision: deviceScopeRev,
+                            usageFilter: interactionScope.usageFilter,
+                            effectiveSourcesMask: interactionScope.effectiveSourcesMask,
+                            deviceScopeRevision: interactionScope.deviceScopeRevision,
                             todayKey: todayKey
                         )
                         .equatable()
@@ -151,7 +181,7 @@ struct TimeTabView: View {
                     timeDisclosureFootnote(for: .month)
                 } else { timeStateView }
             case .year:
-                if store.visualMode == .instrument {
+                if instrument {
                     TopographicYearContourChart(store: store).id(interactionScope)
                 } else {
                     YearHeatmap(store: store)
@@ -160,6 +190,98 @@ struct TimeTabView: View {
                     timeDisclosureFootnote(for: .year)
                 }
             }
+        }
+    }
+
+    private func pilaInput(for range: TimeRange) -> PilaTimeInput {
+        let todayKey = store.currentCalendarIdentity().localDayKey
+        let year = range == .year ? store.viewingTimeYear : store.viewingYear
+        let month = store.viewingMonth
+        let data = range == .year ? nil : store.activeTimeData(for: range)
+        let week = range == .week ? data.map {
+            WeekTimeChartData.build(viewingYear: year, viewingMonth: month, resolvedWeekMonday: store.resolvedWeekMonday,
+                                    timeData: $0, todayKey: todayKey)
+        } : nil
+        let yearData: TimeData?
+        let loading, failed, canDecrement, canIncrement: Bool
+        switch range {
+        case .week, .month:
+            yearData = nil
+            loading = monthLoading
+            failed = monthFailed
+            canDecrement = range == .month || week?.canDecrement == true
+            canIncrement = range == .month ? !store.isCurrentMonth : week?.canIncrement == true
+        case .year:
+            let phase = store.effectiveYearPhase
+            // Like YearPhaseContainer, keep cached days visible and draw an empty
+            // calendar only for a confirmed empty year. The yearly feed has totals only.
+            let days: [String: Int]? = phase == .empty ? [:] : phase.value
+            yearData = days.map { totals in
+                TimeData(gapMinutes: 0, days: totals.mapValues { DayTimeUsage(intervals: [], totalSeconds: $0) })
+            }
+            loading = phase == .idle || phase.isLoading
+            failed = phase.hasFailedWithoutValue
+            canDecrement = year > 1970
+            canIncrement = year < store.currentCalendarYear
+        }
+        return PilaTimeInput(
+            timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
+            timeData: data, yearData: yearData, weekChartData: week,
+            canDecrementRange: canDecrement, canIncrementRange: canIncrement,
+            isLoading: loading, loadFailed: failed, effectiveUsageSources: store.dataSources.effectiveUsageSources,
+            actions: PilaTimeActions(
+                onSelectRange: { store.timeRange = $0 },
+                onDecrementRange: { step(range, by: -1) },
+                onIncrementRange: { step(range, by: 1) },
+                onRetry: {
+                    if range == .year { store.loadYearTime(year, force: true) }
+                    else { store.refresh(force: true) }
+                },
+                onSelectDay: { selectDay($0, in: range) }
+            )
+        )
+    }
+
+    private func step(_ range: TimeRange, by offset: Int) {
+        switch range {
+        case .week: store.navigateTimeWeek(offset: offset)
+        case .month: store.navigateMonth(offset: offset)
+        case .year: store.navigateTimeYear(offset: offset)
+        }
+    }
+
+    private func selectDay(_ key: String, in range: TimeRange) {
+        guard !isStaticRender, range == store.timeRange, let day = AppDate.parseDayKeyComponents(key) else { return }
+        if range == .week {
+            // WeekPage already pins the exact row and hour, even across a month boundary.
+            CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
+            return
+        }
+        guard key <= store.currentCalendarIdentity().localDayKey else { return }
+        let weeks = TimeLogic.weeksOfMonth(year: day.year, month: day.month)
+        guard let target = weeks.firstIndex(where: { TimeLogic.weekDayKeys(monday: $0).contains(key) }) else { return }
+        let offset = (day.year - store.viewingYear) * 12 + day.month - store.viewingMonth
+        if offset != 0 { store.navigateMonth(offset: offset) }
+        guard store.viewingYear == day.year, store.viewingMonth == day.month else { return }
+        let current = store.resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) } ?? 0
+        store.navigateTimeWeek(offset: target - current)
+        store.timeRange = .week
+    }
+
+    @ViewBuilder
+    private func pilaTimeDisclosure(for range: TimeRange) -> some View {
+        let partial = store.activeTimeIsPartial(for: range)
+        let estimated = store.activeTimeHasEstimatedDuration(for: range)
+        // The Rhythm card already explains overlap handling for multiple sources.
+        let overlap = store.dataSources.effectiveUsageSources.count < 2 && store.activeTimeHasMergedOverlaps(for: range)
+        if partial || estimated || overlap {
+            VStack(alignment: .leading, spacing: 4) {
+                if partial { monoText(loc("timePartialSourcesNote"), 8.5, color: theme.pila.signalTextAmber) }
+                if estimated { monoText(loc("timeEstimatedNote"), 8.5, color: theme.pila.readableMetaInk) }
+                if overlap { monoText(loc("timeOverlapMergedNote"), 8.5, color: theme.pila.readableMetaInk) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
         }
     }
 
@@ -193,11 +315,18 @@ struct TimeTabView: View {
         }
     }
 
+    private var monthFailed: Bool {
+        store.isCurrentMonth ? store.effectiveCurrentMonthPhase.hasFailedWithoutValue : store.effectiveHistoricalMonthPhase.hasFailedWithoutValue
+    }
+
+    private var monthLoading: Bool {
+        store.isLoading || (store.isCurrentMonth ? store.effectiveCurrentMonthPhase.isLoading : store.effectiveHistoricalMonthPhase.isLoading)
+    }
+
     @ViewBuilder
     private var timeStateView: some View {
-        let isFailed = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.hasFailedWithoutValue : store.effectiveHistoricalMonthPhase.hasFailedWithoutValue
-        let isLoading = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.isLoading : store.effectiveHistoricalMonthPhase.isLoading
-        if isLoading || store.isLoading { TelemetrySkeleton() }
+        let isFailed = monthFailed
+        if monthLoading { TelemetrySkeleton() }
         else {
             TelemetryStateBox(icon: isFailed ? "exclamationmark.triangle" : "tray", tint: isFailed ? theme.signalAmber : theme.inkMuted,
                               text: loc(isFailed ? "loadFailed" : "noData"), retryAction: isFailed ? { store.refresh(force: true) } : nil)
@@ -207,16 +336,32 @@ struct TimeTabView: View {
 
 // MARK: - Shared Year Phase Container, Cached Date Formatters, Interval Hit-Test & KPI Strip
 
+private struct YearTimeLoader: ViewModifier {
+    @ObservedObject var store: UsageStore
+    var enabled = true
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    private var yearRequestKey: String {
+        guard enabled else { return "" }
+        return "\(store.viewingTimeYear)|\(store.dataSources.effectiveUsageSourcesMask)|\(store.dataSources.enabledSourcesMask)|\(store.yearTimeDataRevision)|\(store.deviceScopeRevision)|\(store.currentCalendarIdentity().timeZoneId)"
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { loadYearIfNeeded() }
+            .onChange(of: yearRequestKey) { _ in loadYearIfNeeded() }
+    }
+
+    private func loadYearIfNeeded() {
+        if enabled && !isStaticRender { store.ensureYearTimeLoaded(for: store.viewingTimeYear) }
+    }
+}
+
 struct YearPhaseContainer<Content: View>: View {
     @ObservedObject var store: UsageStore
     @ViewBuilder let content: ([String: Int]) -> Content
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-
-    private var yearRequestKey: String {
-        "\(store.viewingTimeYear)|\(store.dataSources.effectiveUsageSourcesMask)|\(store.dataSources.enabledSourcesMask)|\(store.yearTimeDataRevision)|\(store.deviceScopeRevision)|\(store.currentCalendarIdentity().timeZoneId)"
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -230,12 +375,7 @@ struct YearPhaseContainer<Content: View>: View {
             case .idle, .loading(cached: nil): TelemetrySkeleton()
             }
         }
-        .onAppear {
-            if !isStaticRender { store.ensureYearTimeLoaded(for: store.viewingTimeYear) }
-        }
-        .onChange(of: yearRequestKey) { _ in
-            if !isStaticRender { store.ensureYearTimeLoaded(for: store.viewingTimeYear) }
-        }
+        .modifier(YearTimeLoader(store: store))
     }
 }
 

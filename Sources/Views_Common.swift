@@ -388,6 +388,16 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
     }
 }
 
+extension AGYTheme {
+    func collapsedLogoInk(isBusy: Bool) -> Color {
+        switch visualMode {
+        case .pila: return isBusy ? pila.glowBlue : inkPrimary
+        case .classic, .instrument:
+            return isNotch ? accent : Color(rgb: isDark ? 0x4F7CFF : 0x2648FF)
+        }
+    }
+}
+
 struct CollapsedScopeBadgeView: View {
     let badge: CollapsedScopeBadge
     @Environment(\.agyTheme) private var theme
@@ -1224,6 +1234,17 @@ struct TelemetrySkeleton: View {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
 
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            PilaSkeletonCard()
+                .padding(.horizontal, 12).padding(.vertical, 8)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         if TelemetryAnimationGate.shouldAnimate(panelVisible: isPanelVisible, reduceMotion: reduceMotion, staticRender: isStaticRender) {
             TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { content(opacity: 0.45 + 0.45 * ((sin($0.date.timeIntervalSinceReferenceDate * 3.5) + 1) * 0.5)) }
         } else { content(opacity: 0.85) }
@@ -1277,10 +1298,25 @@ struct SpecimenColophon: View {
 
 struct TelemetryStateBox: View {
     let icon: String, tint: Color, text: String
-    var height: CGFloat = 120, invertedRetry: Bool = false, retryAction: (() -> Void)? = nil
+    var height: CGFloat = 120, invertedRetry: Bool = false
+    var pilaTitle: String? = nil
+    var retryAction: (() -> Void)? = nil
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            let warning = icon == "exclamationmark.triangle"
+            PilaStateCard(glyph: warning ? .flag : .directory, title: pilaTitle ?? text,
+                          description: pilaTitle == nil ? nil : text, onRetry: retryAction)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         VStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 17, weight: .light)).foregroundColor(tint)
             monoText(text, 10, color: theme.inkSecondary).multilineTextAlignment(.center)
@@ -1439,7 +1475,15 @@ struct ToolbarIconButton: View {
             }
         }
         .frame(width: 24, height: 22)
-        .background(RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(hovering ? theme.surfaceRaised : .clear))
+        .background {
+            if hovering {
+                switch theme.visualMode {
+                case .pila: Capsule().fill(theme.pila.cardWarm)
+                case .classic, .instrument:
+                    RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(theme.surfaceRaised)
+                }
+            }
+        }
         .contentShape(Rectangle()).help(helpText)
         .accessibilityElement(children: .ignore).accessibilityLabel(helpText).accessibilityAddTraits(.isButton)
         .onHover { hovering = $0 }.onTapGesture(perform: action)
@@ -1530,6 +1574,16 @@ struct TelemetryTabBar: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            PilaTabStrip(items: items, selection: $selection, sessionStore: sessionStore, loc: loc)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
         let waiting = statuses.contains { $0.isWaiting || $0.hasError }
         let busy = statuses.contains(where: \.isBusy)
@@ -1557,6 +1611,73 @@ struct TelemetryTabBar: View {
             }
             Rectangle().fill(theme.hairline).frame(height: 1)
         }
+    }
+}
+
+private struct PilaTabStrip: View {
+    let items: [DisplayTab]
+    @Binding var selection: DisplayTab
+    @ObservedObject var sessionStore: SessionStore
+    let loc: Localizer
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @State private var hovered: DisplayTab?
+
+    private var liveIndicator: (alert: AlertPillKind?, running: Bool, label: String) {
+        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
+        if statuses.contains(where: \.hasError) { return (.error, false, loc("sourceError")) }
+        if statuses.contains(where: \.isWaiting) { return (.waiting, false, loc("sourceWaiting")) }
+        if statuses.contains(where: \.hasDoneUnseen) { return (.done, false, loc("badgeDone")) }
+        let busy = statuses.contains(where: \.isBusy)
+        return (nil, busy, loc(busy ? "sourceBusy" : "sourceIdle"))
+    }
+
+    var body: some View {
+        let indicator = liveIndicator
+        let count = sessionStore.filteredLiveCount
+        let colors = theme.pila
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element) { index, tab in
+                let selected = selection == tab
+                let ink = selected ? colors.inkPrimary : colors.readableMetaInk
+                let title = tab.accessibilityTitle(loc)
+                let label = tab == .session ? "\(title), \(count), \(indicator.label)" : title
+                HStack(spacing: 3) {
+                    monoText(String(format: "%02d", index + 1), 8.5, color: ink)
+                    monoText(tab.shortLabel(loc), 9.5, weight: selected ? .semibold : .medium, color: ink)
+                    if tab == .session {
+                        if let alert = indicator.alert {
+                            let style = theme.alertPillStyle(for: alert)
+                            monoText("\(count)", 8.5, weight: .semibold, color: style.fg, tabular: true)
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                .background(style.bg, in: Capsule())
+                        } else if indicator.running || count > 0 {
+                            if indicator.running {
+                                PilaGlowDot(color: colors.glowBlue, size: 7, breathing: true)
+                            }
+                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
+                        }
+                    }
+                }
+                .fixedSize()
+                .frame(maxWidth: .infinity, minHeight: 27)
+                .background {
+                    if selected || hovered == tab {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(selected ? colors.cardWarm : colors.cardElevated)
+                    }
+                }
+                .modifier(TelemetryStaticSafeActionModifier(
+                    isStaticRender: isStaticRender, cursorToken: "pila-tab-\(tab.rawValue)", enabled: true,
+                    helpText: label, a11yLabel: label, isSelected: selected,
+                    onHoverChanged: { inside in
+                        if inside { hovered = tab } else if hovered == tab { hovered = nil }
+                    },
+                    onActivate: { if !selected { selection = tab } }
+                ))
+            }
+        }
+        .padding(.horizontal, 12)
     }
 }
 

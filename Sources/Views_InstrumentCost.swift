@@ -1585,6 +1585,23 @@ struct CostDrillDownDrawerView: View {
     @State private var closeHovered = false
 
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            PilaDrillDownCard(input: PilaDrillDownInput(
+                phase: phase, metric: metric, showSourceBadge: showSourceBadge,
+                actions: PilaUsageActions(
+                    onToggleDay: nil, onToggleWorkspace: nil,
+                    onCollapseDrillDown: onCollapse, onOpenReplay: onOpenReplay
+                )
+            ))
+            .padding(.horizontal, 12)
+        case .classic, .instrument:
+            legacyDrawer
+        }
+    }
+
+    @ViewBuilder
+    private var legacyDrawer: some View {
         if let target = phase.activeTarget {
             VStack(alignment: .leading, spacing: 0) {
                 drawerHeader(target: target)

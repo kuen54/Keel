@@ -3,7 +3,8 @@
 //   sources=(Sources/*.swift)
 //   swiftc -target "$(uname -m)-apple-macosx13.0" -warnings-as-errors ${sources:#Sources/main.swift} docs/render_mockups.swift \
 //     -framework Cocoa -framework Carbon -framework Security -framework UserNotifications -lsqlite3 -o /tmp/keel-render-mockups
-//   /tmp/keel-render-mockups docs && rm -f /tmp/keel-render-mockups
+//   /tmp/keel-render-mockups --pila "$outputDir"  # or --dark-pila / --notch-pila
+//   rm -f /tmp/keel-render-mockups
 import SwiftUI
 import AppKit
 
@@ -18,7 +19,7 @@ func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
 private let demoDate = AppDate.gregorian.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 22))!
 private let demoSources: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
 
-private func dailyMock(_ source: AgentSource, codexWorkspace: String) -> [DailyUsage] {
+private func dailyMock(_ source: AgentSource, codexWorkspace: String, fiveWorkspaces: Bool) -> [DailyUsage] {
     let models: [ModelUsage]
     let workspaces: [(String, Double)]
     switch source {
@@ -39,7 +40,9 @@ private func dailyMock(_ source: AgentSource, codexWorkspace: String) -> [DailyU
         workspaces = [("Keel", 0.68), (codexWorkspace, 0.32)]
     case .claudeCode:
         models = [m("claude_opus", "Claude Opus", 48.6, 94, 1_410_000, 238_000, 23_200_000, 420_000)]
-        workspaces = [("mia", 0.72), ("hyperframes", 0.28)]
+        workspaces = fiveWorkspaces
+            ? [("mia", 0.52), ("hyperframes", 0.28), ("CCCostMonitor", 0.20)]
+            : [("mia", 0.72), ("hyperframes", 0.28)]
     }
     let weights = [42, 88, 124, 76, 35, 16, 118, 84, 143, 94, 168, 46, 23, 132, 85, 108]
     return weights.enumerated().map { index, weight in
@@ -97,7 +100,7 @@ private func timeMock() -> (time: TimeData, year: [String: Int], overlaps: Bool)
 }
 
 @MainActor
-private func makeDemoScan(epoch: UInt64) -> SessionScan {
+private func makeDemoScan(epoch: UInt64, singleRelay: Bool) -> SessionScan {
     let nowDate = Date()
     let nowMs = nowDate.timeIntervalSince1970 * 1000
     let keelWorkspace = "/Users/demo/Developer/Keel"
@@ -111,7 +114,7 @@ private func makeDemoScan(epoch: UInt64) -> SessionScan {
     let hfErrKey = SessionKey(source: .antigravity, rawId: "b2bb0002-0000-0000-0000-000000000002")
     let miaClaudeKey = SessionKey(source: .claudeCode, rawId: "c3cc0001-0000-0000-0000-000000000001")
 
-    let rawSessions: [SessionInfo] = [
+    var rawSessions: [SessionInfo] = [
         SessionInfo(
             pid: 6101, sessionId: parentKey.rawId, cwd: keelWorkspace, status: .busy,
             waitingFor: nil, startedAt: nowMs - 7_200_000, updatedAt: nowMs - 12_000, statusUpdatedAt: nowMs - 12_000,
@@ -151,7 +154,7 @@ private func makeDemoScan(epoch: UInt64) -> SessionScan {
         ),
     ]
 
-    let manifests: [DelegationManifestRecord] = [
+    var manifests: [DelegationManifestRecord] = [
         DelegationManifestRecord(
             jobId: "ui-radar-fix",
             parentConversationId: parentKey.rawId,
@@ -162,7 +165,7 @@ private func makeDemoScan(epoch: UInt64) -> SessionScan {
             childPid: 6108,
             workDir: keelWorkspace,
             isWorktree: false,
-            title: "Radar beacon hover isolation",
+            title: singleRelay ? "Radar review" : "Radar beacon hover isolation",
             model: "gpt-5.4",
             effort: "high",
             round: 1,
@@ -210,6 +213,12 @@ private func makeDemoScan(epoch: UInt64) -> SessionScan {
         ),
     ]
 
+    // The single-screen Live fixture keeps one RUN relay, one WAIT and one DONE.
+    // Reconcile the scan normally so header counts and the Path use the same rows.
+    if singleRelay {
+        rawSessions.removeAll { $0.sessionKey == hfErrKey }
+        manifests.removeAll { $0.state == .needParentInput }
+    }
     let pids = Set(rawSessions.map(\.pid))
     let resolution = SessionLogic.reconcileDelegationsDetailed(
         sessions: rawSessions,
@@ -265,7 +274,8 @@ func populateSessions(_ s: UsageStore) {
           let publish = Mirror(reflecting: monitor).descendant("onChange") as? (SessionScan) -> Void else {
         fatalError("SessionMonitor preview callback unavailable")
     }
-    publish(makeDemoScan(epoch: sessions.liveSnapshot.sourceAuthEpoch))
+    publish(makeDemoScan(epoch: sessions.liveSnapshot.sourceAuthEpoch,
+                         singleRelay: s.visualMode == .pila && s.selectedTab == .session))
     precondition(sessions.activeRelayEdges.contains { $0.from == .antigravity && $0.to == .codex })
     precondition(sessions.filteredLiveCount > 0 && sessions.sourceLiveStatuses.count == demoSources.count)
     let now = Date()
@@ -404,6 +414,22 @@ func scopedCap(_ id: String?, _ model: String, used: Double, resetHours: Double)
                     is_active: true)
 }
 
+private func unobservedCodexQuota(_ nowTs: Date) -> OAuthUsage {
+    let codexAuthOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
+        rateLimits: [:],
+        authPlanTier: "ChatGPT Pro",
+        authEmail: "demo@openai.demo",
+        hasAuth: true,
+        now: nowTs
+    )!
+    return OAuthUsage(
+        codex: codexAuthOnlyUsage,
+        five_hour: OAuthUsageWindow(utilization: 0),
+        planTier: codexAuthOnlyUsage.planTier,
+        planSnapshot: PlanQuotaSnapshot(codex: codexAuthOnlyUsage, planTier: codexAuthOnlyUsage.planTier)
+    )
+}
+
 private func externalQuotas(_ nowTs: Date) -> (codex: OAuthUsage, claude: OAuthUsage) {
     let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
         rateLimits: [
@@ -455,7 +481,8 @@ func makeStore(
     visualMode: TelemetryVisualMode = .instrument,
     geminiUsed: Double = 22,
     claudeUsed: Double = 64,
-    codexWorkspace: String = "Yab"
+    codexWorkspace: String = "Yab",
+    fiveWorkspaces: Bool = false
 ) -> UsageStore {
     let s = UsageStore(nowProvider: { demoDate }, enabledExternalSourcesOverride: [],
                        syncEnabledOverride: false, skipInitialSystemProbes: true)
@@ -468,7 +495,9 @@ func makeStore(
     s.displayMode = notch ? .notch : .menubar
     s.hasOAuthToken = true
     s.selectedTab = tab
-    let dailyBySource = AgentSource.allCases.map { (source: $0, daily: dailyMock($0, codexWorkspace: codexWorkspace)) }
+    let dailyBySource = AgentSource.allCases.map {
+        (source: $0, daily: dailyMock($0, codexWorkspace: codexWorkspace, fiveWorkspaces: fiveWorkspaces))
+    }
     let merged = ExternalParsersLogic.combineAttributedDailyBreakdowns(dailyBySource)
     func period(from firstKey: String) -> (PeriodUsage, UsageSourceBreakdown) {
         let inputs = dailyBySource.map { item in
@@ -485,7 +514,8 @@ func makeStore(
     let (week, weekSplit) = period(from: calendar.weekStartDayKey)
     let (month, monthSplit) = period(from: calendar.yearMonthKey)
     let activity = timeMock()
-    precondition(activity.overlaps && month.models.count == 8 && month.workspaces.count == (codexWorkspace == "Yab" ? 4 : 3))
+    let workspaceCount = (codexWorkspace == "Yab" ? 4 : 3) + (fiveWorkspaces ? 1 : 0)
+    precondition(activity.overlaps && month.models.count == 8 && month.workspaces.count == workspaceCount)
     s.today = today
     s.week = week
     s.month = month
@@ -521,6 +551,11 @@ func makeStore(
         "mia": WorkspaceGitOutcome(workspaceName: "mia", status: .nonGitDirectory),
         "Yab": WorkspaceGitOutcome(workspaceName: "Yab", status: .gitRepo, commitCount: 4, insertions: 214, deletions: 82),
     ]
+    if fiveWorkspaces {
+        s.workspaceGitOutcomes["CCCostMonitor"] = WorkspaceGitOutcome(
+            workspaceName: "CCCostMonitor", status: .gitRepo, commitCount: 5, insertions: 310, deletions: 94
+        )
+    }
     let quotaPrev = OAuthUsage(
         five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - 18), resets_at: resetIn(2.4), label: "Gemini Models"),
         seven_day: OAuthUsageWindow(utilization: max(0, claudeUsed - 4), resets_at: resetIn(3.8), label: "Claude & GPT · 5h"),
@@ -567,13 +602,36 @@ struct DemoPopover: View {
     let loc: Localizer
     var dark: Bool = false
     var notch: Bool = false
+    var earWidth: CGFloat = 112
 
     private var theme: AGYTheme {
-        AGYTheme(preset: store.themePreset, colorScheme: dark || notch ? .dark : .light, isNotch: notch)
+        AGYTheme(preset: store.themePreset, visualMode: store.visualMode,
+                 colorScheme: dark || notch ? .dark : .light, isNotch: notch)
     }
-    private var visibleTabs: [DisplayTab] { [.cost, .tokens, .time, .session, .subscription] }
+    private var presentation: EffectiveVisualPresentation { theme.presentation }
+    private var visibleTabs: [DisplayTab] {
+        store.hasPlanTabSurface ? [.cost, .tokens, .time, .session, .subscription] : [.cost, .tokens, .time, .session]
+    }
+    private var movesWordmarkToFooter: Bool {
+        notch && store.dataSources.hasMultipleSources && earWidth < 96
+    }
 
+    // Mirror MenuBarPanelRootView around the intrinsic content height, without
+    // PopoverView's live ScrollView and its initially estimated viewport.
     var body: some View {
+        if notch {
+            content
+        } else {
+            let shape = RoundedRectangle(cornerRadius: presentation.popoverCornerRadius, style: .continuous)
+            let border: Color = switch presentation.visualMode {
+            case .pila: presentation.isDark ? .white.opacity(0.10) : .black.opacity(0.08)
+            case .classic, .instrument: presentation.isDark ? .white.opacity(0.14) : .black.opacity(0.12)
+            }
+            content.clipShape(shape).overlay(shape.strokeBorder(border, lineWidth: 1))
+        }
+    }
+
+    private var content: some View {
         VStack(spacing: 0) {
             header
             panelBody
@@ -583,7 +641,7 @@ struct DemoPopover: View {
         .frame(width: notch ? AGYTheme.panelWidth + 36 : AGYTheme.panelWidth)
         .background(ZStack {
             notch ? Color.clear : theme.canvas
-            ArchivalGrainOverlay()
+            if presentation.usesArchivalGrain { ArchivalGrainOverlay() }
         })
         .environment(\.localizer, loc)
         .environment(\.agyTheme, theme)
@@ -600,15 +658,27 @@ struct DemoPopover: View {
             HStack(spacing: 0) {
                 HStack(spacing: 5) {
                     if multiple {
-                        monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
-                        Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
+                        if !movesWordmarkToFooter {
+                            monoText("KEEL", 9.5, weight: .semibold, color: theme.inkSecondary, tracking: 1.2)
+                                .lineLimit(1).fixedSize()
+                            Rectangle().fill(theme.hairlineStrong).frame(width: 1 / max(displayScale, 1), height: 10)
+                        }
                         AgentCommandStrip(store: store, sessionStore: store.sessionStore, iconSize: 13, bridgeWidth: 7)
                     } else if let source = store.dataSources.singleActiveSource {
                         SingleSourceHeader(source: source, sessionStore: store.sessionStore)
                     }
-                }.fixedSize().frame(width: 112, alignment: .leading)
-                Color.clear.frame(width: DemoNotch.cameraWidth + 12)
-                headerAccessory.frame(width: 112, height: 20, alignment: .trailing)
+                }
+                .fixedSize()
+                .scaleEffect(min(1, earWidth / 60), anchor: .leading)
+                .frame(width: earWidth, alignment: .leading)
+                Color.clear.frame(width: DemoNotch.cameraWidth(for: earWidth) + 12)
+                // A multi-source Plan has no accessory. Keep its ear in the layout
+                // so the source strip never shifts underneath the camera.
+                ZStack(alignment: .trailing) { headerAccessory }
+                    .frame(height: 20, alignment: .trailing).clipped()
+                    .frame(width: max(96, earWidth), alignment: .trailing)
+                    .scaleEffect(min(1, earWidth / 96), anchor: .trailing)
+                    .frame(width: earWidth, alignment: .trailing)
             }
             .frame(height: 32)
             .padding(.horizontal, 18).padding(.bottom, 4)
@@ -633,7 +703,7 @@ struct DemoPopover: View {
 
     private var panelBody: some View {
         VStack(spacing: 0) {
-            // Full-bleed Grid Tab Bar
+            // Production tab strip resolves its style from the effective theme.
             TelemetryTabBar(
                 items: visibleTabs,
                 selection: $store.selectedTab,
@@ -660,7 +730,7 @@ struct DemoPopover: View {
                     SessionTabView(
                         sessionStore: store.sessionStore,
                         visualMode: store.visualMode,
-                        showSourceBadges: true,
+                        showSourceBadges: store.dataSources.hasMultipleSources,
                         previewSnapshot: store.sessionStore.liveSnapshot
                     )
                 case .subscription:
@@ -670,10 +740,16 @@ struct DemoPopover: View {
 
             UpdateBannerStrip(updateService: store.updateService)
 
-            HairlineRule(showCrosshairs: true)
+            switch presentation.visualMode {
+            case .pila: Color.clear.frame(height: 6)
+            case .classic, .instrument: HairlineRule(showCrosshairs: true)
+            }
 
             // Bare Statusline Footer
             HStack(spacing: 6) {
+                if movesWordmarkToFooter {
+                    monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
+                }
                 let statusLabel: String? = {
                     if store.selectedTab == .subscription {
                         return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
@@ -686,10 +762,11 @@ struct DemoPopover: View {
                             .font(.system(size: 9, weight: .medium, design: .monospaced))
                             .foregroundColor(theme.inkSecondary)
                     }
-                    Text(statusLabel != nil ? "· ⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘T · ⌘I · ⌘E")
+                    let shortcuts = presentation.showsThemeShortcutHint ? "⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘I · ⌘E"
+                    Text(statusLabel != nil ? "· " + shortcuts : shortcuts)
                         .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                         .foregroundColor(theme.inkMuted)
-                }
+                }.lineLimit(1)
                 Spacer()
                 HStack(spacing: 4) {
                     Text(loc.language.displayName)
@@ -704,6 +781,7 @@ struct DemoPopover: View {
                     demoBareIcon("power")
                 }
             }
+            .frame(height: 22)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
         }
@@ -760,8 +838,13 @@ struct DemoPopover: View {
 struct DemoNotch: View {
     @ObservedObject var store: UsageStore
     let loc: Localizer
+    var earWidth: CGFloat = 112
 
-    static let cameraWidth: CGFloat = 185
+    // Inverse of PopoverView.earWidth, including the 6pt clearance on each side.
+    static func cameraWidth(for earWidth: CGFloat) -> CGFloat {
+        AGYTheme.panelWidth - 2 * earWidth - 12
+    }
+    private var cameraWidth: CGFloat { Self.cameraWidth(for: earWidth) }
     private let menuBarHeight: CGFloat = 32
 
     private var wallpaper: some View {
@@ -796,7 +879,7 @@ struct DemoNotch: View {
     private var camera: some View {
         NotchShape().fill(Color.black)
             .overlay(NotchShape().stroke(.white.opacity(0.10), lineWidth: 0.5))
-            .frame(width: Self.cameraWidth, height: menuBarHeight)
+            .frame(width: cameraWidth, height: menuBarHeight)
             .overlay(Circle().fill(Color(white: 0.08)).frame(width: 8, height: 8)
                 .overlay(Circle().fill(Color.indigo.opacity(0.36)).frame(width: 4, height: 4)))
     }
@@ -808,7 +891,7 @@ struct DemoNotch: View {
                 .tracking(0.8)
                 .foregroundColor(.white.opacity(0.88))
             CompactNotchView(store: store, sessionStore: sessions, vm: vm,
-                             notchWidth: Self.cameraWidth, notchHeight: menuBarHeight)
+                             notchWidth: cameraWidth, notchHeight: menuBarHeight)
                 .background(NotchShape().fill(.black))
                 .overlay(NotchShape().stroke(.white.opacity(0.18), lineWidth: 1))
         }.fixedSize()
@@ -816,7 +899,7 @@ struct DemoNotch: View {
 
     private var liveWingPreview: some View {
         let vm = NotchViewModel()
-        vm.closedNotchSize = CGSize(width: Self.cameraWidth, height: menuBarHeight)
+        vm.closedNotchSize = CGSize(width: cameraWidth, height: menuBarHeight)
         vm.activeWing = .waiting(
             sessionId: "b2bb0001-0000-0000-0000-000000000001",
             workspace: "hyperframes",
@@ -849,7 +932,7 @@ struct DemoNotch: View {
     // Height checks measure the app window without the gallery's two captioned pills.
     var expandedPanel: some View {
         let shape = NotchShape(topCornerRadius: NotchShape.open.top, bottomCornerRadius: NotchShape.open.bottom)
-        return DemoPopover(store: store, loc: loc, dark: true, notch: true)
+        return DemoPopover(store: store, loc: loc, dark: true, notch: true, earWidth: earWidth)
             .fixedSize()
             .padding(.bottom, 14)
             .background(shape.fill(.black))
@@ -883,7 +966,8 @@ func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 
         fatalError("Failed to render \(name)")
     }
     let out = URL(fileURLWithPath: dir).appendingPathComponent("\(name).png")
-    precondition(!png.isEmpty && rep.pixelsWide == Int((img.size.width * scale).rounded())
+    precondition(!png.isEmpty && rep.pixelsWide > 0 && rep.pixelsHigh > 0
+                 && rep.pixelsWide == Int((img.size.width * scale).rounded())
                  && rep.pixelsHigh == Int((img.size.height * scale).rounded()), "Invalid bitmap dimensions for \(name)")
     do { try png.write(to: out, options: .atomic) }
     catch { fatalError("Cannot write \(out.path): \(error)") }
@@ -898,13 +982,95 @@ func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 
     return img.size
 }
 
+@MainActor
+private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer) throws {
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let budget = notch ? PanelHeightBudget.notchMaxWindowHeight : PanelHeightBudget.menuBarMaxPanelHeight
+    var overflow = false
+    func fixture(_ tab: DisplayTab, _ range: TimeRange = .week, fiveWorkspaces: Bool = false) -> UsageStore {
+        makeStore(tab: tab, range: range, notch: notch, preset: .google, visualMode: .pila,
+                  fiveWorkspaces: fiveWorkspaces)
+    }
+    func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112) {
+        let name = (notch ? "notch-pila-" : "pila-") + suffix
+        let size: CGSize
+        if notch {
+            let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth).expandedPanel
+            size = render(name, panel, to: dir, maxHeightBudget: budget)
+        } else {
+            let panel = DemoPopover(store: store, loc: loc, dark: dark)
+            size = render(name, panel, to: dir, maxHeightBudget: budget)
+        }
+        precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
+        if size.height > budget { overflow = true }
+    }
+
+    capture("cost", fixture(.cost, fiveWorkspaces: true))
+    capture("session", fixture(.session))
+    capture("plan", fixture(.subscription))
+    if notch {
+        let tokens = fixture(.tokens)
+        for width in [60, 95, 96, 112] {
+            capture("ear-\(width)", tokens, earWidth: CGFloat(width))
+        }
+    } else {
+        capture("tokens", fixture(.tokens))
+        capture("time-week", fixture(.time, .week))
+        capture("time-month", fixture(.time, .month))
+        capture("time-year", fixture(.time, .year))
+
+        let empty = fixture(.cost)
+        empty.currentMonthLoadPhase = .empty
+        capture("empty", empty)
+
+        // Use the three-workspace dataset for the expanded drawer, as in v23.
+        let drill = makeStore(tab: .cost, preset: .google, visualMode: .pila, codexWorkspace: "mia")
+        let workspace = drill.month!.workspaces.first { $0.name == "Keel" }!
+        let target = CostDrillDownTarget.workspace(name: workspace.name, expectedCostUSD: workspace.cost)
+        let sessions = [
+            SessionSummaryDigest(id: "s1", title: "Keel usage audit", workspaceLabel: workspace.name,
+                                 topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20,
+                                 totalTokens: 4_200_000, isPlayable: true, source: .antigravity),
+        ]
+        drill.costDrillDown = CostDrillDownState(phase: .loaded(target: target, sessions: sessions), generation: 1)
+        capture("drilldown", drill)
+
+        let replay = fixture(.session)
+        replay.sessionStore.deckMode = .blackBox
+        precondition(replay.sessionStore.replayState.activeReplay != nil)
+        capture("replay", replay)
+
+        let plan = fixture(.subscription)
+        let now = Date()
+        let retryAt = now.addingTimeInterval(15 * 60)
+        plan.setPreviewMultiSource(state: plan.dataSources, quotas: [
+            .codex: .ready(snapshot: unobservedCodexQuota(now), source: .live, updatedAt: now, notice: .none),
+            .claudeCode: .failed(error: .rateLimited, retryAt: retryAt)
+        ])
+        precondition(plan.planSourceSummary(for: .antigravity).status == .ready)
+        precondition(plan.planSourceSummary(for: .codex).status == .unobserved)
+        precondition(plan.planSourceSummary(for: .claudeCode).status == .failed(error: .rateLimited, retryAt: retryAt))
+        capture("plan-unobserved-429", plan)
+    }
+    if overflow { exit(2) }
+}
+
 @main
 struct RenderApp {
-    @MainActor static func main() {
+    @MainActor static func main() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let loc = Localizer(language: .en)
         let args = Array(CommandLine.arguments.dropFirst())
+
+        if let mode = args.first, ["--pila", "--dark-pila", "--notch-pila"].contains(mode) {
+            guard args.count == 2, !args[1].isEmpty, !args[1].hasPrefix("--") else {
+                fputs("Usage: \(mode) <output-directory>\n", stderr)
+                exit(64)
+            }
+            try renderPila(to: args[1], dark: mode != "--pila", notch: mode == "--notch-pila", loc: loc)
+            return
+        }
 
         if let updIdx = args.firstIndex(of: "--update-banner"), updIdx + 1 < args.count {
             let dir = args[updIdx + 1]
@@ -1161,19 +1327,7 @@ struct RenderApp {
                 planTier: codexExpiredUsage.planTier,
                 planSnapshot: PlanQuotaSnapshot(codex: codexExpiredUsage, planTier: codexExpiredUsage.planTier)
             )
-            let codexAuthOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
-                rateLimits: [:],
-                authPlanTier: "ChatGPT Pro",
-                authEmail: "demo@openai.demo",
-                hasAuth: true,
-                now: nowTs
-            )!
-            let codexAuthOnlyQuota = OAuthUsage(
-                codex: codexAuthOnlyUsage,
-                five_hour: OAuthUsageWindow(utilization: 0),
-                planTier: codexAuthOnlyUsage.planTier,
-                planSnapshot: PlanQuotaSnapshot(codex: codexAuthOnlyUsage, planTier: codexAuthOnlyUsage.planTier)
-            )
+            let codexAuthOnlyQuota = unobservedCodexQuota(nowTs)
             let multiQuotas: [AgentSource: QuotaPhase<OAuthUsage>] = [
                 .codex: .ready(snapshot: codexQuota, source: .live, updatedAt: nowTs, notice: .none),
                 .claudeCode: .ready(snapshot: claudeQuota, source: .live, updatedAt: nowTs, notice: .none),

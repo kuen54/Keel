@@ -24,6 +24,17 @@ private final class SessionMonitorState {
     var onKeyAction: ((SessionKeyAction) -> Bool)?
     var focusedActionTokens: Set<UUID> = []
 
+    // A path node may have no childSessionKey. Link the two views by row state directly.
+    private weak var pathHover: LiveRowHoverState?
+
+    @MainActor
+    func setPathHover(_ next: LiveRowHoverState?) {
+        guard pathHover !== next else { return }
+        pathHover?.setHovered(false)
+        pathHover = next
+        next?.setHovered(true)
+    }
+
     var hasFocusedActionControl: Bool { !focusedActionTokens.isEmpty }
 
     func setActionFocused(_ token: UUID, focused: Bool) {
@@ -177,7 +188,8 @@ struct SessionTabView: View {
             selectedRowKey: initialDeck.selectedRowKey,
             revealedDelegationKey: initialDeck.pendingScrollTarget?.delegationKey,
             availableListHeightPt: availableListHeightPt,
-            activeSources: sessionStore.activeSources
+            activeSources: sessionStore.activeSources,
+            visualMode: visualMode
         )
         _snapshot = State(initialValue: initialSnap)
         _deckMode = State(initialValue: sessionStore.deckMode)
@@ -213,7 +225,8 @@ struct SessionTabView: View {
             revealedDelegationKey: revealedDelegationKey,
             availableListHeightPt: availableListHeightPt,
             usesLargeTypeForChildren: usesLargeTypeForChildren,
-            activeSources: sessionStore.activeSources
+            activeSources: sessionStore.activeSources,
+            visualMode: visualMode
         )
     }
 
@@ -488,8 +501,14 @@ struct SessionTabView: View {
         let hintKey = activeJumpHint
 
         VStack(spacing: 0) {
-            filterStrip(projection: proj, mode: mode)
-            HairlineRule(showCrosshairs: true)
+            switch visualMode {
+            case .classic, .instrument:
+                filterStrip(projection: proj, mode: mode)
+                HairlineRule(showCrosshairs: true)
+            case .pila:
+                Color.clear.frame(height: 8)
+                if mode == .blackBox { pilaReplayHeader }
+            }
 
             if mode == .blackBox {
                 SessionReplayDeckView(
@@ -497,65 +516,22 @@ struct SessionTabView: View {
                     isActiveMode: mode == .blackBox && isActiveTab,
                     keyboardTrigger: replayKeyTrigger
                 )
-            } else if proj.filteredLiveCount == 0 {
-                TelemetryStateBox(
-                    icon: "bubble.left.and.bubble.right",
-                    tint: theme.inkMuted,
-                    text: loc(showSourceIcons ? "sessionEmptyMulti" : "sessionEmpty"),
-                    height: 130
-                )
-                HairlineRule(showCrosshairs: false)
-                SpecimenColophon(note: loc("navKeyHint"), figure: "FIG. 04", plate: "Plate IV", isNoteMonospaced: true)
             } else {
-                if visualMode == .instrument {
-                    AgentTelemetryRadarView(
-                        snapshot: snap,
-                        projection: proj,
-                        sessionStore: sessionStore,
-                        selectedRowKey: deck.selectedRowKey,
-                        showSourceIcons: showSourceIcons,
-                        hoverObservable: hoverBox.observable,
-                        onSelectRoot: { handleRootTapOrActivate($0.sessionKey) },
-                        onSelectDelegation: { dk, pk in handleRadarDelegationSelect(dk, parentKey: pk) }
-                    )
-                    .equatable()
-                    HairlineRule(showCrosshairs: true)
-                }
-
-                if let hintKey {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle").font(.system(size: 9.5)).foregroundColor(theme.accent)
-                        monoText(loc(hintKey), 9, color: theme.inkPrimary).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                switch visualMode {
+                case .classic:
+                    legacyLiveDeck(proj, snap, showSourceIcons, hintKey, showRadar: false)
+                case .instrument:
+                    legacyLiveDeck(proj, snap, showSourceIcons, hintKey, showRadar: true)
+                case .pila:
+                    if let hintKey {
+                        PilaStateCard(glyph: .flag, title: loc(hintKey))
+                            .padding(.horizontal, 12).padding(.bottom, 8)
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(theme.accent.opacity(theme.isDark ? 0.10 : 0.06))
-                    .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 1.5) }
-                    .transition(.opacity)
-                    HairlineRule(showCrosshairs: false)
+                    PilaLiveDeckHost(sessionStore: sessionStore) { tps in
+                        pilaInput(projection: proj, snapshot: snap, liveTPS: tps)
+                    }
+                    .onDisappear { monitorState.setPathHover(nil) }
                 }
-
-                if !proj.attentionGroups.isEmpty || !proj.attentionPassthroughRows.isEmpty {
-                    needsAttentionSection(groups: proj.attentionGroups, snapshot: snap, projection: proj, showSourceIcons: showSourceIcons)
-                    if !proj.workspaceSections.isEmpty { HairlineRule(showCrosshairs: true) }
-                }
-
-                ForEach(Array(proj.workspaceSections.enumerated()), id: \.element.id) { idx, section in
-                    workspaceSectionView(section, snapshot: snap, projection: proj, showSourceIcons: showSourceIcons)
-                    if idx < proj.workspaceSections.count - 1 { HairlineRule(showCrosshairs: true) }
-                }
-
-                if proj.orderedRowKeys.isEmpty {
-                    monoText("—", 11, color: theme.inkMuted).frame(maxWidth: .infinity).padding(.vertical, 22)
-                }
-
-                HairlineRule(showCrosshairs: false)
-                SpecimenColophon(
-                    note: loc(proj.hasAnyDelegation ? "navKeyHintLive" : "navKeyHint"),
-                    figure: "FIG. 04",
-                    plate: "Plate IV",
-                    isNoteMonospaced: true
-                )
             }
         }
         .modifier(LiveTabLifecycleModifier(
@@ -565,6 +541,7 @@ struct SessionTabView: View {
             isPanelVisible: isPanelVisible,
             reduceMotion: reduceMotion,
             jumpHint: hintKey,
+            visualMode: visualMode,
             availableListHeightPt: availableListHeightPt,
             usesLargeTypeForChildren: usesLargeTypeForChildren,
             layoutSignature: proj.layoutSignature,
@@ -606,6 +583,7 @@ struct SessionTabView: View {
                 }
             },
             onLayoutInputsChanged: {
+                monitorState.onKeyAction = { action in handleRoutedKeyAction(action) }
                 let updated = refreshCachedProjection()
                 onLayoutSignatureChange?(updated.layoutSignature, hasTransientHeight)
             },
@@ -616,6 +594,7 @@ struct SessionTabView: View {
                 if visible { refreshCodexHandler() }
                 monitorState.isPanelVisible = visible
                 if !visible {
+                    monitorState.setPathHover(nil)
                     hoveredFilter = nil
                     hoveredMode = nil
                     hoverBox.observable.endHover()
@@ -654,6 +633,186 @@ struct SessionTabView: View {
                 hoverBox.observable.endHover()
             }
         ))
+    }
+
+    @ViewBuilder
+    private func legacyLiveDeck(_ proj: LiveProjection, _ snap: LiveSessionSnapshot,
+                                _ showSourceIcons: Bool, _ hintKey: String?, showRadar: Bool) -> some View {
+        if proj.filteredLiveCount == 0 {
+            TelemetryStateBox(
+                icon: "bubble.left.and.bubble.right",
+                tint: theme.inkMuted,
+                text: loc(showSourceIcons ? "sessionEmptyMulti" : "sessionEmpty"),
+                height: 130
+            )
+            HairlineRule(showCrosshairs: false)
+            SpecimenColophon(note: loc("navKeyHint"), figure: "FIG. 04", plate: "Plate IV", isNoteMonospaced: true)
+        } else {
+            if showRadar {
+                AgentTelemetryRadarView(
+                    snapshot: snap,
+                    projection: proj,
+                    sessionStore: sessionStore,
+                    selectedRowKey: deck.selectedRowKey,
+                    showSourceIcons: showSourceIcons,
+                    hoverObservable: hoverBox.observable,
+                    onSelectRoot: { handleRootTapOrActivate($0.sessionKey) },
+                    onSelectDelegation: { dk, pk in handleRadarDelegationSelect(dk, parentKey: pk) }
+                )
+                .equatable()
+                HairlineRule(showCrosshairs: true)
+            }
+
+            if let hintKey {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle").font(.system(size: 9.5)).foregroundColor(theme.accent)
+                    monoText(loc(hintKey), 9, color: theme.inkPrimary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(theme.accent.opacity(theme.isDark ? 0.10 : 0.06))
+                .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 1.5) }
+                .transition(.opacity)
+                HairlineRule(showCrosshairs: false)
+            }
+
+            if !proj.attentionGroups.isEmpty || !proj.attentionPassthroughRows.isEmpty {
+                needsAttentionSection(groups: proj.attentionGroups, snapshot: snap, projection: proj, showSourceIcons: showSourceIcons)
+                if !proj.workspaceSections.isEmpty { HairlineRule(showCrosshairs: true) }
+            }
+
+            ForEach(Array(proj.workspaceSections.enumerated()), id: \.element.id) { idx, section in
+                workspaceSectionView(section, snapshot: snap, projection: proj, showSourceIcons: showSourceIcons)
+                if idx < proj.workspaceSections.count - 1 { HairlineRule(showCrosshairs: true) }
+            }
+
+            if proj.orderedRowKeys.isEmpty {
+                monoText("—", 11, color: theme.inkMuted).frame(maxWidth: .infinity).padding(.vertical, 22)
+            }
+
+            HairlineRule(showCrosshairs: false)
+            SpecimenColophon(
+                note: loc(proj.hasAnyDelegation ? "navKeyHintLive" : "navKeyHint"),
+                figure: "FIG. 04",
+                plate: "Plate IV",
+                isNoteMonospaced: true
+            )
+        }
+    }
+
+    private var pilaReplayHeader: some View {
+        HStack {
+            monoText(loc("replayDeckHeaderTag"), 8.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
+            Spacer()
+            HStack(spacing: 0) {
+                pilaModePill(.live, label: loc("sessionModeLive"))
+                pilaModePill(.blackBox, label: loc("sessionModeBlackBox"))
+            }
+            .padding(1).background(theme.pila.cardCool, in: Capsule())
+        }
+        .padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    private func pilaModePill(_ mode: SessionDeckMode, label: String) -> some View {
+        let selected = mode == activeDeckMode
+        return monoText(label, 8.5, weight: selected ? .semibold : .regular,
+                        color: selected ? theme.pila.inkPrimary : theme.pila.readableMetaInk)
+            .padding(.horizontal, 7).frame(minHeight: 24)
+            .background(selected || hoveredMode == mode ? theme.pila.cardElevated : .clear, in: Capsule())
+            .modifier(TelemetryStaticSafeActionModifier(
+                isStaticRender: isStaticRender, cursorToken: "session-pila-\(label)", enabled: true,
+                helpText: label, a11yLabel: label, isSelected: selected,
+                onHoverChanged: { hoveredMode = $0 ? mode : (hoveredMode == mode ? nil : hoveredMode) },
+                onActivate: { switchDeckMode(mode) }
+            ))
+    }
+
+    private func selectFilter(_ filter: SessionStatusFilter) {
+        let projection = buildProjection(
+            for: activeSnapshot, filter: filter, expandedMoreParents: deck.expandedMoreParents,
+            expandedDetailKey: deck.expandedDetailKey, expandedOrphanKey: expandedOrphanKey,
+            selectedRowKey: deck.selectedRowKey
+        )
+        dispatchDeck(.selectFilterProjected(filter, projection: projection))
+    }
+
+    private func pilaInput(projection: LiveProjection, snapshot: LiveSessionSnapshot,
+                           liveTPS: LiveTPSSnapshot) -> PilaLiveDeckInput {
+        let actions = PilaLiveDeckActions(
+            onSelectFilter: selectFilter,
+            onSelectDeckMode: switchDeckMode,
+            onSelectRow: { row in
+                guard cachedProjection.orderedRowKeys.contains(row) else { return }
+                dispatchDeck(.clearScrollTarget)
+                deck.selectedRowKey = row
+                deck.selectedSessionId = row.rootSessionKey?.rawId
+            },
+            onActivateRoot: { dispatchDeck(.activateRow(.root($0), projection: cachedProjection)) },
+            onActivateDelegation: { fingerprint in
+                guard let item = projection.delegationByKey[fingerprint.key],
+                      cachedProjection.visibleDelegationKeys.contains(fingerprint.key),
+                      fingerprint.sourceAuthEpoch == sessionStore.liveSnapshot.sourceAuthEpoch else { return }
+                if sessionStore.canFocusInteractiveChild(for: item) {
+                    sessionStore.focusInteractiveChild(for: fingerprint)
+                } else {
+                    openVerifiedDelegationReplay(fingerprint: fingerprint)
+                }
+            },
+            onToggleDetail: { dispatchDeck(.toggleDetail($0, projection: cachedProjection)) },
+            onToggleOrphanDetail: toggleOrphanDetail,
+            onExpandMore: { dispatchDeck(.expandMore(parentKey: $0, projection: cachedProjection)) },
+            onCollapseMore: { dispatchDeck(.collapseMore(parentKey: $0, projection: cachedProjection)) },
+            onCopyCompact: { dispatchDeck(.requestCopyCompact($0, projection: cachedProjection)) },
+            onOpenReplay: openPilaReplay,
+            onOpenDelegationAction: { fingerprint, action in
+                // Orphan detail actions publish feedback on the root row, not a phantom child.
+                let row: LiveRowKey? = projection.visibleDelegationKeys.contains(fingerprint.key)
+                    ? LiveRowKey.delegation(fingerprint.key)
+                    : projection.rootGroupByKey.first { $0.value.orphanDelegation?.key == fingerprint.key }.map { LiveRowKey.root($0.key) }
+                guard let row, cachedProjection.orderedRowKeys.contains(row),
+                      fingerprint.sourceAuthEpoch == sessionStore.liveSnapshot.sourceAuthEpoch else {
+                    sessionStore.showTransientHint("taskUpdated")
+                    return
+                }
+                switch action {
+                case .parent: sessionStore.jumpToVerifiedDelegationParent(for: fingerprint)
+                case .codex: sessionStore.openDelegationInCodexApp(key: fingerprint.key, fingerprint: fingerprint)
+                case .copy(let copy): performVerifiedDelegationCopy(fingerprint: fingerprint, rowKey: row, action: copy)
+                case .starting, .none: break
+                }
+            },
+            onHoverRow: { row in
+                monitorState.setPathHover(row.map { hoverBox.observable.rowState(for: $0) })
+            }
+        )
+        return PilaLiveDeckInput(
+            pathInput: PilaLivePathInput(projection: projection, selectedRowKey: deck.selectedRowKey,
+                                         expandedParentKeys: deck.expandedMoreParents, liveTPS: liveTPS),
+            snapshot: snapshot, filter: deck.filter, deckMode: activeDeckMode,
+            expandedDetailKey: deck.expandedDetailKey, expandedOrphanKey: expandedOrphanKey,
+            showSourceBadges: showSourceBadges, codexHandlerAvailable: codexHandlerAvailable,
+            hoverBox: isStaticRender ? nil : hoverBox, copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox,
+            actions: actions
+        )
+    }
+
+    private func openPilaReplay(_ row: LiveRowKey, fingerprint: DelegationActionFingerprint?) {
+        guard cachedProjection.orderedRowKeys.contains(row) else { return }
+        if let fingerprint {
+            guard fingerprint.sourceAuthEpoch == sessionStore.liveSnapshot.sourceAuthEpoch else {
+                sessionStore.showTransientHint("taskUpdated")
+                return
+            }
+            if row.rootSessionKey != nil, fingerprint.rootSessionKey == nil, fingerprint.parentSessionKey == nil,
+               let thread = fingerprint.verifiedThreadId, !SessionLogic.isSyntheticTemporarySessionId(thread) {
+                openVerifiedStandaloneReplay(fingerprint: fingerprint)
+            } else {
+                openVerifiedDelegationReplay(fingerprint: fingerprint)
+            }
+        } else if let key = row.rootSessionKey, let group = cachedProjection.rootGroupByKey[key],
+                  group.orphanDelegation == nil {
+            openSessionReplay(group.session)
+        }
     }
 
     private func handleRoutedKeyAction(_ action: SessionKeyAction) -> Bool {
@@ -727,18 +886,7 @@ struct SessionTabView: View {
                             chipBody
                                 .contentShape(Rectangle())
                                 .onHover { hoveredFilter = $0 ? item.kind : (hoveredFilter == item.kind ? nil : hoveredFilter) }
-                                .onTapGesture {
-                                    let nextProj = buildProjection(
-                                        for: activeSnapshot,
-                                        filter: item.kind,
-                                        expandedMoreParents: deck.expandedMoreParents,
-                                        expandedDetailKey: deck.expandedDetailKey,
-                                        expandedOrphanKey: expandedOrphanKey,
-                                        selectedRowKey: deck.selectedRowKey
-                                    )
-                                    // R2 P1-5: dispatchDeck(.selectFilterProjected) reports unified (layoutSignature, hasTransientHeight).
-                                    dispatchDeck(.selectFilterProjected(item.kind, projection: nextProj))
-                                }
+                                .onTapGesture { selectFilter(item.kind) }
                                 .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                                 .accessibilityLabel("\(item.label) \(item.count)")
                         }
@@ -1093,6 +1241,23 @@ struct SessionTabView: View {
 
 // MARK: - Static-Render-Safe Lifecycle & Subscriptions
 
+// Keep high-frequency TPS ticks local to the Pila deck, outside projection and layout reconciliation.
+private struct PilaLiveDeckHost: View {
+    let sessionStore: SessionStore
+    let input: (LiveTPSSnapshot) -> PilaLiveDeckInput
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @State private var liveTPS: LiveTPSSnapshot?
+
+    var body: some View {
+        if isStaticRender {
+            PilaLiveDeckView(input: input(sessionStore.liveTPS))
+        } else {
+            PilaLiveDeckView(input: input(liveTPS ?? sessionStore.liveTPS))
+                .onReceive(sessionStore.$liveTPS.removeDuplicates()) { liveTPS = $0 }
+        }
+    }
+}
+
 private struct LiveTabLifecycleModifier: ViewModifier {
     @FocusedValue(\.telemetryAction) private var focusedAction
     @State private var actionToken = UUID()
@@ -1102,6 +1267,7 @@ private struct LiveTabLifecycleModifier: ViewModifier {
     let isPanelVisible: Bool
     let reduceMotion: Bool
     let jumpHint: String?
+    let visualMode: TelemetryVisualMode
     let availableListHeightPt: Double?
     let usesLargeTypeForChildren: Bool
     let layoutSignature: LiveLayoutSignature
@@ -1138,6 +1304,7 @@ private struct LiveTabLifecycleModifier: ViewModifier {
                 // R2 P1-3: Deliver reveal strictly after `@Published` state mutation completes on main queue.
                 .onReceive(sessionStore.$pendingLiveReveal.compactMap { $0 }.removeDuplicates().receive(on: DispatchQueue.main)) { onPendingReveal($0) }
                 .onReceive(sessionStore.$standaloneReplayProbeRevision.removeDuplicates()) { onStandaloneProbeRev($0) }
+                .onChange(of: visualMode) { _ in onLayoutInputsChanged() }
                 .onChange(of: availableListHeightPt) { _ in onLayoutInputsChanged() }
                 .onChange(of: usesLargeTypeForChildren) { _ in onLayoutInputsChanged() }
                 .onChange(of: layoutSignature) { onLayoutSignature($0) }

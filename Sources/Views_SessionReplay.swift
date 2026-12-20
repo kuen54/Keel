@@ -193,6 +193,15 @@ private func collectAnomalySpans(from tl: ReplayTimeline) -> (waits: [ReplaySegm
     return (waits, retries)
 }
 
+private extension AGYTheme {
+    var usesPilaReplay: Bool {
+        switch visualMode {
+        case .classic, .instrument: return false
+        case .pila: return true
+        }
+    }
+}
+
 // MARK: - Top-Level Replay Deck
 
 struct SessionReplayDeckView: View {
@@ -267,7 +276,49 @@ struct SessionReplayDeckView: View {
         return missions.isEmpty ? nil : 0
     }
 
-    var body: some View {
+    @ViewBuilder
+    private var deckContent: some View {
+        switch theme.visualMode {
+        case .classic, .instrument: legacyDeck
+        case .pila:
+            VStack(spacing: 8) {
+                if sessionStore.isReplayIndexLoading && missions.isEmpty && timelinePhase.timeline == nil {
+                    PilaSkeletonCard(title: loc("replayLoadingIndex"))
+                } else if let notice = sessionStore.activeReplayTargetNotice, timelinePhase == .idle || timelinePhase.isUnavailable {
+                    if !missions.isEmpty { PilaCard(tone: .cool) { missionSelectorStrip } }
+                    PilaStateCard(glyph: .flag, title: loc(notice.localizationKey))
+                } else if missions.isEmpty && timelinePhase == .idle {
+                    PilaStateCard(title: loc("replayEmpty"))
+                } else {
+                    PilaCard(tone: .cool) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            missionSelectorStrip
+                            if let notice = sessionStore.activeReplayTargetNotice {
+                                replayTargetNoticeBanner(notice)
+                            }
+                            if case .loaded(let tl) = timelinePhase {
+                                let spans = anomalySpans(for: tl)
+                                scrubberSection(tl: tl, progress: progress, currentSec: progress * max(0, tl.totalDurationSec),
+                                                waits: spans.0, retries: spans.1)
+                            }
+                        }
+                        .padding(.vertical, 5)
+                    }
+                    switch timelinePhase {
+                    case .loaded(let tl): replayBody(for: tl)
+                    case .loading: PilaSkeletonCard(title: loc("replayLoadingTimeline"))
+                    case .unavailable: PilaStateCard(glyph: .flag, title: loc("replayTimelineUnavailable"))
+                    case .idle: PilaStateCard(title: loc("replayEmpty"))
+                    }
+                }
+                monoText(loc("replayColophonHint"), 8.5, color: theme.pila.readableMetaInk)
+                    .padding(.bottom, 4)
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private var legacyDeck: some View {
         VStack(spacing: 0) {
             if sessionStore.isReplayIndexLoading && missions.isEmpty && timelinePhase.timeline == nil {
                 loadingBanner(loc("replayLoadingIndex"))
@@ -296,65 +347,72 @@ struct SessionReplayDeckView: View {
             HairlineRule(showCrosshairs: false)
             SpecimenColophon(note: loc("replayColophonHint"), figure: "BLACK BOX", plate: "Plate IV", isNoteMonospaced: true)
         }
-        .onReceive(sessionStore.$activeSources.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
-            reconcileSelection()
-        }
-        .onChange(of: missions.map(\.id)) { _ in reconcileSelection() }
-        .onChange(of: selectionIsFilteredOut) { if $0 { reconcileSelection() } }
-        .onChange(of: sessionStore.isReplayIndexLoading) { if !$0 { reconcileSelection() } }
-        .onChange(of: timelinePhase) { syncTimelinePhase($0) }
-        .onChange(of: sessionStore.replayState.targetFocusGeneration) { _ in
-            applyResolvedDelegationFocusIfPresent()
-        }
-        .onChange(of: ReplayPlaybackGate(isActive: isPlaybackActive, reduceMotion: reduceMotion)) { gate in
-            timerBox.isActive = gate.isActive
-            timerBox.reduceMotion = gate.reduceMotion
-            dispatchPlayback(.setActive(gate.isActive, reduceMotion: gate.reduceMotion))
-        }
-        .onChange(of: hapticsEnabled) { timerBox.hapticsEnabled = $0 }
-        .onChange(of: keyboardTrigger) { trigger in
-            guard let trigger, isPlaybackActive, case .loaded(let tl) = timelinePhase else { return }
-            switch trigger.command {
-            case .togglePlay: dispatchPlayback(.togglePlay(durationSec: tl.totalDurationSec, isActive: isPlaybackActive, reduceMotion: reduceMotion))
-            case .stepPrev:   dispatchPlayback(.stepPrev(timeline: tl))
-            case .stepNext:   dispatchPlayback(.stepNext(timeline: tl))
+    }
+
+    var body: some View {
+        deckContent
+            .onReceive(sessionStore.$activeSources.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
+                reconcileSelection()
             }
-        }
-        .onAppear {
-            timerBox.isActive = isPlaybackActive
-            timerBox.reduceMotion = reduceMotion
-            timerBox.hapticsEnabled = hapticsEnabled
-            syncTimelinePhase(timelinePhase)
-        }
-        .onChange(of: isPanelVisible) { visible in
-            if !visible {
+            .onChange(of: missions.map(\.id)) { _ in reconcileSelection() }
+            .onChange(of: selectionIsFilteredOut) { if $0 { reconcileSelection() } }
+            .onChange(of: sessionStore.isReplayIndexLoading) { if !$0 { reconcileSelection() } }
+            .onChange(of: timelinePhase) { syncTimelinePhase($0) }
+            .onChange(of: sessionStore.replayState.targetFocusGeneration) { _ in
+                applyResolvedDelegationFocusIfPresent()
+            }
+            .onChange(of: ReplayPlaybackGate(isActive: isPlaybackActive, reduceMotion: reduceMotion)) { gate in
+                timerBox.isActive = gate.isActive
+                timerBox.reduceMotion = gate.reduceMotion
+                dispatchPlayback(.setActive(gate.isActive, reduceMotion: gate.reduceMotion))
+            }
+            .onChange(of: hapticsEnabled) { timerBox.hapticsEnabled = $0 }
+            .onChange(of: keyboardTrigger) { trigger in
+                guard let trigger, isPlaybackActive, case .loaded(let tl) = timelinePhase else { return }
+                switch trigger.command {
+                case .togglePlay: dispatchPlayback(.togglePlay(durationSec: tl.totalDurationSec, isActive: isPlaybackActive, reduceMotion: reduceMotion))
+                case .stepPrev:   dispatchPlayback(.stepPrev(timeline: tl))
+                case .stepNext:   dispatchPlayback(.stepNext(timeline: tl))
+                }
+            }
+            .onAppear {
+                timerBox.isActive = isPlaybackActive
+                timerBox.reduceMotion = reduceMotion
+                timerBox.hapticsEnabled = hapticsEnabled
+                syncTimelinePhase(timelinePhase)
+            }
+            .onChange(of: isPanelVisible) { visible in
+                if !visible {
+                    hoverBox.radarHover.endHover()
+                    hoverBox.waterfallHover.clear()
+                }
+            }
+            .onDisappear {
+                timerBox.isActive = false
+                dispatchPlayback(.setActive(false, reduceMotion: reduceMotion))
+                stopPlaybackTimer()
                 hoverBox.radarHover.endHover()
                 hoverBox.waterfallHover.clear()
             }
-        }
-        .onDisappear {
-            timerBox.isActive = false
-            dispatchPlayback(.setActive(false, reduceMotion: reduceMotion))
-            stopPlaybackTimer()
-            hoverBox.radarHover.endHover()
-            hoverBox.waterfallHover.clear()
-        }
+    }
+
+    private var progress: Double {
+        playback.progress.isFinite ? min(1, max(0, playback.progress)) : 0
+    }
+
+    private func anomalySpans(for tl: ReplayTimeline) -> ([ReplaySegment], [ReplaySegment]) {
+        if let cachedWaits, let cachedRetries { return (cachedWaits, cachedRetries) }
+        return collectAnomalySpans(from: tl)
     }
 
     @ViewBuilder
     private func replayBody(for tl: ReplayTimeline) -> some View {
-        let clamped = playback.progress.isFinite ? min(1, max(0, playback.progress)) : 0
-        let nodes = ReplayRadarLayoutCache.nodes(for: tl)
+        let clamped = progress
         let snapshot = ReplayLogic.evaluateFrame(timeline: tl, progress: clamped, sweepPhaseDeg: isStaticRender ? nil : playback.sweepAngleDeg)
-        let spans = (cachedWaits != nil && cachedRetries != nil) ? (cachedWaits!, cachedRetries!) : collectAnomalySpans(from: tl)
         let isScrubbing: Bool = { if case .scrubbing = playback.playPhase { return true }; return false }()
         let focusedTrackId = sessionStore.activeReplayDelegationFocus?.trackId
         let focusedDelegationRound = sessionStore.activeReplayDelegationFocus?.delegationKey.round
-        radarSection(tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId)
-        HairlineRule(showCrosshairs: true)
-        scrubberSection(tl: tl, progress: clamped, currentSec: snapshot.currentSec, waits: spans.0, retries: spans.1)
-        HairlineRule(showCrosshairs: true)
-        ReplayWaterfallSection(
+        let events = ReplayWaterfallSection(
             tl: tl,
             progress: clamped,
             snapshot: snapshot,
@@ -368,8 +426,26 @@ struct SessionReplayDeckView: View {
             onSeekToTrack: { seekToTrack($0, timeline: tl) },
             onSeekImmediate: { seekImmediate(to: $0, timeline: tl) }
         )
-        HairlineRule(showCrosshairs: false)
-        forensicsKPIStrip(tl: tl)
+        switch theme.visualMode {
+        case .classic, .instrument:
+            let nodes = ReplayRadarLayoutCache.nodes(for: tl)
+            let spans = anomalySpans(for: tl)
+            radarSection(tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId)
+            HairlineRule(showCrosshairs: true)
+            scrubberSection(tl: tl, progress: clamped, currentSec: snapshot.currentSec, waits: spans.0, retries: spans.1)
+            HairlineRule(showCrosshairs: true)
+            events
+            HairlineRule(showCrosshairs: false)
+            forensicsKPIStrip(tl: tl)
+        case .pila:
+            PilaCard(tone: .warm) {
+                VStack(spacing: 4) {
+                    events
+                    forensicsKPIStrip(tl: tl)
+                }
+                .padding(.vertical, 5)
+            }
+        }
     }
 
     private func syncTimelinePhase(_ phase: ReplayTimelinePhase) {
@@ -424,8 +500,12 @@ struct SessionReplayDeckView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
-        .background(theme.signalAmber.opacity(theme.isDark ? 0.11 : 0.08))
-        .overlay(alignment: .leading) { Rectangle().fill(theme.signalAmber).frame(width: 1.5) }
+        .background {
+            if !theme.usesPilaReplay {
+                theme.signalAmber.opacity(theme.isDark ? 0.11 : 0.08)
+                    .overlay(alignment: .leading) { Rectangle().fill(theme.signalAmber).frame(width: 1.5) }
+            }
+        }
     }
 
     private func dispatchPlayback(_ event: ReplayPlaybackEvent) {
@@ -489,19 +569,23 @@ struct SessionReplayDeckView: View {
             let c = AppDate.gregorian.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: ts))
             return (c.year != nil && c.month != nil && c.day != nil) ? String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!) : ""
         }()
-        let topoCol: Color = topology == .swarm ? theme.accent
-            : (topology == .dynamicWorkflow ? (theme.isDark ? Color(rgb: 0x75A8E6) : Color(rgb: 0x3D6BA8))
-               : (topology == .subagentTree ? verifyCol : (topology == .battle ? theme.signalAmber : theme.inkSecondary)))
-
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    HStack(spacing: 3.5) {
-                        Rectangle().fill(topoCol).frame(width: 4, height: 4)
-                        monoText(topology.badgeCode, 7, weight: .semibold, color: topoCol, tracking: 0.55)
+                    switch theme.visualMode {
+                    case .pila:
+                        PilaOvalBadge(text: topology.badgeCode, tone: .cool).fixedSize()
+                    case .classic, .instrument:
+                        let topoCol: Color = topology == .swarm ? theme.accent
+                            : (topology == .dynamicWorkflow ? (theme.isDark ? Color(rgb: 0x75A8E6) : Color(rgb: 0x3D6BA8))
+                               : (topology == .subagentTree ? verifyCol : (topology == .battle ? theme.signalAmber : theme.inkSecondary)))
+                        HStack(spacing: 3.5) {
+                            Rectangle().fill(topoCol).frame(width: 4, height: 4)
+                            monoText(topology.badgeCode, 7, weight: .semibold, color: topoCol, tracking: 0.55)
+                        }
+                        .padding(.horizontal, 5).padding(.vertical, 2).background(topoCol.opacity(theme.isDark ? 0.14 : 0.09))
+                        .overlay(Rectangle().stroke(topoCol.opacity(0.52), lineWidth: 0.7)).fixedSize()
                     }
-                    .padding(.horizontal, 5).padding(.vertical, 2).background(topoCol.opacity(theme.isDark ? 0.14 : 0.09))
-                    .overlay(Rectangle().stroke(topoCol.opacity(0.52), lineWidth: 0.7)).fixedSize()
                     if let tl, replayHasCrossHarnessTracks(tl) {
                         let extraSources = replayDistinctExternalSources(in: tl)
                         let tip = ([missionSource] + Array(extraSources.prefix(2))).map(\.displayName).joined(separator: " → ")
@@ -521,8 +605,17 @@ struct SessionReplayDeckView: View {
                             .equatable()
                         if isStaticRender { icon } else { icon.help(missionSource.displayName) }
                     }
-                    monoText(title, 10.5, weight: .semibold, color: theme.inkPrimary).lineLimit(1).truncationMode(.tail)
-                    if summary?.isLive == true { DiamondTagBadge(text: loc("replayLivePill"), color: theme.signalGreen, fontSize: 6.5, showDiamond: false, tracking: 0.5).fixedSize() }
+                    switch theme.visualMode {
+                    case .pila:
+                        Text(title).font(.system(size: 16, weight: .medium)).tracking(-0.3)
+                            .foregroundStyle(theme.pila.inkPrimary).lineLimit(1).truncationMode(.tail)
+                        if summary?.isLive == true {
+                            PilaOvalBadge(text: loc("replayLivePill"), tone: .cool).fixedSize()
+                        }
+                    case .classic, .instrument:
+                        monoText(title, 10.5, weight: .semibold, color: theme.inkPrimary).lineLimit(1).truncationMode(.tail)
+                        if summary?.isLive == true { DiamondTagBadge(text: loc("replayLivePill"), color: theme.signalGreen, fontSize: 6.5, showDiamond: false, tracking: 0.5).fixedSize() }
+                    }
                 }
                 HStack(spacing: 5) {
                     monoText(replayTrackCountText(topology: topology, trackCount: trackCount, loc: loc), 8, color: theme.inkSecondary)
@@ -530,7 +623,7 @@ struct SessionReplayDeckView: View {
                     monoText(formatReplayDuration(durSec), 8, weight: .medium, color: theme.inkSecondary, tabular: true)
                     if !dateLabel.isEmpty {
                         monoText("·", 8, color: theme.inkMuted.opacity(0.6))
-                        monoText(dateLabel, 8, color: theme.inkMuted, tabular: true)
+                        monoText(dateLabel, theme.usesPilaReplay ? 8.5 : 8, color: theme.inkMuted, tabular: true)
                     }
                     if let ws = tl?.workspaceLabel ?? summary?.workspaceLabel, !ws.isEmpty {
                         monoText("·", 8, color: theme.inkMuted.opacity(0.6))
@@ -561,7 +654,7 @@ struct SessionReplayDeckView: View {
         ReplayControlBox(token: token, width: 19, height: 18, enabled: enabled, isActive: false, helpText: help) {
             CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
             sessionStore.selectReplayMission(missions[targetIdx].id)
-        } content: { monoText(glyph, 11, weight: .medium, color: enabled ? ($0 ? theme.accent : theme.inkPrimary) : theme.inkMuted.opacity(0.35)) }
+        } content: { monoText(glyph, 11, weight: .medium, color: enabled ? ($0 ? theme.accent : theme.inkPrimary) : (theme.usesPilaReplay ? theme.inkMuted : theme.inkMuted.opacity(0.35))) }
     }
 
     private func loadingBanner(_ label: String) -> some View {
@@ -928,6 +1021,11 @@ struct SessionReplayDeckView: View {
                 GeometryReader { geo in
                     ZStack {
                         scrubberCanvas(tl: tl, progress: progress, waits: waits, retries: retries).allowsHitTesting(false)
+                        if theme.usesPilaReplay {
+                            let width = geo.size.width
+                            PilaGlowDot(color: theme.pila.glowIndigo, size: 14)
+                                .position(x: min(width - 3.5, max(3.5, progress * width)), y: geo.size.height - 9)
+                        }
                         if !isStaticRender {
                             Color.clear.contentShape(Rectangle()).pointingCursor("replay-scrubber")
                                 .onDisappear { dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) }
@@ -946,9 +1044,14 @@ struct SessionReplayDeckView: View {
                     monoText("00:00", 7.5, color: theme.inkMuted, tabular: true)
                     Spacer(minLength: 4)
                     HStack(spacing: 4) {
-                        monoText("▲ \(ReplayLogic.formatClock(currentSec)) / \(ReplayLogic.formatClock(tl.totalDurationSec))", 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
+                        let marker = theme.usesPilaReplay ? "" : "▲ "
+                        monoText("\(marker)\(ReplayLogic.formatClock(currentSec)) / \(ReplayLogic.formatClock(tl.totalDurationSec))", 8, weight: .semibold, color: theme.usesPilaReplay ? theme.inkPrimary : theme.accent, tabular: true).lineLimit(1)
                         if playback.isPlaying && !isStaticRender && playback.isSkippingIdle {
-                            DiamondTagBadge(text: loc("replaySmartSkipPill"), color: theme.signalAmber, fontSize: 6.4, showDiamond: false, tracking: 0.3).fixedSize()
+                            if theme.usesPilaReplay {
+                                PilaOvalBadge(text: loc("replaySmartSkipPill"), tone: .cool).fixedSize()
+                            } else {
+                                DiamondTagBadge(text: loc("replaySmartSkipPill"), color: theme.signalAmber, fontSize: 6.4, showDiamond: false, tracking: 0.3).fixedSize()
+                            }
                         }
                     }
                     Spacer(minLength: 4)
@@ -977,8 +1080,10 @@ struct SessionReplayDeckView: View {
                     ctx.fillRect(CGRect(x: x0, y: railY - 2, width: min(max(minW, CGFloat(s.endSec / total) * cw - x0), cw - x0), height: railH), color: color)
                 }
             }
-            fillSpans(waits, minW: 2.5, color: theme.signalAmber.opacity(theme.isDark ? 0.60 : 0.55))
-            fillSpans(retries, minW: 3.0, color: theme.signalRed.opacity(theme.isDark ? 0.72 : 0.62))
+            let waitInk = theme.usesPilaReplay ? theme.pila.readableMetaInk : theme.signalAmber
+            let retryInk = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.signalRed
+            fillSpans(waits, minW: 2.5, color: waitInk.opacity(theme.isDark ? 0.60 : 0.55))
+            fillSpans(retries, minW: 3.0, color: retryInk.opacity(theme.isDark ? 0.72 : 0.62))
             func drawPin(_ seg: ReplaySegment?, tag: String, charW: CGFloat, color: Color, avoid: CGRect?) -> CGRect? {
                 guard let seg else { return nil }
                 let px = min(max(4, CGFloat(((seg.startSec + seg.endSec) * 0.5) / total) * cw), cw - 4)
@@ -987,9 +1092,13 @@ struct SessionReplayDeckView: View {
                 if !(avoid?.intersects(rect.insetBy(dx: -3, dy: 0)) ?? false) { ctx.drawMono(tag, size: 6.5, weight: .semibold, color: color, at: CGPoint(x: tx, y: 4.2)) }
                 return rect
             }
-            let waitRect = drawPin(waits.max(by: { $0.durationSec < $1.durationSec }), tag: "\(loc("replayLegendWait")) \(formatWaitKPI(tl.humanWaitSec))", charW: 4.2, color: theme.signalAmber, avoid: nil)
-            _ = drawPin(retries.max(by: { $0.estimatedCostUSD < $1.estimatedCostUSD }), tag: "\(loc("replayLegendRetry")) ×\(max(1, tl.totalRetryLoops))", charW: 4.4, color: theme.signalRed, avoid: waitRect)
+            let waitRect = drawPin(waits.max(by: { $0.durationSec < $1.durationSec }), tag: "\(loc("replayLegendWait")) \(formatWaitKPI(tl.humanWaitSec))", charW: 4.2, color: waitInk, avoid: nil)
+            _ = drawPin(retries.max(by: { $0.estimatedCostUSD < $1.estimatedCostUSD }), tag: "\(loc("replayLegendRetry")) ×\(max(1, tl.totalRetryLoops))", charW: 4.4, color: retryInk, avoid: waitRect)
             let playX = min(max(0, CGFloat(progress) * cw), cw), cx = min(max(3.5, playX), cw - 3.5)
+            if theme.usesPilaReplay {
+                ctx.strokeLine(CGPoint(x: 0, y: railY), CGPoint(x: playX, y: railY), color: theme.pila.inkPrimary, lineWidth: 2)
+                return
+            }
             if playX > 0.5 { ctx.fillRect(CGRect(x: 0, y: railY - 1.25, width: playX, height: 2.5), color: theme.accent) }
             ctx.strokeLine(CGPoint(x: cx, y: railY - 4.2), CGPoint(x: cx, y: railY + 4), color: theme.accent, lineWidth: 1.5)
             ctx.fillTriangle(CGPoint(x: cx, y: railY + 3.2), CGPoint(x: cx - 3.3, y: railY + 7.6), CGPoint(x: cx + 3.3, y: railY + 7.6), color: theme.accent)
@@ -1021,15 +1130,19 @@ struct SessionReplayDeckView: View {
              hasWaste ? theme.signalRed : nil, hasWaste ? theme.signalRed.opacity(0.88) : theme.signalGreen),
             thirdBox,
         ]
-        let row = DividedRow(items: boxes) { _, b in
+        let row = DividedRow(items: boxes, dividerOpacity: theme.usesPilaReplay ? 0 : 1) { _, b in
             VStack(alignment: .leading, spacing: 3) {
                 monoText(b.title, 7.2, weight: .medium, color: b.alert ?? theme.inkSecondary, tracking: 0.75).lineLimit(1)
                 monoText(b.val, 16.5, weight: .medium, color: b.alert ?? theme.inkPrimary, tabular: true).lineLimit(1).minimumScaleFactor(0.82)
-                monoText(b.sub, 7.2, color: b.subCol, tracking: 0.35, tabular: true).lineLimit(1)
+                monoText(b.sub, theme.usesPilaReplay ? 8 : 7.2, color: theme.usesPilaReplay ? b.alert ?? theme.inkMuted : b.subCol, tracking: 0.35, tabular: true).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 9)
-            .background(b.alert.map { $0.opacity(theme.isDark ? 0.08 : 0.055) } ?? Color.clear)
-            .overlay(alignment: .top) { if let rule = b.alert { Rectangle().fill(rule).frame(height: 1.5) } }
+            .background {
+                if !theme.usesPilaReplay, let rule = b.alert {
+                    rule.opacity(theme.isDark ? 0.08 : 0.055)
+                        .overlay(alignment: .top) { Rectangle().fill(rule).frame(height: 1.5) }
+                }
+            }
         }
         return Group {
             if isStaticRender {
@@ -1255,8 +1368,9 @@ private struct ReplayWaterfallSection: View {
                     Canvas { ctx, sz in
                         guard sz.width > 4, sz.height > 4 else { return }
                         let px = min(max(1, CGFloat(progress) * sz.width), sz.width - 1)
-                        ctx.strokeLine(CGPoint(x: px, y: 1), CGPoint(x: px, y: sz.height - 1), color: theme.accent, lineWidth: 1.25)
-                        ctx.fillTriangle(CGPoint(x: px - 2.6, y: 1), CGPoint(x: px + 2.6, y: 1), CGPoint(x: px, y: 4), color: theme.accent)
+                        let ink = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.accent
+                        ctx.strokeLine(CGPoint(x: px, y: 1), CGPoint(x: px, y: sz.height - 1), color: ink, lineWidth: 1.25)
+                        ctx.fillTriangle(CGPoint(x: px - 2.6, y: 1), CGPoint(x: px + 2.6, y: 1), CGPoint(x: px, y: 4), color: ink)
                     }
                     Color.clear.frame(width: costColW)
                 }
@@ -1264,45 +1378,58 @@ private struct ReplayWaterfallSection: View {
             }
 
         VStack(alignment: .leading, spacing: 6) {
-            PlateHeaderRow(index: "04.2", title: loc("replayWaterfallTitle")) {
-                HStack(spacing: 6) {
-                    if showInlineAnatomy {
-                        replayInlineAnatomyReadout(anatomy: inspectedAnatomy, span: inspectedSpan, theme: theme)
-                    } else if isEpisodeMode {
-                        HStack(spacing: 5) {
-                            ForEach([(loc("replayEpisodeExplore"), theme.accentSecondary, StrataPattern.solid),
-                                     (loc("replayEpisodeImplement"), theme.accent, .solid),
-                                     (loc("replayEpisodeVerifyFix"), verifyCol, .solid),
-                                     (loc("replayEpisodeWait"), theme.signalAmber, .diagonalHatch)], id: \.0) { lbl, col, pat in
-                                HStack(spacing: 2.5) {
-                                    StrataSwatch(color: col, pattern: pat, size: 6.0).overlay(Rectangle().stroke(col.opacity(pat == .diagonalHatch ? 0.8 : 0), lineWidth: 0.5))
-                                    monoText(lbl, 6.5, color: theme.inkMuted, tracking: 0.3)
-                                }
-                            }
-                        }
-                        .fixedSize()
-                    } else {
-                        HStack(spacing: canFoldEpisodes ? 5 : 6) {
-                            ForEach([(loc("replayLegendWork"), theme.accent, StrataPattern.solid), (loc("replayLegendWait"), theme.signalAmber, .diagonalHatch),
-                                     (loc("replayLegendRetry"), theme.signalRed, .diagonalHatch), (loc("replayLegendVerify"), verifyCol, .solid)], id: \.0) { lbl, col, pat in
-                                HStack(spacing: 2.5) {
-                                    StrataSwatch(color: col, pattern: pat, size: 6.2).overlay(Rectangle().stroke(col.opacity(pat == .diagonalHatch ? 0.8 : 0), lineWidth: 0.5))
-                                    monoText(lbl, 6.6, color: theme.inkMuted, tracking: 0.3)
-                                }
-                            }
-                        }
-                        .fixedSize()
-                    }
+            switch theme.visualMode {
+            case .pila:
+                HStack {
+                    monoText(loc("replayWaterfallTitle"), 8.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     if canFoldEpisodes {
-                        ReplayEpisodeFoldToggleChip(isEpisodeMode: isEpisodeMode) {
-                            CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
-                            waterfallHover.clear()
-                            episodeFoldingEnabled.toggle()
+                        ReplayEpisodeFoldToggleChip(isEpisodeMode: isEpisodeMode, onToggle: toggleEpisodes)
+                    }
+                }
+                if showInlineAnatomy {
+                    replayInlineAnatomyReadout(anatomy: inspectedAnatomy, span: inspectedSpan, theme: theme)
+                } else {
+                    pilaLegend(episodes: isEpisodeMode)
+                }
+            case .classic, .instrument:
+                PlateHeaderRow(index: "04.2", title: loc("replayWaterfallTitle")) {
+                    HStack(spacing: 6) {
+                        if showInlineAnatomy {
+                            replayInlineAnatomyReadout(anatomy: inspectedAnatomy, span: inspectedSpan, theme: theme)
+                        } else if isEpisodeMode {
+                            HStack(spacing: 5) {
+                                ForEach([(loc("replayEpisodeExplore"), theme.accentSecondary, StrataPattern.solid),
+                                         (loc("replayEpisodeImplement"), theme.accent, .solid),
+                                         (loc("replayEpisodeVerifyFix"), verifyCol, .solid),
+                                         (loc("replayEpisodeWait"), theme.signalAmber, .diagonalHatch)], id: \.0) { lbl, col, pat in
+                                    HStack(spacing: 2.5) {
+                                        StrataSwatch(color: col, pattern: pat, size: 6.0).overlay(Rectangle().stroke(col.opacity(pat == .diagonalHatch ? 0.8 : 0), lineWidth: 0.5))
+                                        monoText(lbl, 6.5, color: theme.inkMuted, tracking: 0.3)
+                                    }
+                                }
+                            }
+                            .fixedSize()
+                        } else {
+                            HStack(spacing: canFoldEpisodes ? 5 : 6) {
+                                ForEach([(loc("replayLegendWork"), theme.accent, StrataPattern.solid), (loc("replayLegendWait"), theme.signalAmber, .diagonalHatch),
+                                         (loc("replayLegendRetry"), theme.signalRed, .diagonalHatch), (loc("replayLegendVerify"), verifyCol, .solid)], id: \.0) { lbl, col, pat in
+                                    HStack(spacing: 2.5) {
+                                        StrataSwatch(color: col, pattern: pat, size: 6.2).overlay(Rectangle().stroke(col.opacity(pat == .diagonalHatch ? 0.8 : 0), lineWidth: 0.5))
+                                        monoText(lbl, 6.6, color: theme.inkMuted, tracking: 0.3)
+                                    }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                        if canFoldEpisodes {
+                            ReplayEpisodeFoldToggleChip(isEpisodeMode: isEpisodeMode, onToggle: toggleEpisodes)
                         }
                     }
                 }
+                .frame(height: canFoldEpisodes ? 14 : 12)
             }
-            .frame(height: canFoldEpisodes ? 14 : 12)
             if tl.tracks.count > 5 && !isStaticRender { ScrollView(.vertical, showsIndicators: true) { rows }.frame(maxHeight: 116) } else { rows }
             HStack(spacing: 6) {
                 Spacer().frame(width: labelColW)
@@ -1321,6 +1448,29 @@ private struct ReplayWaterfallSection: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
+    }
+
+    private func toggleEpisodes() {
+        CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
+        waterfallHover.clear()
+        episodeFoldingEnabled.toggle()
+    }
+
+    private func pilaLegend(episodes: Bool) -> some View {
+        let entries: [(String, PilaReplayBand)] = episodes
+            ? [("replayEpisodeExplore", .explore), ("replayEpisodeImplement", .work),
+               ("replayEpisodeVerifyFix", .verify), ("replayEpisodeWait", .wait)]
+            : [("replayLegendWork", .work), ("replayLegendWait", .wait),
+               ("replayLegendRetry", .retry), ("replayLegendVerify", .verify)]
+        return HStack(spacing: 12) {
+            ForEach(entries, id: \.0) { key, band in
+                HStack(spacing: 4) {
+                    Capsule().fill(band.fill(theme.pila)).frame(width: 10, height: 6)
+                    monoText(loc(key), 8, color: theme.pila.readableMetaInk)
+                }
+            }
+        }
+        .lineLimit(1)
     }
 
     private func episodeKindStyle(_ ep: ReplayEpisode) -> (code: String, color: Color) {
@@ -1371,16 +1521,15 @@ private struct ReplayWaterfallSection: View {
                         if isFocusedTarget, let round = focusedDelegationRound {
                             monoText("R\(round)", 6.4, weight: .bold, color: theme.accent, tabular: true)
                                 .padding(.horizontal, 3).padding(.vertical, 0.5)
-                                .background(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
-                                .overlay(Rectangle().stroke(theme.accent.opacity(0.50), lineWidth: 0.55))
+                                .modifier(ReplayDigestTag(fill: theme.accent, edge: theme.accent, opacity: 0.50))
                                 .fixedSize()
                         }
                         monoText("[\(ReplayLogic.formatClock(ep.startSec))–\(ReplayLogic.formatClock(ep.endSec))]", 6.8, color: theme.inkMuted, tabular: true)
                             .fixedSize()
                         monoText(isManifestOnly ? loc("replayManifestOnlyTag") : style.code, 5.9, weight: .bold, color: isManifestOnly ? theme.inkSecondary : style.color, tracking: 0.35)
                             .padding(.horizontal, 3.5).padding(.vertical, 1)
-                            .background((isManifestOnly ? theme.inkMuted : style.color).opacity(theme.isDark ? 0.16 : 0.10))
-                            .overlay(Rectangle().stroke((isManifestOnly ? theme.hairlineStrong : style.color).opacity(0.55), lineWidth: 0.55))
+                            .modifier(ReplayDigestTag(fill: isManifestOnly ? theme.inkMuted : style.color,
+                                                      edge: isManifestOnly ? theme.hairlineStrong : style.color))
                             .fixedSize()
                         Spacer(minLength: 4)
                         monoText(cue.text, 6.7, weight: isFault ? .semibold : .medium, color: cue.color, tabular: true)
@@ -1396,12 +1545,7 @@ private struct ReplayWaterfallSection: View {
         }
         .padding(.leading, 9).padding(.trailing, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 34)
-        .background(theme.surface.opacity(theme.isDark ? 0.72 : 0.65))
-        .overlay(Rectangle().stroke(theme.hairline.opacity(0.85), lineWidth: 0.65).allowsHitTesting(false))
-        .overlay(alignment: .leading) {
-            Rectangle().fill(barColor).frame(width: 1.5).allowsHitTesting(false)
-        }
+        .modifier(ReplayDigestSurface(barColor: barColor))
     }
 
     private func segmentKindStyle(_ kind: ReplaySegmentKind) -> (code: String, color: Color) {
@@ -1460,16 +1604,15 @@ private struct ReplayWaterfallSection: View {
                         if isFocusedTarget, let round = focusedDelegationRound {
                             monoText("R\(round)", 6.4, weight: .bold, color: theme.accent, tabular: true)
                                 .padding(.horizontal, 3).padding(.vertical, 0.5)
-                                .background(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
-                                .overlay(Rectangle().stroke(theme.accent.opacity(0.50), lineWidth: 0.55))
+                                .modifier(ReplayDigestTag(fill: theme.accent, edge: theme.accent, opacity: 0.50))
                                 .fixedSize()
                         }
                         monoText("[\(ReplayLogic.formatClock(seg.startSec))–\(ReplayLogic.formatClock(seg.endSec))]", 6.8, color: theme.inkMuted, tabular: true)
                             .fixedSize()
                         monoText(isManifestOnly ? loc("replayManifestOnlyTag") : kindStyle.code, 5.9, weight: .bold, color: isManifestOnly ? theme.inkSecondary : kindStyle.color, tracking: 0.35)
                             .padding(.horizontal, 3.5).padding(.vertical, 1)
-                            .background((isManifestOnly ? theme.inkMuted : kindStyle.color).opacity(theme.isDark ? 0.16 : 0.10))
-                            .overlay(Rectangle().stroke((isManifestOnly ? theme.hairlineStrong : kindStyle.color).opacity(0.55), lineWidth: 0.55))
+                            .modifier(ReplayDigestTag(fill: isManifestOnly ? theme.inkMuted : kindStyle.color,
+                                                      edge: isManifestOnly ? theme.hairlineStrong : kindStyle.color))
                             .fixedSize()
                         Spacer(minLength: 4)
                         monoText(cue.text, 6.7, weight: isFault ? .semibold : .medium, color: cue.color, tabular: true)
@@ -1485,12 +1628,7 @@ private struct ReplayWaterfallSection: View {
         }
         .padding(.leading, 9).padding(.trailing, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 34)
-        .background(theme.surface.opacity(theme.isDark ? 0.72 : 0.65))
-        .overlay(Rectangle().stroke(theme.hairline.opacity(0.85), lineWidth: 0.65).allowsHitTesting(false))
-        .overlay(alignment: .leading) {
-            Rectangle().fill(barColor).frame(width: 1.5).allowsHitTesting(false)
-        }
+        .modifier(ReplayDigestSurface(barColor: barColor))
     }
 
     private func waterfallRow(
@@ -1520,7 +1658,7 @@ private struct ReplayWaterfallSection: View {
 
         // Exact 76pt track label column: 4.5pt dot + 3.5pt gap + 12pt icon + 3.5pt gap + 52.5pt text (never invades 42pt cost column).
         let labelView = HStack(spacing: isCross ? 3.5 : 5) {
-            Circle().fill(dotCol).frame(width: 4.5, height: 4.5)
+            Circle().fill(theme.usesPilaReplay ? theme.pila.inkSecondary : dotCol).frame(width: 4.5, height: 4.5)
             if isCross {
                 AgentSourceIcon(source: track.source, size: 12, color: (isFocusedTarget || hov) ? theme.inkPrimary : theme.inkSecondary)
                     .equatable()
@@ -1597,14 +1735,19 @@ private struct ReplayWaterfallSection: View {
             }
         }
         .padding(.vertical, 1)
-        .background(
-            isFocusedTarget
-                ? theme.accent.opacity(theme.isDark ? 0.14 : 0.09)
-                : (hov ? theme.surfaceRaised.opacity(theme.isDark ? 0.25 : 0.45) : Color.clear)
-        )
-        .overlay(alignment: .leading) {
-            if isFocusedTarget {
-                Rectangle().fill(theme.accent).frame(width: 1.5).allowsHitTesting(false)
+        .background {
+            switch theme.visualMode {
+            case .pila:
+                if isFocusedTarget || hov {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.pila.cardElevated)
+                }
+            case .classic, .instrument:
+                if isFocusedTarget {
+                    theme.accent.opacity(theme.isDark ? 0.14 : 0.09)
+                        .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 1.5).allowsHitTesting(false) }
+                } else if hov {
+                    theme.surfaceRaised.opacity(theme.isDark ? 0.25 : 0.45)
+                }
             }
         }
 
@@ -1622,6 +1765,41 @@ private struct ReplayWaterfallSection: View {
     }
 }
 
+private struct ReplayDigestSurface: ViewModifier {
+    let barColor: Color
+    @Environment(\.agyTheme) private var theme
+
+    func body(content: Content) -> some View {
+        switch theme.visualMode {
+        case .pila:
+            content.frame(height: 44)
+                .background(theme.pila.cardElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        case .classic, .instrument:
+            content.frame(height: 34)
+                .background(theme.surface.opacity(theme.isDark ? 0.72 : 0.65))
+                .overlay(Rectangle().stroke(theme.hairline.opacity(0.85), lineWidth: 0.65).allowsHitTesting(false))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(barColor).frame(width: 1.5).allowsHitTesting(false)
+                }
+        }
+    }
+}
+
+private struct ReplayDigestTag: ViewModifier {
+    let fill, edge: Color
+    var opacity = 0.55
+    @Environment(\.agyTheme) private var theme
+
+    func body(content: Content) -> some View {
+        switch theme.visualMode {
+        case .pila: content.background(theme.pila.cardWarm, in: Capsule())
+        case .classic, .instrument:
+            content.background(fill.opacity(theme.isDark ? 0.16 : 0.10))
+                .overlay(Rectangle().stroke(edge.opacity(opacity), lineWidth: 0.55))
+        }
+    }
+}
+
 private struct ReplayEpisodeFoldToggleChip: View {
     let isEpisodeMode: Bool
     let onToggle: () -> Void
@@ -1632,15 +1810,26 @@ private struct ReplayEpisodeFoldToggleChip: View {
 
     var body: some View {
         let hov = !isStaticRender && hovering
-        let visual = HStack(spacing: 3) {
-            Rectangle().fill(isEpisodeMode ? theme.accent : theme.inkMuted.opacity(0.55)).frame(width: 3.5, height: 3.5)
-            monoText(loc(isEpisodeMode ? "replayModeEpisodes" : "replayModeSteps"), 6.6, weight: .semibold,
-                     color: isEpisodeMode ? theme.accent : (hov ? theme.inkPrimary : theme.inkSecondary), tracking: 0.45)
+        let visual = Group {
+            switch theme.visualMode {
+            case .pila:
+                monoText(loc(isEpisodeMode ? "replayModeEpisodes" : "replayModeSteps"), 8.5, weight: .medium,
+                         color: isEpisodeMode || hov ? theme.pila.inkPrimary : theme.pila.inkSecondary)
+                    .padding(.horizontal, 8).frame(height: 24)
+                    .background(hov ? theme.pila.cardCool : theme.pila.cardElevated, in: Capsule())
+                    .fixedSize()
+            case .classic, .instrument:
+                HStack(spacing: 3) {
+                    Rectangle().fill(isEpisodeMode ? theme.accent : theme.inkMuted.opacity(0.55)).frame(width: 3.5, height: 3.5)
+                    monoText(loc(isEpisodeMode ? "replayModeEpisodes" : "replayModeSteps"), 6.6, weight: .semibold,
+                             color: isEpisodeMode ? theme.accent : (hov ? theme.inkPrimary : theme.inkSecondary), tracking: 0.45)
+                }
+                .padding(.horizontal, 5).frame(height: 14)
+                .background(isEpisodeMode ? theme.accent.opacity(theme.isDark ? 0.18 : 0.11) : (hov ? theme.surfaceRaised.opacity(0.58) : theme.surface.opacity(0.55)))
+                .overlay(Rectangle().stroke(isEpisodeMode ? theme.accent.opacity(0.65) : theme.hairlineStrong.opacity(0.78), lineWidth: 0.65))
+                .fixedSize()
+            }
         }
-        .padding(.horizontal, 5).frame(height: 14)
-        .background(isEpisodeMode ? theme.accent.opacity(theme.isDark ? 0.18 : 0.11) : (hov ? theme.surfaceRaised.opacity(0.58) : theme.surface.opacity(0.55)))
-        .overlay(Rectangle().stroke(isEpisodeMode ? theme.accent.opacity(0.65) : theme.hairlineStrong.opacity(0.78), lineWidth: 0.65))
-        .fixedSize()
 
         if isStaticRender {
             visual
@@ -1834,6 +2023,20 @@ private func replayFormatAnatomyTooltip(_ a: ReplayPhaseAnatomy) -> String {
 
 // MARK: - Equatable Static Waterfall Track Bar, Control Box & Formatters
 
+private enum PilaReplayBand {
+    case work, verify, explore, wait, retry
+
+    func fill(_ tokens: PilaSurfaceTokens) -> Color {
+        switch self {
+        case .work: return tokens.inkPrimary
+        case .verify: return tokens.readableMetaInk
+        case .explore: return tokens.halftoneDense
+        case .wait: return tokens.halftoneSparse
+        case .retry: return tokens.barcodeFill
+        }
+    }
+}
+
 private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
     let track: ReplayTrack, totalDurationSec: Double, highlightedSegmentId: String?
     var episodes: [ReplayEpisode]? = nil
@@ -1848,9 +2051,80 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
     }
 
     var body: some View {
+        switch theme.visualMode {
+        case .classic, .instrument: legacyBars
+        case .pila:
+            Canvas { context, size in
+                guard size.width > 4, size.height > 4 else { return }
+                func draw(_ band: PilaReplayBand, start: Double, end: Double, label: String?,
+                          highlighted: Bool, synthetic: Bool = false) {
+                    let x = CGFloat(CoreKit.clamp01(start / totalDurationSec)) * size.width
+                    let width = min(size.width - x, max(2, CGFloat(end / totalDurationSec) * size.width - x))
+                    guard width > 0 else { return }
+                    let height = size.height - (highlighted ? 0 : 5)
+                    let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
+                    let path = Path(roundedRect: rect, cornerRadius: min(width / 2, 4))
+                    let ink = band.fill(theme.pila)
+                    context.fill(path, with: .color(synthetic ? ink.opacity(0.35) : ink))
+                    if band == .retry || band == .wait {
+                        var hatch = Path()
+                        for x in stride(from: rect.minX, to: rect.maxX, by: 4) {
+                            hatch.addSegment(CGPoint(x: x, y: rect.maxY), CGPoint(x: x + 5, y: rect.minY))
+                        }
+                        var clipped = context
+                        clipped.clip(to: path)
+                        let line = band == .retry ? theme.pila.cardWarm : theme.pila.inkSecondary
+                        clipped.stroke(hatch, with: .color(line), lineWidth: 0.8)
+                    }
+                    if let label {
+                        let labelWidth = CGFloat(label.count) * 5 + 8
+                        guard labelWidth + 4 <= width else { return }
+                        let chip = CGRect(x: rect.midX - labelWidth / 2, y: rect.midY - 5, width: labelWidth, height: 10)
+                        context.fill(Path(roundedRect: chip, cornerRadius: 5), with: .color(theme.pila.cardElevated))
+                        context.drawMono(label, size: 7.5, weight: .medium, color: theme.pila.inkPrimary,
+                                         at: CGPoint(x: chip.midX, y: chip.midY))
+                    }
+                }
+                if let episodes {
+                    for ep in episodes {
+                        let band: PilaReplayBand
+                        switch ep.kind {
+                        case .explore: band = .explore
+                        case .implement: band = .work
+                        case .verifyFix: band = ep.errorCount > 0 ? .retry : .verify
+                        case .gateWait: band = .wait
+                        }
+                        draw(band, start: ep.startSec, end: ep.endSec, label: ep.kind.badgeLabel,
+                             highlighted: ep.id == highlightedEpisodeId)
+                    }
+                } else {
+                    for seg in track.segments {
+                        let band: PilaReplayBand
+                        let label: String?
+                        switch seg.kind {
+                        case .humanWait:
+                            band = .wait
+                            label = loc("replayHumanWaitBar")
+                        case .retryLoop:
+                            band = .retry
+                            label = loc("replayLegendRetry") + (seg.errorCount > 0 ? " ×\(seg.errorCount)" : "")
+                        case .work, .verify:
+                            let failed = seg.isError || seg.errorCount > 0
+                            band = failed ? .retry : (seg.kind == .verify ? .verify : .work)
+                            label = failed ? "ERR" : (seg.kind == .verify ? loc("replayVerifyBar") : nil)
+                        }
+                        draw(band, start: seg.startSec, end: seg.endSec, label: label,
+                             highlighted: seg.id == highlightedSegmentId, synthetic: seg.isSyntheticManifestOnly)
+                    }
+                }
+            }
+        }
+    }
+
+    private var legacyBars: some View {
         let vCol = theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary
         let workCol = track.source != .antigravity ? replayHarnessAccent(for: track.source, theme: theme) : theme.accent
-        Canvas { context, sz in
+        return Canvas { context, sz in
             guard sz.width > 4, sz.height > 4 else { return }
             let insetY: CGFloat = 1.5, barH = max(4, sz.height - 3)
             context.fillRect(CGRect(x: 0, y: insetY, width: sz.width, height: barH), color: theme.surface.opacity(theme.isDark ? 0.60 : 0.80))
@@ -2003,8 +2277,17 @@ private struct ReplayControlBox<Content: View>: View {
         let hov = !isStaticRender && hovering && enabled
         let bg = isActive ? theme.accent.opacity(theme.isDark ? 0.22 : 0.13) : theme.surfaceRaised.opacity(hov ? (theme.isDark ? 0.85 : 1.0) : (theme.isDark ? 0.55 : 0.88))
         let stroke = isActive ? theme.accent : (hov ? theme.accent.opacity(0.68) : theme.hairlineStrong.opacity(enabled ? 0.85 : 0.35))
-        let box = content(hov)
-            .frame(width: width, height: height).background(bg).overlay(Rectangle().stroke(stroke, lineWidth: isActive ? 1.0 : 0.8))
+        let box = Group {
+            switch theme.visualMode {
+            case .classic, .instrument:
+                content(hov)
+                    .frame(width: width, height: height).background(bg).overlay(Rectangle().stroke(stroke, lineWidth: isActive ? 1.0 : 0.8))
+            case .pila:
+                content(hov)
+                    .frame(width: max(24, width), height: max(24, height))
+                    .background(hov || isActive ? theme.pila.canvas : theme.pila.cardElevated, in: Capsule())
+            }
+        }
         if isStaticRender {
             box
         } else {

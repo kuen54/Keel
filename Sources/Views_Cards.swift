@@ -195,7 +195,8 @@ struct UsageOverviewSection: View {
                         icon: "tray",
                         tint: theme.inkSecondary,
                         text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130
+                        height: 130,
+                        pilaTitle: loc("noData")
                     )
                 case .incompleteSourceWarning(let src):
                     TelemetryStateBox(
@@ -203,7 +204,8 @@ struct UsageOverviewSection: View {
                         tint: theme.signalAmber,
                         text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
                         height: 130,
-                        invertedRetry: true
+                        invertedRetry: true,
+                        pilaTitle: loc("sourcePartialTag")
                     ) {
                         store.refresh(force: true)
                     }
@@ -229,7 +231,8 @@ struct UsageOverviewSection: View {
                         icon: "tray",
                         tint: theme.inkSecondary,
                         text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130
+                        height: 130,
+                        pilaTitle: loc("noData")
                     )
                 case .incompleteSourceWarning(let src):
                     TelemetryStateBox(
@@ -237,7 +240,8 @@ struct UsageOverviewSection: View {
                         tint: theme.signalAmber,
                         text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
                         height: 130,
-                        invertedRetry: true
+                        invertedRetry: true,
+                        pilaTitle: loc("sourcePartialTag")
                     ) {
                         store.refresh(force: true)
                     }
@@ -273,7 +277,34 @@ struct UsageOverviewSection: View {
         let localWsIncomplete = attribution.localWorkspaceCostIsIncomplete
         let chartScopeKey = "\(usageFilter.rawValue)-m\(effectiveSourcesMask)-d\(deviceScopeRev)"
         let focusObs = modelFocusBox.observable
-        if store.visualMode == .instrument && (activeMetric == .cost || activeMetric == .tokens) {
+        switch store.visualMode {
+        case .pila:
+            // Each Pila page positions its own inline drawer next to its target.
+            let input = PilaUsageInput(
+                usage: usage, bundle: bundle, daily: daily, selectedScope: selectedScope,
+                year: store.viewingYear, month: store.viewingMonth,
+                todayKey: store.currentCalendarIdentity().localDayKey,
+                effectiveUsageSources: effectiveSources, usageFilter: usageFilter,
+                deviceScopeRevision: deviceScopeRev, sourceBreakdown: attribution,
+                splitSummary: showSourceBadges ? UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution) : nil,
+                dailyModelSources: dailyModelSources, gitOutcomes: gitOutcomes,
+                drillDownPhase: drillDownPhase,
+                // ID-only binding is the standalone fallback. PilaModelArchive writes
+                // full targets to the observable, including all members of Other.
+                // Binding the same observable here would first publish a false single.
+                focusedModelId: .constant(nil),
+                focusObservable: focusObs, showSourceBadge: showSourceBadges,
+                actions: PilaUsageActions(
+                    onToggleDay: onToggleDay, onToggleWorkspace: onToggleWorkspace,
+                    onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay
+                )
+            )
+            switch activeMetric {
+            case .cost: PilaCostView(input: input)
+            case .tokens: PilaTokensView(input: input)
+            case .time, .subscription, .session: EmptyView()
+            }
+        case .instrument where activeMetric == .cost || activeMetric == .tokens:
             if activeMetric == .cost {
                 CostInstrumentView(
                     usage: usage,
@@ -321,7 +352,7 @@ struct UsageOverviewSection: View {
                 )
                 .equatable()
             }
-        } else {
+        case .classic, .instrument:
             let effectiveWorkspaces = activeMetric == .cost ? resolveEffectiveWorkspaces(usage: usage, scope: scope, daily: daily) : []
             VStack(spacing: 0) {
                 UsageHeroHeader(

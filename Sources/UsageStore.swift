@@ -2304,10 +2304,19 @@ class UsageStore: ObservableObject {
     func setLanguage(_ lang: AppLanguage) { setRaw(\.language, lang, key: "appLanguage", force: true) }
     func setDisplayMode(_ mode: DisplayMode) { setRaw(\.displayMode, mode, key: "displayMode") }
     func setMenuBarMetric(_ metric: MenuBarMetricPreference) { setRaw(\.menuBarMetric, metric, key: "menuBarMetric") }
-    func setThemePreset(_ preset: TelemetryThemePreset) { setRaw(\.themePreset, preset, key: "themePreset") }
-    func cycleThemePreset() { setThemePreset(themePreset.next) }
+    func setThemePreset(_ preset: TelemetryThemePreset) {
+        guard !visualMode.locksThemePreset else { return }
+        setRaw(\.themePreset, preset, key: "themePreset")
+    }
+
+    func cycleThemePreset() {
+        guard !visualMode.locksThemePreset else { return }
+        setThemePreset(themePreset.next)
+    }
+
     func setVisualMode(_ mode: TelemetryVisualMode) { setRaw(\.visualMode, mode, key: "visualMode") }
-    func toggleVisualMode() { setVisualMode(visualMode.toggled) }
+    func cycleVisualMode() { setVisualMode(visualMode.next) }
+    func toggleVisualMode() { cycleVisualMode() }
 
     func setGlobalHotkeyEnabled(_ enabled: Bool) {
         guard globalHotkeyEnabled != enabled else { return }

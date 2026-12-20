@@ -116,7 +116,7 @@ struct CompactNotchView: View {
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
     private var loc: Localizer { Localizer(language: store.language) }
-    private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, colorScheme: .dark, isNotch: true) }
+    private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true) }
 
     private var rightPresentation: NotchCompactWingPresentation {
         NotchLiveTelemetryWingResolver.resolvePresentation(
@@ -131,7 +131,7 @@ struct CompactNotchView: View {
             HStack(spacing: 6) {
                 AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
                                      dot: sessionStore.keelLiveStatus.keelDot, isActive: true,
-                                     size: 19.5, color: darkTheme.accent,
+                                     size: 19.5, color: darkTheme.collapsedLogoInk(isBusy: sessionStore.keelLiveStatus.anyBusy),
                                      dotSize: 5.5, isVisible: vm.isPanelShown && !vm.isOpen)
                 if let ws = mode.leftWorkspace {
                     monoText(ws, 10, weight: .semibold, color: darkTheme.inkPrimary)
@@ -155,18 +155,16 @@ struct CompactNotchView: View {
     private func rightBlock(mode: NotchCompactWingPresentation) -> some View {
         switch mode {
         case .alert(let p, let abbrTool):
-            let isError = p.reason.isError
-            let bgColor = isError ? darkTheme.signalRed : darkTheme.signalAmber
-            let fgColor: Color = isError ? .white : .black
+            let style = darkTheme.alertPillStyle(for: p.reason.isError ? .error : .waiting)
             let label = alertBadgeText(presentation: p, abbreviatedTool: abbrTool)
 
             let alertPill = HStack(spacing: 4) {
-                AgentSourceIcon(source: p.triggerSource, size: 12, color: fgColor)
-                monoText(label + " ↗", 9, weight: .bold, color: fgColor)
+                AgentSourceIcon(source: p.triggerSource, size: 12, color: style.fg)
+                monoText(label + " ↗", 9, weight: .bold, color: style.fg)
                     .lineLimit(1)
             }
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(bgColor)
+            .background(wingBackground(style.bg))
             .fixedSize()
 
             if isStaticRender {
@@ -212,19 +210,20 @@ struct CompactNotchView: View {
         case .done(let p):
             let showSourceIcon = p.triggerSource != .antigravity || store.dataSources.hasMultipleSources
             let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
+            let style = darkTheme.alertPillStyle(for: .done)
             let donePill = HStack(spacing: 4) {
                 if showSourceIcon {
-                    AgentSourceIcon(source: p.triggerSource, size: 12, color: .black)
+                    AgentSourceIcon(source: p.triggerSource, size: 12, color: style.fg)
                         .equatable()
                         .frame(width: 12, height: 12)
                 } else {
-                    monoText("●", 8.5, weight: .bold, color: .black)
+                    monoText("●", 8.5, weight: .bold, color: style.fg)
                 }
-                monoText(loc("badgeDone") + surf + " ↗", 9, weight: .bold, color: .black)
+                monoText(loc("badgeDone") + surf + " ↗", 9, weight: .bold, color: style.fg)
                     .lineLimit(1)
             }
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(darkTheme.signalGreen)
+            .background(wingBackground(style.bg))
             .fixedSize()
 
             if isStaticRender {
@@ -254,6 +253,14 @@ struct CompactNotchView: View {
                          color: status.anyError ? darkTheme.signalRed : (status.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary),
                          tabular: true).lineLimit(1).fixedSize()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func wingBackground(_ color: Color) -> some View {
+        switch darkTheme.visualMode {
+        case .pila: Capsule().fill(color)
+        case .classic, .instrument: color
         }
     }
 
