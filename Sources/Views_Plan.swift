@@ -110,7 +110,20 @@ struct SubscriptionView: View {
     private var compact: Bool { store.dataSources.activeSources.count >= 2 }
 
     var body: some View {
-        if isPanelVisible && !isStaticRender {
+        if store.visualMode == .pila {
+            let now = Date()
+            let boundary = isPanelVisible && !isStaticRender ? store.nextPlanBoundary(at: now) : nil
+            planBody(now: now)
+                .task(id: boundary) {
+                    guard let boundary else { return }
+                    while boundary > Date() {
+                        do { try await Task.sleep(for: .seconds(min(604800, max(0, boundary.timeIntervalSinceNow)))) }
+                        catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    store.reconcilePlanBoundary(at: Date())
+                }
+        } else if isPanelVisible && !isStaticRender {
             let now = Date()
             let retry = store.activePlanRetryAt
             let resets = store.dataSources.isActive(.codex)
@@ -177,7 +190,7 @@ struct SubscriptionView: View {
                 isAlternateCoolCard: !index.isMultiple(of: 2),
                 isAuthDisclosureExpanded: store.isPlanAuthDisclosureExpanded,
                 compact: !isSingleSource, topologyDriver: topologyDriver)
-            PilaPlanSourceRenderedView(snapshot: snapshot, now: now, router: pilaRoutes.bind(source, store: store))
+            PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store))
                 .equatable()
         case .classic:
             legacySection(phase, summary: summary, isFirst: index == 0, now: now,

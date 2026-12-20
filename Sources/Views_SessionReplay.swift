@@ -79,23 +79,11 @@ private struct ReplayPlaybackGate: Equatable {
     let isActive, reduceMotion, usesPila: Bool
 }
 
-// First element after a closed interval endpoint.
-private func replayUpperBound<T>(_ array: [T], at seconds: Double, start: (T) -> Double) -> Int {
-    var low = 0, high = array.count
-    while low < high {
-        let mid = (low + high) / 2
-        if start(array[mid]) <= seconds { low = mid + 1 } else { high = mid }
-    }
-    return low
-}
-
 private final class ReplayTimelineIndex {
     struct Connector {
         let timestampSec: Double
         let fromIndex, toIndex: Int
         let isCrossSource: Bool
-        let kind: ReplayBeamKind
-        let delegationRound: Int?
     }
 
     struct TrackIndex {
@@ -179,7 +167,7 @@ private final class ReplayTimelineIndex {
     let compactDisplayNameByTrackId: [String: String]
     let canFoldEpisodes: Bool
     let episodesByTrack: [String: [ReplayEpisode]]
-    let waits, retries: [ReplaySegment]
+    let scrub: ReplayScrubIndex
     let eventBoundaries: [Double]
     let crossTrackConnectors: [Connector]
     private var lastFrame: Frame?
@@ -196,9 +184,10 @@ private final class ReplayTimelineIndex {
         compactDisplayNameByTrackId = trackById.mapValues { replayCompactTrackDisplayName($0, stripSourcePrefix: cross) }
         canFoldEpisodes = tl.tracks.contains(where: \.shouldSuggestEpisodeFolding)
         episodesByTrack = canFoldEpisodes ? trackById.mapValues { ReplayLogic.foldEpisodes(segments: $0.segments) } : [:]
-        (waits, retries) = collectAnomalySpans(from: tl)
+        scrub = ReplayScrubIndex(tl)
 
-        var boundaries = Set(tl.beams.map(\.timestampSec))
+        // Beams still drive smart skip, but have no effect on track state.
+        var boundaries = Set<Double>()
         for track in tl.tracks {
             for segment in track.segments {
                 boundaries.insert(segment.startSec)
@@ -212,11 +201,10 @@ private final class ReplayTimelineIndex {
         eventBoundaries = boundaries.filter(\.isFinite).sorted()
         activity = Self.indexActivity(in: tl)
         crossTrackConnectors = tl.beams.compactMap { beam in
-            guard beam.timestampSec.isFinite, beam.fromTrackId != beam.toTrackId,
+            guard beam.isDelegationConnector,
                   let from = positions[beam.fromTrackId], let to = positions[beam.toTrackId] else { return nil }
             return Connector(timestampSec: beam.timestampSec, fromIndex: from, toIndex: to,
-                             isCrossSource: tl.tracks[from].source != tl.tracks[to].source,
-                             kind: beam.kind, delegationRound: beam.delegationRound)
+                             isCrossSource: tl.tracks[from].source != tl.tracks[to].source)
         }
     }
 
@@ -397,13 +385,27 @@ private struct ReplayWaterfallHoverTarget: Equatable {
 private final class ReplayWaterfallHoverModel: ObservableObject {
     @Published private(set) var target: ReplayWaterfallHoverTarget? = nil
 
-    func setBarHover(trackId: String, segmentId: String?, episodeId: String?, spanId: String?) {
+    private weak var sampledIndex: ReplayTimelineIndex?
+    private var sampledEpoch: Int?
+    private var sampledEpisodes = false
+
+    func setBarHover(trackId: String, seconds: Double, index: ReplayTimelineIndex, episodeMode: Bool) {
+        let epoch = index.semanticEpoch(at: seconds)
+        guard sampledIndex !== index || sampledEpoch != epoch || sampledEpisodes != episodeMode ||
+              target?.trackId != trackId || target?.isOverBar != true else { return }
+        sampledIndex = index
+        sampledEpoch = epoch
+        sampledEpisodes = episodeMode
+        let sample = index.metadata[trackId]?.sample(at: seconds)
+        let episode = episodeMode ? index.episodesByTrack[trackId].flatMap {
+            replayBestOverlappingEpisode(in: $0, at: seconds)
+        } : nil
         let next = ReplayWaterfallHoverTarget(
             trackId: trackId,
             isOverBar: true,
-            segmentId: segmentId,
-            episodeId: episodeId,
-            spanId: spanId
+            segmentId: episodeMode ? nil : sample?.inspected?.id,
+            episodeId: episode?.id,
+            spanId: sample?.span?.id
         )
         guard target != next else { return }
         target = next
@@ -450,16 +452,6 @@ private final class ReplayHoverBox: ObservableObject {
     let waterfallHover = ReplayWaterfallHoverModel()
 }
 
-private func collectAnomalySpans(from tl: ReplayTimeline) -> (waits: [ReplaySegment], retries: [ReplaySegment]) {
-    var waits: [ReplaySegment] = [], retries: [ReplaySegment] = []
-    for t in tl.tracks {
-        for s in t.segments {
-            if s.kind == .humanWait { waits.append(s) } else if s.kind == .retryLoop { retries.append(s) }
-        }
-    }
-    return (waits, retries)
-}
-
 private extension AGYTheme {
     var usesPilaReplay: Bool {
         switch visualMode {
@@ -472,7 +464,8 @@ private extension AGYTheme {
 // MARK: - Top-Level Replay Deck
 
 struct SessionReplayDeckView: View {
-    @ObservedObject var sessionStore: SessionStore
+    let sessionStore: SessionStore
+    @ObservedObject private var replayChannel: ReplayDeckChannel
     @Environment(\.layoutDirection) private var layoutDirection
     var isActiveMode: Bool = true
     var keyboardTrigger: ReplayKeyboardTrigger? = nil
@@ -494,6 +487,7 @@ struct SessionReplayDeckView: View {
 
     init(sessionStore: SessionStore, isActiveMode: Bool = true, keyboardTrigger: ReplayKeyboardTrigger? = nil) {
         self.sessionStore = sessionStore
+        self.replayChannel = sessionStore.replayDeckChannel
         self.isActiveMode = isActiveMode
         self.keyboardTrigger = keyboardTrigger
         let tl = sessionStore.replayState.timelinePhase.timeline
@@ -505,7 +499,7 @@ struct SessionReplayDeckView: View {
         ReplayPlaybackGate(isActive: isPlaybackActive, reduceMotion: reduceMotion, usesPila: theme.usesPilaReplay)
     }
 
-    private var missions: [ReplayMissionSummary] { sessionStore.filteredReplayMissions }
+    private var missions: [ReplayMissionSummary] { replayChannel.missions }
     // A targeted jump may load before the index includes its root or delegated sources.
     private var selectionIsFilteredOut: Bool {
         let state = sessionStore.replayState
@@ -561,7 +555,7 @@ struct SessionReplayDeckView: View {
                             if case .loaded(let tl) = timelinePhase {
                                 let index = timerBox.index(for: tl)
                                 scrubberSection(tl: tl, progress: progress, currentSec: progress * max(0, tl.totalDurationSec),
-                                                waits: index.waits, retries: index.retries)
+                                                scrub: index.scrub)
                             }
                         }
                         .padding(.vertical, 5)
@@ -677,7 +671,7 @@ struct SessionReplayDeckView: View {
             let nodes = ReplayRadarLayoutCache.nodes(for: tl)
             radarSection(tl: tl, nodes: nodes, snapshot: snapshot, focusedTrackId: focusedTrackId)
             HairlineRule(showCrosshairs: true)
-            scrubberSection(tl: tl, progress: clamped, currentSec: snapshot.currentSec, waits: index.waits, retries: index.retries)
+            scrubberSection(tl: tl, progress: clamped, currentSec: snapshot.currentSec, scrub: index.scrub)
             HairlineRule(showCrosshairs: true)
             waterfall(index: index, legacy: snapshot)
             HairlineRule(showCrosshairs: false)
@@ -815,7 +809,7 @@ struct SessionReplayDeckView: View {
 
     private func seekImmediate(to progress: Double, timeline tl: ReplayTimeline) {
         dispatchPlayback(.beginScrub)
-        dispatchPlayback(.scrub(progress: progress, timeline: tl))
+        dispatchPlayback(.scrub(progress: progress, index: timerBox.index(for: tl).scrub))
         dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion))
     }
 
@@ -890,14 +884,14 @@ struct SessionReplayDeckView: View {
                 }
                 HStack(spacing: 5) {
                     monoText(replayTrackCountText(topology: topology, trackCount: trackCount, loc: loc), 8, color: theme.inkSecondary)
-                    monoText("·", 8, color: theme.inkMuted.opacity(0.6))
+                    monoText("·", 8, color: theme.usesPilaReplay ? theme.inkMuted : theme.inkMuted.opacity(0.6))
                     monoText(formatReplayDuration(durSec), 8, weight: .medium, color: theme.inkSecondary, tabular: true)
                     if !dateLabel.isEmpty {
-                        monoText("·", 8, color: theme.inkMuted.opacity(0.6))
+                        monoText("·", 8, color: theme.usesPilaReplay ? theme.inkMuted : theme.inkMuted.opacity(0.6))
                         monoText(dateLabel, theme.usesPilaReplay ? 8.5 : 8, color: theme.inkMuted, tabular: true)
                     }
                     if let ws = tl?.workspaceLabel ?? summary?.workspaceLabel, !ws.isEmpty {
-                        monoText("·", 8, color: theme.inkMuted.opacity(0.6))
+                        monoText("·", 8, color: theme.usesPilaReplay ? theme.inkMuted : theme.inkMuted.opacity(0.6))
                         monoText(ws, 8, color: theme.inkMuted).lineLimit(1).truncationMode(.tail)
                     }
                 }
@@ -1254,7 +1248,7 @@ struct SessionReplayDeckView: View {
 
     // MARK: Middle Precision Time Scrubber Rail
 
-    private func scrubberSection(tl: ReplayTimeline, progress: Double, currentSec: Double, waits: [ReplaySegment], retries: [ReplaySegment]) -> some View {
+    private func scrubberSection(tl: ReplayTimeline, progress: Double, currentSec: Double, scrub: ReplayScrubIndex) -> some View {
         let speedHelp: String = tl.totalDurationSec > 0 ? String(
             format: loc("replaySpeedTooltipFmt"), playback.speed.label.replacingOccurrences(of: "x", with: "×"),
             formatSpeedMultiplier(ReplayLogic.effectiveRealTimeMultiplier(timelineDurationSec: tl.totalDurationSec, speed: playback.speed)),
@@ -1291,7 +1285,7 @@ struct SessionReplayDeckView: View {
             VStack(spacing: 2) {
                 GeometryReader { geo in
                     ZStack {
-                        scrubberCanvas(tl: tl, progress: theme.usesPilaReplay ? 0 : progress, waits: waits, retries: retries).allowsHitTesting(false)
+                        scrubberCanvas(tl: tl, progress: theme.usesPilaReplay ? 0 : progress, waits: scrub.waits, retries: scrub.retries).allowsHitTesting(false)
                         if theme.usesPilaReplay {
                             ReplayReadout(channel: timerBox.cursor) { fraction in
                                 let width = geo.size.width
@@ -1313,7 +1307,7 @@ struct SessionReplayDeckView: View {
                                     .onChanged { v in
                                         guard geo.size.width > 1 else { return }
                                         dispatchPlayback(.beginScrub)
-                                        dispatchPlayback(.scrub(progress: min(1, max(0, Double(v.location.x / geo.size.width))), timeline: tl))
+                                        dispatchPlayback(.scrub(progress: min(1, max(0, Double(v.location.x / geo.size.width))), index: scrub))
                                     }
                                     .onEnded { _ in dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) })
                         }
@@ -1702,6 +1696,7 @@ private struct ReplayWaterfallSection: View, Equatable {
                             let selected = focusedTrackId == track.id || effHoverTrack == track.id
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(selected ? theme.pila.cardElevated : .clear)
+                                .padding(.horizontal, -6)
                         }
                     }
                     if !index.crossTrackConnectors.isEmpty { pilaConnectors }
@@ -2133,6 +2128,7 @@ private struct ReplayWaterfallSection: View, Equatable {
             ? (hasWaste ? theme.signalRed : theme.inkPrimary.opacity(0.88))
             : theme.inkMuted
         let costView = monoText(costLabel, 8.5, weight: hasWaste ? .semibold : .regular, color: costColor, tabular: true)
+            .padding(.trailing, theme.usesPilaReplay ? 3 : 0)
             .frame(width: costColW, alignment: .trailing)
 
         let rowVisual = HStack(spacing: 6) {
@@ -2161,14 +2157,8 @@ private struct ReplayWaterfallSection: View, Equatable {
                                 let sec: Double = (geo.size.width > 1 && tl.totalDurationSec > 0)
                                     ? min(1.0, max(0.0, Double(pt.x / geo.size.width))) * tl.totalDurationSec
                                     : 0
-                                let segId: String? = isEpisodeMode
-                                    ? nil
-                                    : ReplayLogic.inspectedSegment(in: tl, currentSec: sec, hoveredTrackId: track.id, hoveredSec: sec)?.segment.id
-                                let epId: String? = isEpisodeMode
-                                    ? episodes.flatMap { replayBestOverlappingEpisode(in: $0, at: sec)?.id }
-                                    : nil
-                                let spanId = replayActiveSegment(in: track, at: sec)?.id
-                                waterfallHover.setBarHover(trackId: track.id, segmentId: segId, episodeId: epId, spanId: spanId)
+                                waterfallHover.setBarHover(trackId: track.id, seconds: sec, index: index,
+                                                           episodeMode: isEpisodeMode)
                             case .ended:
                                 waterfallHover.endBarHover(trackId: track.id)
                             }

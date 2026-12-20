@@ -91,7 +91,9 @@ struct PilaTimeRenderedView: View, Equatable {
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.telemetryPanelVisible) private var panelVisible
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.router === rhs.router && lhs.snapshot == rhs.snapshot
+    }
 
     private var interactive: Bool { panelVisible && !staticRender }
 
@@ -489,6 +491,13 @@ private struct WeekPage: View {
     @Environment(\.telemetryStaticRender) private var staticRender
     var gate = PilaMotionGate()
 
+    private var averageNote: String {
+        switch week.averageDivisor {
+        case .elapsed: return loc("pilaWeekAvgElapsedNote")
+        case .valid: return loc("pilaWeekAvgValidNote")
+        }
+    }
+
     private var selected: PilaTimeWeekHoverTarget? {
         guard let selection = snapshot.selection,
               let index = week.dayKeys.firstIndex(of: selection.dayKey), week.rows.indices.contains(index) else { return nil }
@@ -504,7 +513,7 @@ private struct WeekPage: View {
             (loc("timeWeekTotal"), TimeLogic.formatDurationShort(week.weekTotal)),
             (loc("timeDailyAvg"), TimeLogic.formatDurationShort(week.avgTotal)),
             (loc("timeLongest"), TimeLogic.formatDurationShort(week.longestSec))
-        ], averageNote: loc("pilaWeekAvgElapsedNote"), showOverlap: snapshot.context.effectiveUsageSources.count >= 2) {
+        ], averageNote: averageNote, showOverlap: snapshot.context.effectiveUsageSources.count >= 2) {
             VStack(spacing: 4) {
                 hourAxis.padding(.leading, 38).padding(.trailing, 54)
                 HStack(spacing: 4) {
@@ -832,7 +841,7 @@ private struct YearPage: View {
     private var monthSelector: some View {
         VStack(spacing: 0) {
             PilaDailyColumnChartView(layout: yearGrid.monthlyColumns, showsPeak: false,
-                formatValue: { TimeLogic.formatDurationShort(Int(($0 * 3600).rounded())) },
+                showsHoverReadout: false, allowsZeroSelection: true,
                 onSelectDay: { key in
                     guard interactive, key <= snapshot.todayKey,
                           let month = yearGrid.monthlyColumns.column(dayKey: key)?.dayOfMonth else { return }

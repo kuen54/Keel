@@ -58,6 +58,10 @@ struct PanelHeightKey: Hashable, Sendable {
     let hasLegacyImportBanner: Bool
     let planBucket: PlanFlatLayoutBucket?
     let planDisclosureExpanded: Bool
+    let tokenModelRows: Int
+
+    // Week expansion belongs to the mounted page. Never replay that measurement on a new page.
+    var hasTransientWeekHeight: Bool { visualMode == .pila && tab == .time && timeRange == .week }
 
     static func isReplayTransientLoading(_ s: ReplayStoreState) -> Bool {
         s.timelinePhase.isLoading || (s.indexPhase.isLoading && s.missions.isEmpty && s.timelinePhase.timeline == nil)
@@ -93,7 +97,7 @@ struct PanelHeightKey: Hashable, Sendable {
     var shouldPersistToMemory: Bool {
         contentPhase == 0
             && !hasDrillDown
-            && !planDisclosureExpanded
+            && !planDisclosureExpanded && !hasTransientWeekHeight
             && !(tab == .session && sessionDeckMode == .live && (hasLiveJumpHint || liveLayoutSignature?.shouldPersistSharedHeight == false))
             && !(tab == .session && sessionDeckMode == .blackBox && hasReplayTargetNotice)
     }
@@ -142,6 +146,17 @@ struct PanelHeightKey: Hashable, Sendable {
         let liveHint: Bool = isLive ? (liveHasJumpHintOverride ?? (store.sessionStore.jumpHint != nil)) : false
         let replayNotice: Bool = isBB ? (replayHasTargetNoticeOverride ?? (store.sessionStore.activeReplayTargetNotice != nil)) : false
 
+        let tokenRows: Int = {
+            guard tab == .tokens, store.visualMode == .pila else { return 0 }
+            let usage: PeriodUsage?
+            if isCurMo, let bundle = store.effectiveCurrentMonthPhase.value {
+                usage = bundle.usage(for: store.selectedPeriodScope)
+            } else {
+                usage = isCurMo ? nil : store.effectiveHistoricalMonthPhase.value?.month
+            }
+            return InstrumentMath.tokenFlowDisplayEntries(models: usage?.models ?? []).count
+        }()
+
         return PanelHeightKey(
             tab: tab, visualMode: store.visualMode, timeRange: tab == .time ? range : nil, isCurrentMonth: isCurMo,
             periodScope: (isCurMo && (tab == .cost || tab == .tokens)) ? store.selectedPeriodScope : nil,
@@ -156,7 +171,8 @@ struct PanelHeightKey: Hashable, Sendable {
             activeSourcesMask: store.dataSources.activeSourcesMask,
             hasLegacyImportBanner: store.legacyImportState.showsBanner,
             planBucket: planBucket,
-            planDisclosureExpanded: tab == .subscription && store.dataSources.isActive(.codex) && store.isPlanAuthDisclosureExpanded
+            planDisclosureExpanded: tab == .subscription && store.dataSources.isActive(.codex) && store.isPlanAuthDisclosureExpanded,
+            tokenModelRows: tokenRows
         )
     }
 }
@@ -449,7 +465,7 @@ struct PopoverView: View {
     private func handleMeasuredHeights(_ heights: [PanelHeightKey: CGFloat]) {
         let activeKey = currentHeightKey
         guard !(tabTransition.activeId == .session && sessionDeckMode == .blackBox && isReplayLoading) else { return }
-        for (key, h) in heights where h.isFinite && h > 1 {
+        for (key, h) in heights where !key.hasTransientWeekHeight && h.isFinite && h > 1 {
             if let existing = latestContentHeights[key], abs(existing - h) <= 0.5 { continue }
             if latestContentHeights[key] == nil && latestContentHeights.count >= Self.maxLocalHeightCacheEntries {
                 latestContentHeights = latestContentHeights.filter { $0.key == activeKey }
@@ -462,7 +478,8 @@ struct PopoverView: View {
             seedSharedHeight(&nextState, for: activeKey)
             _ = nextState.switchKey(to: activeKey, allowsAnimation: allowsPanelHeightAnimation)
         }
-        let update = nextState.recordMeasurement(for: activeKey, height: Double(next), allowsAnimation: allowsPanelHeightAnimation)
+        let update = nextState.recordMeasurement(for: activeKey, height: Double(next), allowsAnimation: allowsPanelHeightAnimation,
+                                                 remember: !activeKey.hasTransientWeekHeight)
         if activeKey.shouldPersistToMemory, let recorded = nextState.memory[activeKey] { PopoverHeightMemory.record(recorded, for: activeKey) }
         guard nextState != heightState else { return }
         if update?.animate == true { withAnimation(panelHeightAnimation) { heightState = nextState } } else { heightState = nextState }

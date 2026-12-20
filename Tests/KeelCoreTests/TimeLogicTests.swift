@@ -43,6 +43,8 @@ struct TimeLogicTests {
         // Mid-week Tuesday -> divisor is 2 (Mon + Tue)
         let sampleKeys = ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22"]
         #expect(TimeLogic.avgDivisor(dayKeys: sampleKeys, todayKey: "2026-11-17", renderedCount: 7) == 2)
+        #expect(TimeLogic.weekAverageDivisor(dayKeys: sampleKeys, todayKey: "2026-11-17", renderedCount: 7) == .elapsed(2))
+        #expect(TimeLogic.weekAverageDivisor(dayKeys: firstKeys, todayKey: "2026-11-30", renderedCount: 1) == .valid(1))
         // Past week -> renderedCount
         #expect(TimeLogic.avgDivisor(dayKeys: sampleKeys, todayKey: "2026-11-30", renderedCount: 5) == 5)
         // Future week -> 1

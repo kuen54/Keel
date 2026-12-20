@@ -1,62 +1,16 @@
 import SwiftUI
 
-struct PilaPlanSourceCard: View {
-    let input: PilaPlanSourceInput
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    @StateObject private var routes: Routes
-
-    @MainActor private final class Routes: ObservableObject {
-        let router: PilaPlanSourceRouter
-
-        init(actions: PilaPlanSourceActions) {
-            router = PilaPlanSourceRouter(actions: actions)
-        }
-    }
-
-    init(input: PilaPlanSourceInput) {
-        self.input = input
-        _routes = StateObject(wrappedValue: Routes(actions: input.actions))
-    }
-
-    var body: some View {
-        // This shell has no revision counters. Its complete per-source values
-        // participate in equality, and callbacks are always resolved at dispatch.
-        let router = routes.router
-        router.actions = input.actions
-        let context = PilaRenderContext(
-            revision: 0, effectiveUsageSources: [input.source], usageFilter: .all,
-            deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language
-        )
-        let snapshot = PilaPlanSourceRenderSnapshot(
-            context: context, source: input.source, phase: input.phase, summary: input.summary,
-            isOverflowExpanded: input.isOverflowExpanded, isSingleSource: input.isSingleSource || !input.compact,
-            isAlternateCoolCard: input.isAlternateCoolCard, isAuthDisclosureExpanded: input.isAuthDisclosureExpanded,
-            compact: input.compact, topologyDriver: input.topologyDriver
-        )
-        return PilaPlanSourceRenderedView(snapshot: snapshot, now: input.now, router: router).equatable()
-    }
-}
-
 struct PilaPlanSourceRenderedView: View, Equatable {
     let snapshot: PilaPlanSourceRenderSnapshot
-    let now: Date
     let router: PilaPlanSourceRouter
 
-    init(snapshot: PilaPlanSourceRenderSnapshot, now: Date, router: PilaPlanSourceRouter) {
-        self.snapshot = snapshot
-        self.now = now
-        self.router = router
-    }
-
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.snapshot == rhs.snapshot && lhs.now == rhs.now && lhs.router === rhs.router
+        lhs.router === rhs.router && lhs.snapshot == rhs.snapshot
     }
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
-    private var motion = PilaMotionGate()
 
     private var summary: PlanSourceSummary { snapshot.summary }
     private var cardTone: PilaCardTone { snapshot.isAlternateCoolCard ? .cool : .warm }
@@ -81,16 +35,16 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         case .loading, .noAccount, .unobserved, .staleExpired:
             return nil
         case .failed(let error, _):
-            return error == .rateLimited ? theme.pila.glowCoral : theme.pila.glowRose
+            return error == .rateLimited ? theme.pila.signalTextAmber : theme.pila.signalTextRed
         case .ready:
             // Include offscreen pools so collapsing the list never hides a risk.
             let windows = summary.activeWindows
             if windows.contains(where: \.pilaCritical) {
-                return theme.pila.glowRose
+                return theme.pila.signalTextRed
             }
             if windows.contains(where: { $0.alertLevel == .warning || $0.willExhaustBeforeReset }) || summary.notice != .none
                 || summary.isOfflineCached || snapshot.phase.snapshot?.codex?.limitReasons.isEmpty == false {
-                return theme.pila.glowCoral
+                return theme.pila.signalTextAmber
             }
             return nil
         }
@@ -155,9 +109,11 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                 if snapshot.source == .codex {
                     if let stamp = summary.updatedAt {
                         let prefix = summary.isSampleTimestampFallback ? "FILE" : "LOG"
-                        let age = PlanSummaryBuilder.formatCompactAge(since: stamp, now: now)
-                        monoText("\(prefix) · \(age)", 8.5, color: theme.pila.readableMetaInk, tabular: true)
-                            .fixedSize()
+                        PilaPlanClock { now in
+                            let age = PlanSummaryBuilder.formatCompactAge(since: stamp, now: now)
+                            monoText("\(prefix) · \(age)", 8.5, color: theme.pila.readableMetaInk, tabular: true)
+                                .fixedSize()
+                        }
                     }
                     if !identity.isEmpty {
                         capsule(loc("codexAuthDisclosureTag"), token: "auth", disclosure: expanded,
@@ -171,19 +127,13 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 if summary.isRefreshing {
-                    Group {
-                        if motion.allows(summary.isRefreshing) {
-                            ProgressView().controlSize(.mini).scaleEffect(0.55)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 9)).foregroundStyle(theme.pila.inkSecondary)
-                        }
-                    }
-                    .frame(width: 10, height: 10)
-                    .accessibilityLabel(loc("planRowSyncing"))
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 9)).foregroundStyle(theme.pila.inkSecondary)
+                        .frame(width: 10, height: 10)
+                        .accessibilityLabel(loc("planRowSyncing"))
                 }
                 if let healthColor {
-                    PilaGlowDot(color: healthColor, size: 14, breathing: false)
+                    Circle().fill(healthColor).frame(width: 5, height: 5)
                 }
             }
             if expanded {
@@ -255,7 +205,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
-    private func errorText(_ error: CoreQuotaError, retryAt: Date?) -> String {
+    private func errorText(_ error: CoreQuotaError) -> String {
         switch error {
         case .unauthorized:
             switch snapshot.source {
@@ -263,10 +213,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             case .codex: return loc("codexTokenExpired")
             case .claudeCode: return loc("claudeTokenExpired")
             }
-        case .rateLimited:
-            guard let retryAt, retryAt > now else { return loc("quotaRateLimited") }
-            let duration = formatQuotaResetDuration(retryAt, now: now, includeDays: false)
-            return String(format: loc("quotaRateLimitedRetry"), duration)
+        case .rateLimited: return loc("quotaRateLimited")
         case .decodeFailure: return loc("quotaDecodeFail")
         case .networkFailure: return loc("quotaFetchFail")
         }
@@ -279,7 +226,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     private var canRefresh: Bool {
         guard !summary.isRefreshing else { return false }
         switch summary.notice {
-        case .rateLimited(let retryAt): return retryAt.map { $0 <= now } ?? true
+        case .rateLimited(let retryAt): return retryAt == nil
         case .staleError(.rateLimited): return false
         default: return true
         }
@@ -292,12 +239,12 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     @ViewBuilder
     private func failure(_ error: CoreQuotaError, retryAt: Date?) -> some View {
-        let text = errorText(error, retryAt: retryAt)
+        let text = errorText(error)
         let ink = errorColor(error)
         switch error {
         case .rateLimited:
             stateRow(.hourglass, text: text, color: ink, hint: loc("pilaStateRateLimitedHint"),
-                     retryEnabled: retryAt.map { $0 <= now } ?? true)
+                     retryEnabled: retryAt == nil, retryAt: retryAt)
         case .unauthorized:
             stateRow(.at, text: text, color: ink)
         case .networkFailure:
@@ -308,11 +255,15 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     }
 
     private func stateRow(_ glyph: PilaDotGlyphKind, text: String, color: Color,
-                          hint: String? = nil, retryEnabled: Bool = true, showExpired: Bool = false) -> some View {
+                          hint: String? = nil, retryEnabled: Bool = true, showExpired: Bool = false, retryAt: Date? = nil) -> some View {
         HStack(spacing: 10) {
             PilaDotMatrixGlyph(kind: glyph)
             VStack(alignment: .leading, spacing: 5) {
-                monoText(text, 9, color: color).fixedSize(horizontal: false, vertical: true)
+                if let retryAt {
+                    retryCountdown(retryAt)
+                } else {
+                    monoText(text, 9, color: color).fixedSize(horizontal: false, vertical: true)
+                }
                 if let hint {
                     monoText(hint, 8.5, color: theme.pila.readableMetaInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -328,13 +279,11 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     @ViewBuilder
     private var quotaWindows: some View {
-        let windows = summary.activeWindows
-        let promoteAll = snapshot.isSingleSource && windows.count <= 4
-        let primary = promoteAll ? windows : Array(windows.prefix(2))
-        let secondary = promoteAll ? [] : Array(windows.dropFirst(2))
-        // Rank the banner only. The dial and row positions always follow the source.
-        if let risk = secondary.lazy.filter(\.pilaRisk).min(by: { $0.pilaRiskOrder < $1.pilaRiskOrder }) {
-            riskBanner(risk)
+        let windows = PilaPlanWindows(summary, isSingleSource: snapshot.isSingleSource)
+        let primary = windows.primary
+        let secondary = windows.secondary
+        if let risk = windows.riskBanner, let depletion = risk.pilaDepletion(updatedAt: summary.updatedAt) {
+            riskBanner(risk, depletion: depletion)
         }
 
         VStack(spacing: 12) {
@@ -348,10 +297,9 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
-    private func riskBanner(_ window: PlanWindowSummary) -> some View {
+    private func riskBanner(_ window: PlanWindowSummary, depletion: PilaPlanDepletion) -> some View {
         let ink = window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber
-        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt)
-        let detail = depletion?.text(loc) ?? String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)
+        let detail = depletion.text(loc)
         return HStack(spacing: 8) {
             monoText(loc("pilaOtherPoolRiskNote"), 8.5, color: ink)
                 .fixedSize()
@@ -414,15 +362,17 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             .frame(width: diameter, height: diameter)
             .accessibilityHidden(true)
             if let resetAt = window.resetAt {
-                let duration = formatQuotaResetDuration(resetAt, now: now).uppercased()
-                Text(verbatim: String(format: loc("planResetShortFmt"), duration))
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.pila.inkSecondary)
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: diameter * 0.44)
-                    .offset(y: diameter * 0.325)
-                    .frame(height: diameter)
-                    .accessibilityLabel(String(format: loc("planResetA11yFmt"), duration))
+                PilaPlanClock { now in
+                    let duration = formatQuotaResetDuration(resetAt, now: now).uppercased()
+                    Text(verbatim: String(format: loc("planResetShortFmt"), duration))
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(theme.pila.inkSecondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: diameter * 0.44)
+                        .offset(y: diameter * 0.325)
+                        .frame(height: diameter)
+                        .accessibilityLabel(String(format: loc("planResetA11yFmt"), duration))
+                }
             }
         }
         .accessibilityElement(children: .combine)
@@ -477,8 +427,6 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         let remaining = window.pilaRemaining
         let depletion = window.pilaDepletion(updatedAt: summary.updatedAt)
         let risk = depletion?.text(loc) ?? window.pilaPace(loc)
-        let reset = window.resetAt.map { String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased()) }
-        let subtitle = [risk, reset, window.pilaCoverage].compactMap { $0 }.joined(separator: " · ")
         return HStack(alignment: .top, spacing: 6) {
             if window.pilaRisk || window.alertLevel == .warning {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -487,10 +435,19 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                     .padding(.top, 3)
                     .accessibilityLabel(loc("needsAttention"))
             }
-            PilaCompactArcRowView(
-                label: window.pilaTitle, value: "\(remaining)%", fraction: Double(remaining) / 100.0,
-                direction: .remaining, expectedFraction: window.pace?.expectedRemainingFraction, subtitle: subtitle
-            )
+            VStack(alignment: .leading, spacing: 4) {
+                PilaCompactArcRowView(
+                    label: window.pilaTitle, value: "\(remaining)%", fraction: Double(remaining) / 100.0,
+                    direction: .remaining, expectedFraction: window.pace?.expectedRemainingFraction
+                )
+                PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
+                    let reset = window.resetAt.map {
+                        String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased())
+                    }
+                    let subtitle = [risk, reset, window.pilaCoverage].compactMap { $0 }.joined(separator: " · ")
+                    monoText(subtitle, 9, color: theme.pila.readableMetaInk)
+                }
+            }
             .lineLimit(1)
             .minimumScaleFactor(0.9)
         }
@@ -546,7 +503,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             switch summary.notice {
             case .none: EmptyView()
             case .rateLimited(let retryAt):
-                notice(.rateLimited, retryAt: retryAt, showRetry: retryAt.map { $0 <= now } ?? true)
+                notice(.rateLimited, retryAt: retryAt, showRetry: retryAt == nil)
             case .staleError(let error):
                 notice(error, retryAt: nil, showRetry: error != .rateLimited)
             }
@@ -634,9 +591,21 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
+    private func retryCountdown(_ date: Date) -> some View {
+        PilaPlanClock(interval: 15) { now in
+            let duration = formatQuotaResetDuration(date, now: now, includeDays: false)
+            let text = date > now ? String(format: loc("quotaRateLimitedRetry"), duration) : errorText(.rateLimited)
+            value(text, color: errorColor(.rateLimited))
+        }
+    }
+
     private func notice(_ error: CoreQuotaError, retryAt: Date?, showRetry: Bool) -> some View {
         HStack(spacing: 8) {
-            value(errorText(error, retryAt: retryAt), color: errorColor(error))
+            if let retryAt {
+                retryCountdown(retryAt)
+            } else {
+                value(errorText(error), color: errorColor(error))
+            }
             Spacer(minLength: 0)
             // Empty and expired cards already have the same action beside the state message.
             if showRetry && status == .ready { retry(enabled: !summary.isRefreshing) }
@@ -704,12 +673,24 @@ private struct PilaPlanPaceReadout: View {
     }
 }
 
-private struct PilaPlanDepletion: Equatable {
-    let secondsToReset: TimeInterval
-    let secondsToExhaustion: TimeInterval
+private struct PilaPlanClock<Label: View>: View {
+    var interval: TimeInterval? = 60
+    @ViewBuilder let label: (Date) -> Label
+    @Environment(\.telemetryPanelVisible) private var visible
+    @Environment(\.telemetryStaticRender) private var exporting
 
+    var body: some View {
+        if visible && !exporting, let interval {
+            TimelineView(.periodic(from: .now, by: interval)) { clock in label(clock.date) }
+        } else {
+            label(Date())
+        }
+    }
+}
+
+private extension PilaPlanDepletion {
     func text(_ loc: Localizer) -> String {
-        let duration = formatQuotaBurnETADuration(secondsToReset - secondsToExhaustion)
+        let duration = formatQuotaBurnETADuration(secondsEarly)
         return String(format: loc("pilaDepletesEarlyFmt"), duration)
     }
 }
@@ -719,26 +700,6 @@ private extension PlanWindowSummary {
 
     var pilaCritical: Bool { pilaRemaining == 0 || usedPercent >= 100 || alertLevel == .critical }
     var pilaRisk: Bool { pilaCritical || willExhaustBeforeReset || isLowRisk }
-
-    // Critical first, then exhausted or soonest predicted to run out, then lowest balance.
-    var pilaRiskOrder: (Int, TimeInterval, Int) {
-        let eta = pilaRemaining == 0 ? 0 : secondsToExhaustion ?? .infinity
-        return (pilaCritical ? 0 : 1, eta, pilaRemaining)
-    }
-
-    func pilaDepletion(updatedAt: Date?) -> PilaPlanDepletion? {
-        guard willExhaustBeforeReset, let resetAt else { return nil }
-        if let projectedAt = burnProjection?.projectedExhaustionAt {
-            let early = resetAt.timeIntervalSince(projectedAt)
-            guard early.isFinite, early > 0 else { return nil }
-            let eta = max(1, secondsToExhaustion ?? 1)
-            return PilaPlanDepletion(secondsToReset: eta + early, secondsToExhaustion: eta)
-        }
-        guard let refTime = sampledAt ?? updatedAt, let eta = secondsToExhaustion, eta > 0 else { return nil }
-        let reset = resetAt.timeIntervalSince(refTime)
-        guard reset.isFinite, reset > eta else { return nil }
-        return PilaPlanDepletion(secondsToReset: reset, secondsToExhaustion: eta)
-    }
 
     func pilaPace(_ loc: Localizer) -> String? {
         pace.map { String(format: loc("planPaceFmt"), formatSignedPaceDelta($0.paceDeltaPercent)) }

@@ -146,15 +146,15 @@ struct UsageOverviewSection: View {
                 // Live scans always carry an identified result; reject stale mismatched identities.
                 if identified != nil && !compatible { return .loading }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .loading(cached: .some(let b)):
                 guard compatible else { return .loading }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .failed(_, cached: .some(let b)):
                 guard compatible else { return .failed }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .loading(cached: nil), .idle: return .loading
             case .empty: return .empty
             case .failed(_, cached: nil): return .failed
@@ -1194,6 +1194,16 @@ private struct ModelLedgerRowsView: View {
                         }
                     }
             }
+        }
+    }
+}
+
+extension CurrentMonthBundle {
+    func usage(for scope: UsagePeriodScope) -> PeriodUsage {
+        switch scope {
+        case .today: return today
+        case .week: return week
+        case .month: return month
         }
     }
 }

@@ -272,7 +272,7 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
         case .pila:
             return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: PilaLiveGeometry.topologyTopDeckPt, sectionHeaderPt: 18,
                         parentRowPt: PilaLiveGeometry.contentHeight + 2 * PilaLiveGeometry.parentInset,
-                        compactChildRowPt: 34, tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
+                        compactChildRowPt: 34, tallChildRowPt: 38, moreRowPt: 28, detailDrawerPt: 96)
         }
     }
 }
@@ -284,7 +284,9 @@ enum PilaLiveGeometry {
     static let metrics = LiveLayoutHeightMetrics.forVisualMode(.pila)
     static let spacing = 8.0, hintHeight = 18.0
     static let contentHeight = 34.0, parentInset = 10.0
-    static let tagSpacing = 4.0, tagHeight = 18.0
+    static func parentHeight(hasTags: Bool) -> Double {
+        metrics.parentRowPt + (hasTags ? 4 : 0)
+    }
     static let secondaryInset = 8.0, relayInset = 6.0
 
     static let compactTopDeckPt = 86.0, topologyTopDeckPt = 118.0
@@ -716,10 +718,8 @@ public struct LiveProjection: Equatable, Sendable {
             let gap = PilaLiveGeometry.spacing
             var height = Double(sectionCount) * (metrics.sectionHeaderPt + gap) + 2 * gap + PilaLiveGeometry.hintHeight
             for group in rootGroupByKey.values {
-                height += gap + metrics.parentRowPt
-                if PilaLiveGeometry.hasTags(group, hasContext: contextKeys.contains(group.id)) {
-                    height += PilaLiveGeometry.tagSpacing + PilaLiveGeometry.tagHeight
-                }
+                let tagged = PilaLiveGeometry.hasTags(group, hasContext: contextKeys.contains(group.id))
+                height += gap + PilaLiveGeometry.parentHeight(hasTags: tagged)
                 let orphan = expandedOrphanKey == group.id ? group.orphanDelegation : nil
                 if !group.visibleChildren.isEmpty || group.hiddenOrdinaryCount > 0 || orphan != nil {
                     height += PilaBridgeTicketMetrics().seamGap + PilaLiveGeometry.secondaryHeight(
@@ -1463,11 +1463,14 @@ public struct PanelHeightState<Key: Hashable & Sendable>: Equatable, Sendable {
         self.memoryOrder = order
         self.currentHeight = cleanMem[initialKey] ?? safeDefault
     }
-    public mutating func recordMeasurement(for key: Key, height: Double, allowsAnimation: Bool = true) -> PanelHeightUpdate? {
+    public mutating func recordMeasurement(for key: Key, height: Double, allowsAnimation: Bool = true,
+                                           remember: Bool = true) -> PanelHeightUpdate? {
         guard height.isFinite, height > 1.0 else { return nil }
         let norm = allowsAnimation ? height : ceil(height)
-        memory[key] = norm
-        touchMemoryKey(key)
+        if remember {
+            memory[key] = norm
+            touchMemoryKey(key)
+        }
         guard key == activeKey else { return nil }
         let wasMeasured = phase == .measured
         phase = .measured

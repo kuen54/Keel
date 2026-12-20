@@ -16,7 +16,9 @@ struct PilaTokensRenderedView: View, Equatable {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.router === rhs.router && lhs.focusObservable === rhs.focusObservable && lhs.snapshot == rhs.snapshot
+    }
 
     var body: some View {
         let matrix = PilaTokenMatrixLayout.build(models: snapshot.usage.models)
@@ -55,7 +57,7 @@ private struct PilaInputCache: View {
         let todayEntry = snapshot.activeScope == .today ? snapshot.daily?.first { $0.dateString == snapshot.todayKey } : nil
         let effectiveCliffs = usage.cacheCliffs > 0 ? usage.cacheCliffs : (todayEntry?.cacheCliffs ?? 0)
         let effectiveCliffCost = usage.cacheCliffs > 0 ? usage.cacheCliffCost : (todayEntry?.cacheCliffCost ?? 0)
-        let help = "Cache Read / (Cache Read + Uncached Input)\n\(loc("tokCacheReadShort")) \(formatNumber(usage.totalCacheRead)) · \(loc("tokInputShort")) \(formatNumber(usage.totalInput))"
+        let help = "\(loc("pilaInputCacheFormula"))\n\(loc("tokCacheReadShort")) \(formatNumber(usage.totalCacheRead)) · \(loc("tokInputShort")) \(formatNumber(usage.totalInput))"
         return HStack(spacing: 10) {
             HStack(spacing: 7) {
                 monoText(loc("pilaInputCacheHitLabel"), 8.5, weight: .medium, color: theme.pila.readableMetaInk)
@@ -144,7 +146,10 @@ private struct PilaMatrixCard: View {
                 if layout.rows.isEmpty {
                     monoText(loc("noData"), 9, color: theme.pila.readableMetaInk)
                 } else {
-                    PilaTokenMatrixView(layout: layout, hoverChannel: matrixHoverChannel, onSelect: select)
+                    PilaModelFocusObserver(focus) { target in
+                        PilaTokenMatrixView(layout: layout, focusedModelId: target?.rowId,
+                                            hoverChannel: matrixHoverChannel, onSelect: select)
+                    }
                         .accessibilityRepresentation {
                             ForEach(layout.rows, id: \.id) { row in
                                 let channels = row.cells.map {
@@ -184,7 +189,7 @@ private struct PilaMatrixCard: View {
     }
 }
 
-private extension Localizer {
+extension Localizer {
     func pilaChannel(_ channel: TokenChannel) -> String {
         switch channel {
         case .cacheRead: return self("tokCacheReadShort")

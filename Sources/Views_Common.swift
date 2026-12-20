@@ -1705,7 +1705,7 @@ private struct PilaTabStrip: View {
                                 .background(style.bg, in: Capsule())
                         } else if indicator.running || count > 0 {
                             if indicator.running {
-                                PilaGlowDot(color: colors.glowBlue, size: 7, breathing: !selected)
+                                Circle().fill(colors.signalTextBlue).frame(width: 4, height: 4)
                             }
                             monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
                         }

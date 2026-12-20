@@ -89,7 +89,9 @@ struct PilaCostRenderedView: View, Equatable {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.router === rhs.router && lhs.focusObservable === rhs.focusObservable && lhs.snapshot == rhs.snapshot
+    }
 
     var body: some View {
         // The core cap preserves input order when no tail needs folding.
@@ -325,14 +327,13 @@ struct PilaUsageHero<Detail: View>: View {
                 VStack(spacing: 1) {
                     Text(loc.pilaPeriod(scope)).font(.mono(7.5, weight: selected ? .semibold : .regular))
                     if let bundle = snapshot.bundle {
-                        let usage = scope == .today ? bundle.today : scope == .week ? bundle.week : bundle.month
+                        let usage = bundle.usage(for: scope)
                         Text(snapshot.metric == .cost ? formatCost(usage.cost) : formatTokensShort(usage.totalTokens).uppercased())
                             .font(.mono(9, weight: .medium, tabular: true))
                     }
                 }
                 .lineLimit(1).minimumScaleFactor(0.75)
                 .padding(.vertical, 4)
-                .opacity(locked && !selected ? 0.55 : 1)
             }
             if locked {
                 monoText(loc("pilaMonthLockedHint"), 8.5, color: theme.pila.readableMetaInk)
@@ -408,16 +409,19 @@ private struct PilaDailySeries {
         }
     }
 
-    func layout(for target: ModelFocusTarget?) -> PilaDailyColumnLayout {
-        let values = target.map { target in
-            days.mapValues { day in
-                day.models.reduce(0.0) { sum, model in
-                    guard target.memberIds.contains(model.id.lowercased()) else { return sum }
-                    return sum + (isCost ? model.cost : Double(model.totalTokens))
-                }
+    func focusedPlots(_ targets: [ModelFocusTarget], base: PilaDailyColumnLayout) -> [String: PilaDailyColumnLayout] {
+        let rows = Dictionary(targets.flatMap { target in target.memberIds.map { ($0, target.rowId) } },
+                              uniquingKeysWith: { _, last in last })
+        var amounts = [String: [String: Double]]()
+        for (key, day) in days {
+            for model in day.models {
+                guard let row = rows[model.id.lowercased()] else { continue }
+                amounts[row, default: [:]][key, default: 0] += isCost ? model.cost : Double(model.totalTokens)
             }
         }
-        return PilaDailyColumnLayout.build(slots: slots, availableWidth: 368, focusedValuesByDayKey: values)
+        return targets.reduce(into: [:]) { plots, target in
+            plots[target.rowId] = base.focusing(amounts[target.rowId] ?? [:])
+        }
     }
 
     func formatted(_ value: Double) -> String {
@@ -438,7 +442,8 @@ struct PilaDailyTrend: View {
 
     var body: some View {
         let series = PilaDailySeries(snapshot)
-        let layout = series.layout(for: nil)
+        let layout = PilaDailyColumnLayout.build(slots: series.slots, availableWidth: 368)
+        let plots = series.focusedPlots(focus.targets, base: layout)
         let hasData = layout.columns.contains { $0.state == .value || $0.state == .zero }
         VStack(spacing: 4) {
             HStack(spacing: 6) {
@@ -454,7 +459,7 @@ struct PilaDailyTrend: View {
             }
             .frame(height: 14)
             PilaModelFocusObserver(focus) { target in
-                let plot = target == nil ? layout : series.layout(for: target)
+                let plot = target.flatMap { plots[$0.rowId] } ?? layout
                 PilaDailyColumnChartView(layout: plot, cliffDayKeys: series.cliffDayKeys, showsPeak: true,
                     formatValue: series.formatted, onSelectDay: snapshot.canToggleDay ? { key in
                         select(key, series: series, layout: layout)
@@ -637,12 +642,14 @@ private struct PilaCostModels: View {
         }
     }
 
+    // Use one denominator even if rounding or excluded sub-cent rows affect the sum.
+    private var modelTotal: Double { max(snapshot.usage.cost, entries.reduce(0) { $0 + $1.usage.cost }) }
+
     private func segments(focusedID: String?) -> some View {
         let ink = theme.pila
         let tones = [ink.inkPrimary, ink.inkSecondary, ink.readableMetaInk,
                      ink.readableMetaInk.opacity(0.8), ink.decorativeInk, ink.decorativeInk.opacity(0.72)]
-        // Leave any excluded sub-cent spend unfilled instead of inflating the visible rows.
-        let denominator = max(snapshot.usage.cost, entries.reduce(0) { $0 + $1.usage.cost })
+        let denominator = modelTotal
         return GeometryReader { proxy in
             let width = max(0, proxy.size.width - 1.5 * CGFloat(entries.count - 1))
             HStack(spacing: 1.5) {
@@ -663,7 +670,7 @@ private struct PilaCostModels: View {
     private func row(_ index: Int, _ entry: DisplayModelEntry, focusedID: String?) -> some View {
         let model = entry.usage
         let focused = focusedID == entry.id
-        let total = snapshot.usage.cost
+        let total = modelTotal
         let share = total > 0 ? min(1, max(0, model.cost / total)) : 0
         return HStack(spacing: 6) {
             monoText(String(format: "%02d", index + 1), 8, color: theme.pila.readableMetaInk, tabular: true)
@@ -676,8 +683,12 @@ private struct PilaCostModels: View {
                 .overlay(alignment: .leading) {
                     if share > 0 {
                         Capsule().fill(theme.pila.inkPrimary)
-                            .frame(width: max(2, 76 * share))
+                            .frame(width: 76 * share)
                             .opacity(focusedID == nil || focused ? 1 : 0.4)
+                        if 76 * share < 2 {
+                            Circle().fill(theme.pila.inkSecondary).frame(width: 2, height: 2)
+                                .offset(x: -4)
+                        }
                     }
                 }
                 .accessibilityHidden(true)

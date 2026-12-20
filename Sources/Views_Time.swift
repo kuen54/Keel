@@ -617,7 +617,8 @@ struct WeekTimeChartData: Equatable {
     let dayKeys: [String]
     let rows: [WeekTimeRowData]
     let weekTotal: Int
-    let avgTotal: Int
+    let averageDivisor: TimeLogic.WeekAverageDivisor
+    var avgTotal: Int { weekTotal / averageDivisor.count }
     let longestSec: Int
     let weekRangeLabel: String
     let canDecrement: Bool
@@ -637,7 +638,7 @@ struct WeekTimeChartData: Equatable {
         let now = Date()
         let rendered = TimeLogic.renderedDayKeys(dayKeys, monthPrefix: monthPrefix, days: timeData.days)
         let weekTotal = TimeLogic.totalSeconds(in: timeData.days, dayKeys: rendered)
-        let avgTotal = weekTotal / TimeLogic.avgDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count)
+        let averageDivisor = TimeLogic.weekAverageDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: rendered.count)
         let longestSec = TimeLogic.longestIntervalSeconds(in: timeData.days, dayKeys: rendered)
         let c = AppDate.gregorian.dateComponents([.hour, .minute], from: now)
         let nowMin = min(max((c.hour ?? 0) * 60 + (c.minute ?? 0), 0), 1440)
@@ -674,7 +675,7 @@ struct WeekTimeChartData: Equatable {
             dayKeys: dayKeys,
             rows: rows,
             weekTotal: weekTotal,
-            avgTotal: avgTotal,
+            averageDivisor: averageDivisor,
             longestSec: longestSec,
             weekRangeLabel: "\(shortMonthDay(dayKeys.first ?? "")) – \(shortMonthDay(dayKeys.last ?? ""))",
             canDecrement: (idx ?? 0) > 0,

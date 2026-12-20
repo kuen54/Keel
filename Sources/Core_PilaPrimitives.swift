@@ -754,10 +754,12 @@ public enum PilaDailyColumnState: String, Hashable, Sendable { case value, zero,
 public struct PilaDailyColumn: Hashable, Sendable {
     public let dayKey: String
     public let dayOfMonth: Int
-    public let x, width, heightFraction, focusedHeightFraction, hitMinX, hitMaxX: Double
+    public let x, width, heightFraction, hitMinX, hitMaxX: Double
     public let state: PilaDailyColumnState
     public let isPeak, isToday: Bool
-    public let value, focusedValue: Double
+    public let value: Double
+    public fileprivate(set) var focusedValue = 0.0
+    public fileprivate(set) var focusedHeightFraction = 0.0
 }
 
 public struct PilaDailyColumnLayout: Hashable, Sendable {
@@ -800,7 +802,6 @@ public struct PilaDailyColumnLayout: Hashable, Sendable {
         let pitch = width / Double(max(1, days.count))
         var digest = PilaGeometryDigest()
         digest.combine(width)
-        digest.combine(focus != nil)
         guard !days.isEmpty, pitch * 0.25 > 0 else {
             return Self(columns: [], availableWidth: width, maxValue: 0, activeAverageValue: 0,
                         activeAverageFraction: 0, peakColumn: nil, hasFocusedOverlay: focus != nil,
@@ -812,8 +813,6 @@ public struct PilaDailyColumnLayout: Hashable, Sendable {
         var lookup = [String: Int]()
         let columns = days.enumerated().map { i, day -> PilaDailyColumn in
             let value = day.measured
-            let raw = focus?[day.dayKey] ?? 0
-            let focused = raw.isFinite ? min(value, max(0, raw)) : 0
             let state: PilaDailyColumnState = day.isFuture ? .future : day.isMissing ? .missing : value > 0 ? .value : .zero
             if value > 0 {
                 active += 1
@@ -826,17 +825,32 @@ public struct PilaDailyColumnLayout: Hashable, Sendable {
             digest.combine(day.dayOfMonth)
             digest.combine(state.rawValue)
             digest.combine(value)
-            digest.combine(focused)
             digest.combine(day.isToday)
             return .init(dayKey: day.dayKey, dayOfMonth: day.dayOfMonth, x: lo + (hi - lo - barWidth) / 2,
                          width: barWidth, heightFraction: peak > 0 ? value / peak : 0,
-                         focusedHeightFraction: peak > 0 ? focused / peak : 0, hitMinX: lo, hitMaxX: hi,
+                         hitMinX: lo, hitMaxX: hi,
                          state: state, isPeak: peak > 0 && value == peak, isToday: day.isToday,
-                         value: value, focusedValue: focused)
+                         value: value)
         }
-        return Self(columns: columns, availableWidth: width, maxValue: peak, activeAverageValue: mean,
-                    activeAverageFraction: peak > 0 ? mean / peak : 0, peakColumn: columns.first(where: \.isPeak),
-                    hasFocusedOverlay: focus != nil, geometryDigest: digest.value, indexByKey: lookup)
+        let base = Self(columns: columns, availableWidth: width, maxValue: peak, activeAverageValue: mean,
+                        activeAverageFraction: peak > 0 ? mean / peak : 0, peakColumn: columns.first(where: \.isPeak),
+                        hasFocusedOverlay: false, geometryDigest: digest.value, indexByKey: lookup)
+        return focus.map(base.focusing) ?? base
+    }
+
+    /// Reuse the same axis, calendar, hit index and bitmap key for all model contributions.
+    func focusing(_ values: [String: Double]) -> Self {
+        var overlay = columns
+        for i in overlay.indices {
+            let raw = values[overlay[i].dayKey] ?? 0
+            let amount = raw.isFinite ? min(overlay[i].value, max(0, raw)) : 0
+            overlay[i].focusedValue = amount
+            overlay[i].focusedHeightFraction = maxValue > 0 ? amount / maxValue : 0
+        }
+        return Self(columns: overlay, availableWidth: availableWidth, maxValue: maxValue,
+                    activeAverageValue: activeAverageValue, activeAverageFraction: activeAverageFraction,
+                    peakColumn: peakColumn.flatMap { indexByKey[$0.dayKey].map { overlay[$0] } },
+                    hasFocusedOverlay: true, geometryDigest: geometryDigest, indexByKey: indexByKey)
     }
 
     public static func buildYearMonths(year: Int, monthlyValues: [Double], availableWidth: Double,
@@ -957,9 +971,9 @@ public struct PilaThroughputBarsLayout: Hashable, Sendable {
         let limit = min(20, max(1, capacity))
         let current = rate(snapshot.currentTPS)
         let generating = snapshot.isWorking && !snapshot.isPrefillThinking && current > 0
-        let samples = snapshot.sparkline.suffix(limit).map { generating ? rate($0) : 0 }
+        let samples = snapshot.sparkline.suffix(limit).map(rate)
         let peak = samples.max() ?? 0
-        let frontier = (samples.last ?? 0) > 0 ? samples.count - 1 : nil
+        let frontier = generating && (samples.last ?? 0) > 0 ? samples.count - 1 : nil
         var digest = PilaGeometryDigest()
         digest.combine(limit)
         let bars = samples.enumerated().map { index, tps in
@@ -1053,7 +1067,7 @@ public struct PilaTopologyStripLayout: Hashable, Sendable {
             appendTrack(row.parentSession, title: row.viaSource.displayName, tone: .idle, items: items, relay: true)
         }
         return Self(tracks: tracks, attentionCount: projection.filterCounts.waiting,
-                    totalActiveRoots: projection.totalTopLevelCount, geometryDigest: digest.value)
+                    totalActiveRoots: projection.filteredLiveCount, geometryDigest: digest.value)
     }
 }
 

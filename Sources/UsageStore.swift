@@ -1318,13 +1318,13 @@ class UsageStore: ObservableObject {
         expandedPlanSources.formSymmetricDifference([source])
     }
 
-    // Height, header, footer and source cards share one projection per main
-    // queue turn. Never memoize arbitrary date queries or span a reset.
+    // Share structural snapshots until data changes or a time boundary invalidates them.
     private struct PlanPresentation {
         let phase: QuotaPhase<OAuthUsage>
         let burn: QuotaBurnProjector
         let now: Date
         let summary: PlanSourceSummary
+        let deadline: Date?
     }
     private var planPresentations = [AgentSource: PlanPresentation]()
 
@@ -1333,20 +1333,35 @@ class UsageStore: ObservableObject {
         let phase = effectiveQuotaPhase(for: source)
         let burn = quotaBurnProjector(for: source)
         if let entry = planPresentations[source], entry.phase == phase, entry.burn == burn,
-           abs(now.timeIntervalSince(entry.now)) < 1,
-           !entry.summary.activeWindows.contains(where: {
-               guard let reset = $0.resetAt else { return false }
-               return (entry.now < reset) != (now < reset)
-           }) {
+           now >= entry.now, entry.deadline.map({ now < $0 }) ?? true {
             return entry.summary
-        }
-        if planPresentations.isEmpty {
-            DispatchQueue.main.async { [weak self] in self?.planPresentations.removeAll(keepingCapacity: true) }
         }
         let summary = PlanSummaryBuilder.buildSourceSummary(
             source: source, phase: phase.mapSnapshot { $0.asPlanQuotaSnapshot() }, burnProjector: burn, now: now)
-        planPresentations[source] = PlanPresentation(phase: phase, burn: burn, now: now, summary: summary)
+        // Burn estimates use evaluation time + ETA. Invalidate when that stops beating reset.
+        let deadline = summary.activeWindows.compactMap { window -> Date? in
+            guard let reset = window.resetAt, reset > now else { return nil }
+            if let eta = window.secondsToExhaustion, reset.timeIntervalSince(now) > eta {
+                return reset.addingTimeInterval(-eta)
+            }
+            return reset
+        }.min()
+        planPresentations[source] = PlanPresentation(phase: phase, burn: burn, now: now,
+                                                     summary: summary, deadline: deadline)
         return summary
+    }
+
+    func nextPlanBoundary(at now: Date) -> Date? {
+        let deadlines = dataSources.orderedActiveSources.compactMap { source -> Date? in
+            _ = planPresentationSummary(for: source, now: now)
+            return planPresentations[source]?.deadline
+        }
+        return (deadlines + [activePlanRetryAt].compactMap { $0 }).min()
+    }
+
+    func reconcilePlanBoundary(at now: Date) {
+        if let retry = activePlanRetryAt, retry <= now { reconcileQuotaCooldown(now: now) }
+        quotaClockRevision &+= 1
     }
 
     var activePlanLayoutBucket: PlanFlatLayoutBucket {
@@ -2099,6 +2114,7 @@ class UsageStore: ObservableObject {
         }
         yearTimeIntervalCache.purgeDisabledSources(enabledSources: enabled)
         quotaBurnStore.pruneDisabledSources(enabled)
+        planPresentations = planPresentations.filter { enabled.contains($0.key) }
         scheduleCodexExpiryCheckIfNeeded(forceFlushPastDeadline: false)
         for src in dataSources.orderedEnabledSources where sourceQuotaStates[src] == nil {
             applyQuotaEvent(.tokenPresenceChanged(svc.hasQuotaCredential(for: src)), for: src)
@@ -2232,6 +2248,7 @@ class UsageStore: ObservableObject {
             }
         }
         if sourceQuotaStates[source] != next {
+            planPresentations.removeValue(forKey: source)
             sourceQuotaStates[source] = next
         }
         if source == .codex && next != original {

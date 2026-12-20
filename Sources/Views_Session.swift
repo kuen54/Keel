@@ -709,27 +709,10 @@ struct SessionTabView: View {
         HStack {
             monoText(loc("replayDeckHeaderTag"), 8.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
             Spacer()
-            HStack(spacing: 0) {
-                pilaModePill(.live, label: loc("sessionModeLive"))
-                pilaModePill(.blackBox, label: loc("sessionModeBlackBox"))
-            }
-            .padding(1).background(theme.pila.cardCool, in: Capsule())
+            PilaDeckModeTrack(selection: activeDeckMode, onSelect: switchDeckMode)
         }
+        .frame(height: PilaLiveGeometry.metrics.filterStripPt - PilaLiveGeometry.spacing)
         .padding(.horizontal, 12).padding(.bottom, 8)
-    }
-
-    private func pilaModePill(_ mode: SessionDeckMode, label: String) -> some View {
-        let selected = mode == activeDeckMode
-        return monoText(label, 8.5, weight: selected ? .semibold : .regular,
-                        color: selected ? theme.pila.inkPrimary : theme.pila.readableMetaInk)
-            .padding(.horizontal, 7).frame(minHeight: 24)
-            .background(selected || hoveredMode == mode ? theme.pila.cardElevated : .clear, in: Capsule())
-            .modifier(TelemetryStaticSafeActionModifier(
-                isStaticRender: isStaticRender, cursorToken: "session-pila-\(label)", enabled: true,
-                helpText: label, a11yLabel: label, isSelected: selected,
-                onHoverChanged: { hoveredMode = $0 ? mode : (hoveredMode == mode ? nil : hoveredMode) },
-                onActivate: { switchDeckMode(mode) }
-            ))
     }
 
     private func selectFilter(_ filter: SessionStatusFilter) {
@@ -2713,4 +2696,20 @@ private func middleTruncatePreservingFilenameExtension(_ raw: String, maxChars: 
         }
     }
     return collapsed
+}
+
+struct PilaDeckModeTrack: View {
+    let selection: SessionDeckMode
+    let onSelect: (SessionDeckMode) -> Void
+    @Environment(\.localizer) private var loc
+
+    var body: some View {
+        PilaSegmentedTrack(options: SessionDeckMode.allCases, selection: selection, tone: .cool,
+                           compact: true, onSelect: onSelect) { mode, active in
+            Text(verbatim: loc(mode == .live ? "sessionModeLive" : "sessionModeBlackBox"))
+                .font(.system(size: 8.5, weight: active ? .semibold : .regular, design: .monospaced))
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(width: 120)
+    }
 }

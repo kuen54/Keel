@@ -100,18 +100,6 @@ struct PilaPlanSourceActions {
     let onToggleAuthDisclosure: () -> Void
 }
 
-struct PilaPlanSourceInput {
-    let source: AgentSource
-    let now: Date
-    let phase: QuotaPhase<OAuthUsage>
-    let summary: PlanSourceSummary
-    let isOverflowExpanded: Bool
-    let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
-    let topologyDriver: ActiveTopologyDriver
-    let actions: PilaPlanSourceActions
-    var isSingleSource: Bool = false
-}
-
 // MARK: - Value snapshots and shell-owned routes
 
 /// Revisions identify the data and action epoch rendered on screen. Hover and

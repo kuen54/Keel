@@ -76,7 +76,9 @@ struct PilaLiveRenderedView: View, Equatable {
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.snapshot == rhs.snapshot
+        lhs.router === rhs.router && lhs.tpsChannel === rhs.tpsChannel &&
+            lhs.hoverBox === rhs.hoverBox && lhs.copyFeedbackBox === rhs.copyFeedbackBox &&
+            lhs.snapshot == rhs.snapshot
     }
 
     private var input: PilaLiveRows {
@@ -152,11 +154,7 @@ struct PilaLiveRenderedView: View, Equatable {
                 monoText(String(format: loc("liveTagFmt"), 0), 9, color: theme.pila.readableMetaInk)
                 Spacer()
             }
-            segments(SessionDeckMode.allCases, selected: snapshot.deckMode, tone: .cool,
-                     select: { router.actions.onSelectDeckMode($0) }) {
-                loc($0 == .live ? "sessionModeLive" : "sessionModeBlackBox")
-            }
-            .frame(width: 120)
+            PilaDeckModeTrack(selection: snapshot.deckMode, onSelect: { router.actions.onSelectDeckMode($0) })
         }
         .frame(height: PilaLiveGeometry.metrics.filterStripPt - PilaLiveGeometry.spacing)
     }
@@ -180,21 +178,8 @@ struct PilaLiveRenderedView: View, Equatable {
                 .font(.system(size: 8.5, weight: active ? .semibold : .regular, design: .monospaced))
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
-        if isStaticRender {
-            // Mirror the compact track without instantiating native controls.
-            HStack(spacing: 2) {
-                ForEach(options, id: \.self) { option in
-                    label(option, option == selected)
-                        .foregroundStyle(option == selected ? theme.pila.inkPrimary : theme.pila.inkSecondary)
-                        .frame(maxWidth: .infinity, minHeight: 18)
-                        .background(option == selected ? theme.pila.canvas : .clear, in: Capsule())
-                }
-            }
-            .padding(2).background(tone.fill(theme.pila), in: Capsule())
-        } else {
-            PilaSegmentedTrack(options: options, selection: selected, tone: tone, compact: true,
-                               onSelect: select, label: label)
-        }
+        PilaSegmentedTrack(options: options, selection: selected, tone: tone, compact: true,
+                           onSelect: select, label: label)
     }
 
     private func section(_ title: String, cwd: String? = nil, groups: [LiveRootGroupProjection],
@@ -477,6 +462,19 @@ private struct PilaTopologyStrip: View {
 
 // MARK: - Sending
 
+/// A flexible frame would reserve the entire cap even for short workspace names.
+private struct WorkspacePrefix: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let size = label.sizeThatFits(.unspecified)
+        return CGSize(width: min(size.width, 78, proposal.width ?? 78), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 private struct PilaSendingCard: View {
     let input: PilaLiveRows
     let group: LiveRootGroupProjection
@@ -598,81 +596,75 @@ private struct PilaSendingCard: View {
             input.router.actions.onSelectRow(rowKey)
             input.router.actions.onActivateRoot(sk)
         }
-        return VStack(spacing: PilaLiveGeometry.tagSpacing) {
-            HStack(spacing: 6) {
-                HStack(spacing: 10) {
-                    VStack(spacing: 4) {
-                        AgentSourceIcon(source: session.source, size: 17, color: theme.pila.inkSecondary)
-                        Circle().fill(statusDot).frame(width: 4, height: 4)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text(title).font(.system(size: 13.5, weight: .medium)).tracking(-0.2)
-                                .foregroundStyle(theme.pila.inkPrimary)
-                                .lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength: 0)
-                            if let alert = tag.alert {
-                                PilaOvalBadge(text: tag.text, alert: alert).fixedSize()
-                            } else if !tag.text.isEmpty {
-                                monoText(tag.text, 8, color: theme.pila.readableMetaInk, tabular: true).fixedSize()
-                            }
-                        }
-                        HStack(spacing: 4) {
-                            if let cue {
-                                monoText(cue.text, 9, weight: .medium, color: cue.ink).fixedSize()
-                            } else if attention, !group.workspaceLabel.isEmpty {
-                                monoText(group.workspaceLabel, 8.5, color: theme.pila.readableMetaInk)
-                                    .truncationMode(.middle).frame(maxWidth: 78, alignment: .leading)
-                                monoText("·", 8.5, color: theme.pila.readableMetaInk)
-                            }
-                            Text(subtitle).font(.system(size: 10)).foregroundStyle(theme.pila.inkSecondary)
-                                .truncationMode(.tail)
-                        }
-                        .lineLimit(1)
-                    }
+        return HStack(spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(spacing: 4) {
+                    AgentSourceIcon(source: session.source, size: 17, color: theme.pila.inkSecondary)
+                    Circle().fill(statusDot).frame(width: 4, height: 4)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: PilaLiveGeometry.contentHeight)
-                .modifier(tap)
-                PilaReplayControl(input: input, rowKey: rowKey, item: group.orphanDelegation)
-            }
-            if hasTags {
-                HStack(spacing: 4) {
-                    HStack(spacing: 4) {
-                        if let code = surfaceCode { PilaOvalBadge(text: code) }
-                        if session.swarmWorkerCount > 0 { PilaOvalBadge(text: "SWARM · \(session.swarmWorkerCount)W") }
-                        if let context {
-                            PilaOvalBadge(text: "CTX \(context.remainingPercent)%")
-                            if let thermal = context.cacheThermal.badgeText { PilaOvalBadge(text: thermal) }
-                        }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(title).font(.system(size: 13.5, weight: .medium)).tracking(-0.2)
+                            .foregroundStyle(theme.pila.inkPrimary)
+                            .lineLimit(1).truncationMode(.tail)
                         Spacer(minLength: 0)
-                    }
-                    .frame(height: PilaLiveGeometry.tagHeight)
-                    .modifier(tap)
-                    if context?.needsCompactHint == true {
-                        PilaCopyPill(input: input, rowKey: rowKey, action: .compact) {
-                            input.router.actions.onCopyCompact(sk)
+                        if let alert = tag.alert {
+                            PilaOvalBadge(text: tag.text, alert: alert).fixedSize()
+                        } else if !tag.text.isEmpty {
+                            monoText(tag.text, 8, color: theme.pila.readableMetaInk, tabular: true).fixedSize()
                         }
                     }
-                    if group.canCollapseMore {
-                        PilaLivePill(text: loc("pilaShowLess")) { input.router.actions.onCollapseMore(sk) }
+                    HStack(spacing: 4) {
+                        if let cue {
+                            monoText(cue.text, 9, weight: .medium, color: cue.ink).fixedSize()
+                        } else if attention, !group.workspaceLabel.isEmpty {
+                            WorkspacePrefix {
+                                monoText(group.workspaceLabel, 8.5, color: theme.pila.readableMetaInk)
+                                    .truncationMode(.middle)
+                            }
+                            monoText("·", 8.5, color: theme.pila.readableMetaInk)
+                        }
+                        Text(subtitle).font(.system(size: 10)).foregroundStyle(theme.pila.inkSecondary)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                        if let code = surfaceCode { PilaOvalBadge(text: code).fixedSize() }
+                        if session.swarmWorkerCount > 0 {
+                            PilaOvalBadge(text: "SWARM · \(session.swarmWorkerCount)W").fixedSize()
+                        }
+                        if let context {
+                            PilaOvalBadge(text: "CTX \(context.remainingPercent)%").fixedSize()
+                            if let thermal = context.cacheThermal.badgeText { PilaOvalBadge(text: thermal).fixedSize() }
+                        }
                     }
-                    if let orphan = group.orphanDelegation {
-                        let label = String(format: loc("delegationDetailExpandA11yFmt"), orphan.round, title)
-                        Image(systemName: input.snapshot.expandedOrphanKey == sk ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .medium)).foregroundStyle(theme.pila.inkPrimary)
-                            .frame(width: 24, height: 24).background(theme.pila.cardElevated, in: Capsule())
-                            .modifier(PilaLiveTap(label: label, help: label, selected: input.snapshot.expandedOrphanKey == sk) {
-                                input.router.actions.onToggleOrphanDetail(sk)
-                            })
-                    }
+                    .lineLimit(1)
                 }
-                .frame(height: PilaLiveGeometry.tagHeight)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: PilaLiveGeometry.contentHeight)
+            .modifier(tap)
+            if context?.needsCompactHint == true {
+                PilaCopyPill(input: input, rowKey: rowKey, action: .compact) {
+                    input.router.actions.onCopyCompact(sk)
+                }
+            }
+            if group.canCollapseMore {
+                PilaLivePill(text: loc("pilaShowLess")) { input.router.actions.onCollapseMore(sk) }
+            }
+            if let orphan = group.orphanDelegation {
+                let label = String(format: loc("delegationDetailExpandA11yFmt"), orphan.round, title)
+                Image(systemName: input.snapshot.expandedOrphanKey == sk ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .medium)).foregroundStyle(theme.pila.inkPrimary)
+                    .frame(width: 24, height: 24).background(theme.pila.cardElevated, in: Capsule())
+                    .modifier(PilaLiveTap(label: label, help: label, selected: input.snapshot.expandedOrphanKey == sk) {
+                        input.router.actions.onToggleOrphanDetail(sk)
+                    })
+            }
+            PilaReplayControl(input: input, rowKey: rowKey, item: group.orphanDelegation)
         }
         .padding(5)
         .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: input.snapshot.expandedOrphanKey == sk))
-        .padding(.horizontal, 9).padding(.vertical, PilaLiveGeometry.parentInset - 5)
+        .padding(.horizontal, 9)
+        .frame(height: PilaLiveGeometry.parentHeight(hasTags: hasTags))
         .id(rowKey)
     }
 
@@ -910,8 +902,6 @@ private struct PilaContactDetails: View {
             ZStack(alignment: .top) {
                 theme.pila.hairlineWarm.frame(height: 0.75)
                 HStack(spacing: 8) {
-                    PilaMetaballBridgeView(spec: .init(r1: 4, r2: 3.8, distanceRatio: 3.2))
-                        .frame(width: 24, height: 16)
                     let source = item.parentSessionKey?.source ?? input.snapshot.projection.parentKeyByRowKey[rowKey]?.source
                     let route = [source, item.childSource].compactMap { $0?.shortLabel }.joined(separator: " → ")
                     monoText("R\(item.round) · \(route)", 9, weight: .medium, color: theme.pila.inkSecondary)

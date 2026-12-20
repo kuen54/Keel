@@ -7,6 +7,7 @@
 //   rm -f /tmp/keel-render-mockups
 import SwiftUI
 import AppKit
+import Combine
 
 // ── synthetic data builders ──
 func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
@@ -1126,7 +1127,7 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     capture("loading", loading)
 
     let overflowPlan = fixture(.subscription)
-    let sample = Date()
+    let sample = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
     var windows: [CodexQuotaUsage.Window] = []
     for index in 0..<8 {
         let main = index == 0
@@ -1144,6 +1145,9 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     overflowPlan.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.codex]),
         quotas: [.codex: .ready(snapshot: quota, source: .live, updatedAt: sample, notice: .none)])
     precondition(overflowPlan.planSourceSummary(for: .codex).activeWindows.count == 8)
+    precondition(overflowPlan.nextPlanBoundary(at: sample) == sample.addingTimeInterval(3600))
+    let afterReset = overflowPlan.planPresentationSummary(for: .codex, now: sample.addingTimeInterval(3600))
+    precondition(afterReset.activeWindows.count == 7)
     let collapsedKey = PanelHeightKey.make(store: overflowPlan)
     overflowPlan.togglePlanOverflow(for: .codex)
     precondition(PanelHeightKey.make(store: overflowPlan) != collapsedKey)
@@ -1164,6 +1168,10 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
 
     let scrub = fixture(.session)
     scrub.sessionStore.deckMode = .blackBox
+    var replayUpdates = 0
+    let subscription = scrub.sessionStore.replayDeckChannel.objectWillChange.sink { replayUpdates += 1 }
+    scrub.sessionStore.liveTPS = .idle
+    precondition(replayUpdates == 0)
     for (suffix, progress, single) in [("focused-empty", 0.40, true), ("over-label", 0.52, true),
                                        ("focused-bar", 0.60, true), ("multi-bar", 0.40, false),
                                        ("multi-label", 0.52, false)] {
@@ -1171,6 +1179,8 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
         precondition(scrub.sessionStore.activeReplayDelegationFocus?.progress == progress)
         capture("replay-scrub-" + suffix, scrub)
     }
+    precondition(replayUpdates > 0)
+    subscription.cancel()
     if notch {
         let tokens = fixture(.tokens)
         for width in [60, 95, 96, 112] {
@@ -1179,9 +1189,15 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     }
     let tokens = fixture(.tokens)
     precondition(tokens.month!.cacheCliffs == 9 && tokens.dailyBreakdown!.filter { $0.cacheCliffs > 0 }.count == 5)
-    precondition(PilaTokenMatrixLayout.build(models: tokens.month!.models).rows.count == 6)
+    let matrix = PilaTokenMatrixLayout.build(models: tokens.month!.models)
+    precondition(matrix.rows.count == 6 && PanelHeightKey.make(store: tokens).tokenModelRows == 6)
     capture("tokens", tokens)
+    capture("tokens-focused", tokens, focus: ModelFocusObservable(staticTarget: matrix.rows[0].focusTarget))
+    let narrow = makeStore(tab: .tokens, notch: notch, preset: .google, visualMode: .pila,
+                           usageSources: [.codex, .claudeCode])
+    precondition(PanelHeightKey.make(store: narrow).tokenModelRows == 3)
     let week = fixture(.time, .week)
+    precondition(!PanelHeightKey.make(store: week).shouldPersistToMemory)
     let day = PilaTimeSelection(dayKey: "2026-12-11", hour: 14)
     precondition(week.activeTimeData(for: .week)?.days[day.dayKey]?.intervals.isEmpty == false)
     capture("time-week", week, day: day)
@@ -1221,6 +1237,9 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     precondition(plan.planSourceSummary(for: .codex).status == .unobserved)
     precondition(plan.planSourceSummary(for: .claudeCode).status == .failed(error: .rateLimited, retryAt: retryAt))
     capture("plan-unobserved-429", plan)
+    precondition(plan.nextPlanBoundary(at: now) == retryAt)
+    plan.reconcilePlanBoundary(at: retryAt)
+    precondition(plan.activePlanRetryAt == nil)
     if overflow { exit(2) }
 }
 

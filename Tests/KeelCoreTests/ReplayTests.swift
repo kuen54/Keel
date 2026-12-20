@@ -41,6 +41,41 @@ struct ReplayTests {
         #expect(inverted.durationSec == 0)
     }
 
+    @Test("Only dispatches and job-qualified returns connect waterfall tracks")
+    func delegationConnectors() {
+        func beam(_ kind: ReplayBeamKind, _ id: String = "event", job: Bool = false, verified: Bool = true) -> ReplayBeamEvent {
+            ReplayBeamEvent(id: id, timestampSec: 1, fromTrackId: "a", toTrackId: "b", kind: kind,
+                summary: "done", delegationChildSource: job ? .codex : nil,
+                delegationJobId: job ? "work" : nil, delegationRound: job ? 1 : nil,
+                hasVerifiableRoundDispatch: verified)
+        }
+        #expect(beam(.spawn).isDelegationConnector)
+        #expect(!beam(.spawn, verified: false).isDelegationConnector)
+        #expect(!beam(.spawn, "wf-synth-1").isDelegationConnector)
+        #expect(!beam(.workflowStage).isDelegationConnector)
+        #expect(!beam(.boardPost, job: true).isDelegationConnector)
+        #expect(!beam(.subagentMessage).isDelegationConnector)
+        #expect(beam(.subagentMessage, "deleg-return-work", job: true).isDelegationConnector)
+    }
+
+    @Test("Indexed scrub preserves closed endpoints and haptics in both directions")
+    func indexedScrub() {
+        let tl = makeSimpleTimeline(id: "mission")
+        let index = ReplayScrubIndex(tl)
+        var state = ReplayPlaybackState()
+        for second in Array(0...100) + Array((0...100).reversed()) {
+            let time = Double(second)
+            let expected = tl.tracks.contains { track in
+                track.segments.contains {
+                    ($0.kind == .retryLoop || $0.kind == .humanWait) && $0.startSec <= time && time <= $0.endSec
+                }
+            }
+            #expect(index.contains(time) == expected)
+            ReplayPlaybackMachine.reduce(&state, event: .scrub(progress: time / 100, index: index))
+            #expect(state.wasInsideAnomaly == index.contains(state.progress * 100))
+        }
+    }
+
     // MARK: - 2. Parsers
 
     @Test("parseTranscriptSteps extracts steps, tokens, workflow descriptions, subagent targets, and skips sentinels")

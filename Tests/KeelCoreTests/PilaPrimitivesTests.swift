@@ -450,7 +450,11 @@ struct PilaFoundationTests {
         #expect(layout.columns.map(\.focusedHeightFraction) == [0.5, 0, 0, 0.2])
         #expect(layout == PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310,
             focusedValuesByDayKey: ["2026-04-01": 5, "2026-04-04": 2]))
-        #expect(layout.geometryDigest != PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310).geometryDigest)
+        #expect(layout.geometryDigest == PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310).geometryDigest)
+        for model in 1...6 {
+            let plot = PilaDailyColumnLayout.build(slots: sparse, availableWidth: 310, focusedValues: [Double(model)])
+            #expect(plot.geometryDigest == layout.geometryDigest)
+        }
         let zero = PilaDailyColumnLayout.build(slots: [slot(1, 0), slot(2, .nan)], availableWidth: 50)
         #expect(zero.peakColumn == nil && zero.activeAverageFraction == 0)
         let months = PilaDailyColumnLayout.buildYearMonths(year: 2026, monthlyValues: Array(repeating: 1, count: 12),
@@ -458,6 +462,12 @@ struct PilaFoundationTests {
         #expect(months.columns.map(\.dayOfMonth) == Array(1...12))
         #expect(months.columns.last?.dayKey == "2026-12-01" && months.columns.last?.state == .future)
         #expect(months.peakColumn?.dayOfMonth == 1)
+        let emptyMonths = PilaDailyColumnLayout.buildYearMonths(year: 2026, monthlyValues: Array(repeating: 0, count: 12),
+                                                                availableWidth: 368, currentMonth: 7)
+        for col in emptyMonths.columns {
+            let hit = emptyMonths.hitTest(x: col.x + col.width / 2)
+            #expect(hit?.state == (col.dayOfMonth <= 7 ? .zero : .future))
+        }
     }
 
     @Test func matrix() throws {
@@ -504,8 +514,12 @@ struct PilaFoundationTests {
         #expect(live.bars.last?.heightFraction == 1)
         #expect(bars([4, 0]).frontierIndex == nil)
         #expect(bars(samples, thinking: true).isPrefillThinking)
-        for empty in [bars(samples, working: false), bars(samples, thinking: true), bars([]),
-                      bars([.nan, -1]), bars(samples, current: 0), .build(snapshot: .idle)] {
+        for paused in [bars(samples, working: false), bars(samples, thinking: true), bars(samples, current: 0)] {
+            #expect(paused.frontierIndex == nil && paused.bars.allSatisfy { !$0.isFrontier })
+            #expect(paused.bars.map(\.heightFraction) == live.bars.map(\.heightFraction))
+            #expect(paused.geometryDigest == live.geometryDigest)
+        }
+        for empty in [bars([]), bars([.nan, -1]), .build(snapshot: .idle)] {
             #expect(empty.frontierIndex == nil)
             #expect(empty.bars.allSatisfy { !$0.isFrontier && $0.heightFraction == 0 })
             #expect(empty.geometryDigest != live.geometryDigest)
@@ -552,6 +566,9 @@ struct PilaFoundationTests {
                            childSource: .codex, round: round, state: .running, kind: .syntheticActive,
                            urgency: round == 1 ? .waiting : .none)
         }
+        let passthrough = strip([parent], [items[0]], sources: [.codex])
+        #expect(passthrough.totalActiveRoots == 1)
+        #expect(passthrough.tracks.first?.isPassthroughCluster == true)
         for filtered in [false, true] {
             let layout = strip([parent, other], items, sources: filtered ? [.codex] : [.antigravity, .codex])
             let track = try #require(layout.tracks.first)

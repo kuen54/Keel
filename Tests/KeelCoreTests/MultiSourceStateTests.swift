@@ -1217,6 +1217,42 @@ struct MultiSourceStateTests {
         #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
     }
 
+    @Test("Only credible earlier depletion changes Pila layout at a fixed window count")
+    func pilaEarlierRisk() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        func window(_ id: String, _ seconds: Double?, sampleAge: Double = 0) -> PlanWindowSummary {
+            let sample = now.addingTimeInterval(-sampleAge)
+            let burn = seconds.map {
+                QuotaBurnProjection(burnPctPerHour: 10, projectedExhaustionAt: sample.addingTimeInterval($0),
+                                    secondsToExhaustion: $0, willExhaustBeforeReset: true)
+            }
+            return PlanWindowSummary(id: id, source: .codex, poolKind: .codexScoped, poolId: id,
+                slot: 0, trackKey: id, label: id, durationSeconds: 86400, durationTag: nil,
+                isMain: false, observation: .observed, usedPercent: 98, remainingPercent: 2,
+                resetAt: now.addingTimeInterval(86400), sampledAt: sample, pace: nil, burnProjection: burn)
+        }
+        func summary(_ seconds: Double?, primary: Double? = 3900, overflow: [PlanWindowSummary] = []) -> PlanSourceSummary {
+            PlanSourceSummary(source: .codex, status: .ready, isRefreshing: false, isOfflineCached: false,
+                notice: .none, planTier: nil, updatedAt: now,
+                activeWindows: [window("a", nil), window("b", primary), window("c", 14400), window("d", seconds)] + overflow,
+                expiredWindows: [])
+        }
+        func layout(_ seconds: Double?) -> PlanDetailLayoutBucket {
+            PlanSummaryBuilder.detailLayoutBucket(for: summary(seconds), snapshot: nil, visualMode: .pila)
+        }
+        #expect(layout(nil) == layout(3900))
+        #expect(layout(nil) != layout(3899))
+        #expect(PilaPlanWindows(summary(nil), isSingleSource: false).riskBanner == nil)
+        #expect(PilaPlanWindows(summary(3899), isSingleSource: false).riskBanner?.id == "d")
+        #expect(PilaPlanWindows(summary(nil, primary: nil), isSingleSource: false).riskBanner?.id == "c")
+        #expect(PilaPlanWindows(summary(3899), isSingleSource: true).riskBanner == nil)
+        // The seventh (hidden) window has a longer ETA at its own sample but an earlier absolute depletion.
+        let hidden = summary(nil, overflow: [window("e", nil), window("f", 4000), window("g", 4100, sampleAge: 300)])
+        #expect(PilaPlanWindows(hidden, isSingleSource: false).riskBanner?.id == "g")
+        #expect(PilaPlanWindows(summary(0), isSingleSource: false).riskBanner == nil)
+        #expect(PilaPlanWindows(summary(86400), isSingleSource: false).riskBanner == nil)
+    }
+
     @Test("Pila non-ready plan phases cannot expand an empty list")
     func pilaPlanPhases() {
         let phases: [(PlanSourceRowStatus, Int)] = [

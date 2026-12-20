@@ -1486,6 +1486,45 @@ public struct PlanWindowSummary: Identifiable, Equatable, Sendable {
     }
 }
 
+struct PilaPlanDepletion: Equatable, Sendable {
+    let time: Date
+    let secondsEarly: TimeInterval
+}
+
+extension PlanWindowSummary {
+    func pilaDepletion(updatedAt: Date?) -> PilaPlanDepletion? {
+        guard willExhaustBeforeReset, let resetAt, let eta = secondsToExhaustion, eta > 0,
+              let time = burnProjection?.projectedExhaustionAt ?? (sampledAt ?? updatedAt)?.addingTimeInterval(eta)
+        else { return nil }
+        let early = resetAt.timeIntervalSince(time)
+        guard early.isFinite, early > 0 else { return nil }
+        return PilaPlanDepletion(time: time, secondsEarly: early)
+    }
+}
+
+/// Preserve pool order. All overflow pools participate, including collapsed rows.
+struct PilaPlanWindows: Equatable, Sendable {
+    let primary, secondary: [PlanWindowSummary]
+    let riskBanner: PlanWindowSummary?
+
+    init(_ summary: PlanSourceSummary, isSingleSource: Bool) {
+        let windows = summary.activeWindows
+        let limit = isSingleSource && windows.count <= 4 ? 4 : 2
+        primary = Array(windows.prefix(limit))
+        secondary = Array(windows.dropFirst(limit))
+        func earliest(_ group: [PlanWindowSummary]) -> (window: PlanWindowSummary, time: Date)? {
+            group.compactMap { window in
+                window.pilaDepletion(updatedAt: summary.updatedAt).map { (window, $0.time) }
+            }.min { $0.1 < $1.1 }
+        }
+        if let risk = earliest(secondary), earliest(primary).map({ risk.time < $0.time }) ?? true {
+            riskBanner = risk.window
+        } else {
+            riskBanner = nil
+        }
+    }
+}
+
 public enum PlanSourceRowStatus: Equatable, Sendable {
     case ready
     case loading
@@ -2156,6 +2195,7 @@ public enum PlanSummaryBuilder {
             return PlanDetailLayoutBucket(detailPhase: phaseCode, dialRows: 0, vernierRows: 0, extrasMask: 0)
         }
 
+        var extras = 0
         let dialRows: Int
         let vernierRows: Int
         switch visualMode {
@@ -2178,20 +2218,16 @@ public enum PlanSummaryBuilder {
                 vernierRows = min(3, rest > 0 ? (rest + 1) / 2 : 0)
             }
         case .pila:
-            let count = summary.activeWindows.count
-            if isSingleSource && count <= 4 {
-                dialRows = (count + 1) / 2
-                vernierRows = 0
-            } else {
-                dialRows = count > 0 ? 1 : 0
-                vernierRows = min(4, max(0, count - 2))
-            }
+            let windows = PilaPlanWindows(summary, isSingleSource: isSingleSource)
+            dialRows = (windows.primary.count + 1) / 2
+            vernierRows = min(4, windows.secondary.count)
+            // Bits 7...11 encode overflow count.
+            if windows.riskBanner != nil { extras |= 1 << 12 }
         case .classic:
             dialRows = 0
             vernierRows = min(4, summary.activeWindows.count)
         }
 
-        var extras = 0
         if snapshot?.hasCredits == true || snapshot?.codex?.credits != nil { extras |= 1 << 0 }
         if snapshot?.hasExtraUsageEnabled == true { extras |= 1 << 1 }
         if summary.notice != .none { extras |= 1 << 2 }
