@@ -22,13 +22,14 @@ struct TelemetryStepper: View {
     }
 
     private func chevron(_ name: String, enabled: Bool, hovering: Binding<Bool>, label: String, action: @escaping () -> Void) -> some View {
-        Image(systemName: name).font(.system(size: 8.5, weight: .bold))
-            .foregroundColor(enabled ? (hovering.wrappedValue ? theme.accent : theme.inkSecondary) : theme.inkMuted)
+        let hoverInk = theme.visualMode == .pila ? theme.pila.inkPrimary : theme.accent
+        return Image(systemName: name).font(.system(size: 8.5, weight: .bold))
+            .foregroundColor(enabled ? (hovering.wrappedValue ? hoverInk : theme.inkSecondary) : theme.inkMuted)
             .frame(width: 18, height: 18)
             .background {
                 if hovering.wrappedValue && enabled {
                     switch theme.visualMode {
-                    case .pila: Capsule().fill(theme.pila.cardWarm)
+                    case .pila: Capsule().fill(theme.pila.isDark ? theme.pila.cardElevated : theme.pila.cardWarm)
                     case .classic, .instrument: theme.surfaceRaised
                     }
                 }
@@ -41,6 +42,65 @@ struct TelemetryStepper: View {
                 CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
                 action()
             }
+    }
+}
+
+private struct PilaChromeTabBar: View {
+    let items: [DisplayTab]
+    @Binding var selection: DisplayTab
+    @SessionChrome var sessionStore: SessionStore
+    let loc: Localizer
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Namespace private var selectionPlate
+    @State private var hovered: DisplayTab?
+    var motion = PilaMotionGate()
+
+    private var liveStatus: String {
+        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
+        if statuses.contains(where: \.hasError) { return loc("sourceError") }
+        if statuses.contains(where: \.isWaiting) { return loc("sourceWaiting") }
+        if statuses.contains(where: \.hasDoneUnseen) { return loc("badgeDone") }
+        return loc(statuses.contains(where: \.isBusy) ? "sourceBusy" : "sourceIdle")
+    }
+
+    var body: some View {
+        let colors = theme.pila
+        let count = sessionStore.filteredLiveCount
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element) { index, tab in
+                let selected = selection == tab
+                let ink = selected || hovered == tab ? colors.inkPrimary : colors.readableMetaInk
+                let title = tab.accessibilityTitle(loc)
+                let label = tab == .session ? "\(title), \(count), \(liveStatus)" : title
+                let suffix = tab == .session && count > 0 ? " · \(count)" : ""
+                HStack(spacing: 4) {
+                    monoText(String(format: "%02d", index + 1), 8.5, color: ink, tabular: true)
+                    monoText(tab.shortLabel(loc) + suffix, 9.5, weight: selected ? .semibold : .medium,
+                             color: ink, tabular: true)
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                }
+                .frame(maxWidth: .infinity, minHeight: 27)
+                .background {
+                    if selected {
+                        Capsule().fill(colors.isDark ? colors.cardElevated : colors.cardWarm)
+                            .matchedGeometryEffect(id: "pilaTab", in: selectionPlate)
+                    } else if hovered == tab {
+                        Capsule().fill(colors.cardElevated.opacity(colors.isDark ? 0.55 : 0.72))
+                    }
+                }
+                .modifier(TelemetryStaticSafeActionModifier(
+                    isStaticRender: isStaticRender, cursorToken: "pila-tab-\(tab.rawValue)", enabled: true,
+                    helpText: label, a11yLabel: label, isSelected: selected,
+                    onHoverChanged: { inside in
+                        if inside { hovered = tab } else if hovered == tab { hovered = nil }
+                    },
+                    onActivate: { if !selected { selection = tab } }
+                ))
+            }
+        }
+        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
+        .padding(.horizontal, 12)
     }
 }
 
@@ -117,7 +177,19 @@ struct PanelHeightKey: Hashable, Sendable {
         let deckMode: SessionDeckMode = tab == .session ? (sessionDeckModeOverride ?? store.sessionStore.deckMode) : .live
         let isLive = (tab == .session && deckMode == .live), isBB = (tab == .session && deckMode == .blackBox)
 
-        let planBucket: PlanFlatLayoutBucket? = (tab == .subscription) ? store.activePlanLayoutBucket : nil
+        let planBucket: PlanFlatLayoutBucket? = {
+            guard tab == .subscription else { return nil }
+            guard store.visualMode == .pila else { return store.activePlanLayoutBucket }
+            let now = Date()
+            let single = store.dataSources.activeSources.count == 1
+            return PlanFlatLayoutBucket(selection: store.dataSources) { source in
+                let summary = store.planPresentationSummary(for: source, now: now).pilaDisplayOrder(single: single)
+                return PlanSummaryBuilder.detailLayoutBucket(
+                    for: summary, snapshot: store.effectiveQuotaPhase(for: source).snapshot?.asPlanQuotaSnapshot(),
+                    visualMode: .pila, isOverflowExpanded: store.expandedPlanSources.contains(source),
+                    isSingleSource: single)
+            }
+        }()
 
         let phase: Int = {
             switch tab {
@@ -357,26 +429,35 @@ struct PopoverView: View {
         VStack(spacing: 0) {
             header
             VStack(spacing: 0) {
-                TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
-
-                ZStack(alignment: .top) {
-                    ScrollViewReader { scrollProxy in
-                        ScrollView(showsIndicators: scrollable) {
-                            tabContent(for: activeTab, key: activeKey, scrollProxy: scrollProxy)
-                                .frame(maxWidth: .infinity, alignment: .top)
-                        }
-                    }
-                    .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
-                    .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
+                if store.visualMode == .pila {
+                    PilaChromeTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
+                } else {
+                    TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
                 }
-                .frame(maxWidth: .infinity, alignment: .top).animation(tabContentAnimation, value: tabTransition)
-                .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
-                .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
+
+                if isStaticRender && store.visualMode == .pila && activeTab == .subscription {
+                    // Exports have no second pass to replace the initial scroll viewport height.
+                    PilaPlanDeckView(store: store).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ZStack(alignment: .top) {
+                        ScrollViewReader { scrollProxy in
+                            ScrollView(showsIndicators: scrollable) {
+                                tabContent(for: activeTab, key: activeKey, scrollProxy: scrollProxy)
+                                    .frame(maxWidth: .infinity, alignment: .top)
+                            }
+                        }
+                        .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
+                        .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .top).animation(tabContentAnimation, value: tabTransition)
+                    .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
+                    .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
+                }
 
                 if store.legacyImportState.showsBanner { LegacyImportBannerStrip(store: store) }
                 UpdateBannerStrip(updateService: updateService)
                 switch store.visualMode {
-                case .pila: Color.clear.frame(height: 6)
+                case .pila: Color.clear.frame(height: activeTab == .subscription ? 0 : 6)
                 case .classic, .instrument: HairlineRule(showCrosshairs: true)
                 }
                 footer
@@ -538,7 +619,12 @@ struct PopoverView: View {
                                 }
                             }
                         )
-                    case .subscription: SubscriptionView(store: store)
+                    case .subscription:
+                        if store.visualMode == .pila {
+                            PilaPlanDeckView(store: store)
+                        } else {
+                            SubscriptionView(store: store)
+                        }
                     case .cost, .tokens, .time:
                         UsageOverviewSection(
                             store: store,
@@ -619,7 +705,9 @@ struct PopoverView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .frame(height: 20).padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
+            .frame(height: 20).padding(.horizontal, 14)
+            .padding(.top, store.visualMode == .pila ? 7 : 10)
+            .padding(.bottom, store.visualMode == .pila ? 7 : 8)
         }
     }
 
@@ -637,7 +725,15 @@ struct PopoverView: View {
         case .subscription:
             if let source = store.dataSources.singleActiveSource {
                 let tier = store.planPresentationSummary(for: source).planTier
-                if let badge = formatPlanTierBadge(tier) {
+                if store.visualMode == .pila {
+                    if let badge = PlanSummaryBuilder.compactTierLabel(tier) {
+                        HStack(spacing: 4) {
+                            AgentSourceIcon(source: source, size: 9, color: theme.pila.inkSecondary)
+                            PilaOvalBadge(text: badge)
+                        }
+                        .frame(maxWidth: 96, alignment: .trailing)
+                    }
+                } else if let badge = formatPlanTierBadge(tier) {
                     let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
                         AgentSourceIcon(source: source, size: 8, color: c)
@@ -661,9 +757,21 @@ struct PopoverView: View {
             statusText.lineLimit(1)
             Spacer()
             HStack(spacing: 4) {
-                LanguageSwitcher(store: store)
+                if isStaticRender && store.visualMode == .pila {
+                    // ImageRenderer cannot draw the AppKit menu buttons.
+                    monoText(store.language.displayName, 9.5, weight: .semibold, color: theme.pila.inkSecondary)
+                        .frame(width: 26, height: 22)
+                } else {
+                    LanguageSwitcher(store: store)
+                }
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                OptionsMenu(store: store, loc: loc, onClose: onClose)
+                if isStaticRender && store.visualMode == .pila {
+                    Image(systemName: "ellipsis").font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(theme.pila.inkSecondary)
+                        .frame(width: 24, height: 22)
+                } else {
+                    OptionsMenu(store: store, loc: loc, onClose: onClose)
+                }
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
                 ToolbarIconButton(
                     systemName: "arrow.clockwise",
@@ -674,7 +782,7 @@ struct PopoverView: View {
                 ToolbarIconButton(systemName: "power", helpText: loc("quit"), action: onQuit)
             }
         }
-        .frame(height: 22).padding(.horizontal, 14).padding(.vertical, 7)
+        .frame(height: 22).padding(.horizontal, 14).padding(.vertical, store.visualMode == .pila ? 4 : 7)
     }
 
     private var statusText: some View {
@@ -688,15 +796,16 @@ struct PopoverView: View {
             }
             return store.lastUpdate.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
         }()
+        let pila = store.visualMode == .pila
         return HStack(spacing: 6) {
             if store.isLoading {
-                Circle().fill(theme.accent).frame(width: 4.5, height: 4.5)
-                monoText(loc("syncing"), 9.5, weight: .semibold, color: theme.accent)
+                Circle().fill(pila ? theme.pila.ceramicCobalt : theme.accent).frame(width: 4.5, height: 4.5)
+                monoText(loc("syncing"), 9.5, weight: .semibold, color: pila ? theme.pila.inkSecondary : theme.accent)
             } else if let label {
-                monoText(label, 9, weight: .medium, color: theme.inkSecondary)
+                monoText(label, 9, weight: .medium, color: pila ? theme.pila.inkSecondary : theme.inkSecondary)
             }
             let shortcuts = presentation.showsThemeShortcutHint ? "⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘I · ⌘E"
-            monoText((store.isLoading || label != nil) ? "· " + shortcuts : shortcuts, 8.5, weight: .medium, color: theme.inkMuted)
+            monoText((store.isLoading || label != nil) ? "· " + shortcuts : shortcuts, 8.5, weight: .medium, color: pila ? theme.pila.readableMetaInk : theme.inkMuted)
         }
     }
 }
@@ -900,6 +1009,12 @@ struct UpdateBannerStrip: View {
     @State private var hoverView = false
     @State private var hoverSkip = false
 
+    private var pila: Bool { theme.visualMode == .pila }
+    private var actionInk: Color {
+        if pila { return hoverView ? theme.pila.inkPrimary : theme.pila.inkSecondary }
+        return hoverView ? theme.invertedInk : theme.accent
+    }
+
     var body: some View {
         switch updateService.state.bannerDisplay {
         case .none: EmptyView()
@@ -908,16 +1023,20 @@ struct UpdateBannerStrip: View {
                 PanelBannerRule()
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        Rectangle().fill(theme.accent).frame(width: 5, height: 5).rotationEffect(.degrees(45))
+                        if pila {
+                            Circle().fill(theme.pila.opticalMint).frame(width: 4.5, height: 4.5)
+                        } else {
+                            Rectangle().fill(theme.accent).frame(width: 5, height: 5).rotationEffect(.degrees(45))
+                        }
                         monoText(String(format: loc("updateBannerAvailableFmt"), release.version.displayTag), 9.5, weight: .semibold, color: theme.inkPrimary, tracking: 0.4).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    monoText(loc("updateBannerView"), 8.5, weight: .bold, color: hoverView ? theme.invertedInk : theme.accent, tracking: 0.5)
+                    monoText(loc("updateBannerView"), 8.5, weight: .bold, color: actionInk, tracking: 0.5)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background {
                             switch theme.visualMode {
                             case .pila:
-                                Capsule().fill(hoverView ? theme.accent : theme.pila.cardElevated)
+                                Capsule().fill(hoverView ? theme.pila.canvas : theme.pila.cardElevated)
                             case .classic, .instrument:
                                 (hoverView ? theme.accent : theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
                                     .overlay(Rectangle().strokeBorder(theme.accent.opacity(hoverView ? 1.0 : 0.55), lineWidth: 0.75))
@@ -949,9 +1068,15 @@ struct UpdateBannerStrip: View {
                     }
                 }
             }
-        case .checking:        transientRow(dot: theme.accent, text: loc("updateChecking"), color: theme.accent)
-        case .upToDate(let v): transientRow(dot: theme.signalGreen, text: String(format: loc("updateUpToDateFmt"), v.displayTag), color: theme.inkSecondary)
-        case .failed:          transientRow(dot: theme.signalAmber, text: loc("updateCheckFailed"), color: theme.signalAmber)
+        case .checking:
+            transientRow(dot: pila ? theme.pila.ceramicCobalt : theme.accent, text: loc("updateChecking"),
+                         color: pila ? theme.pila.inkSecondary : theme.accent)
+        case .upToDate(let v):
+            transientRow(dot: pila ? theme.pila.opticalMint : theme.signalGreen,
+                         text: String(format: loc("updateUpToDateFmt"), v.displayTag), color: theme.inkSecondary)
+        case .failed:
+            transientRow(dot: pila ? theme.pila.opticalCoral : theme.signalAmber, text: loc("updateCheckFailed"),
+                         color: pila ? theme.pila.signalTextRed : theme.signalAmber)
         }
     }
 
@@ -964,7 +1089,14 @@ struct UpdateBannerStrip: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14).padding(.vertical, 6)
-            .background(theme.surface.opacity(theme.isNotch ? 0.0 : 0.65))
+            .background {
+                if pila {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(theme.pila.cardCool).padding(.horizontal, 6)
+                } else {
+                    theme.surface.opacity(theme.isNotch ? 0.0 : 0.65)
+                }
+            }
         }
     }
 }

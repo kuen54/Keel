@@ -1,5 +1,102 @@
 import SwiftUI
 
+@MainActor private final class PilaPlanDeckRoutes: ObservableObject {
+    private var routers = [AgentSource: PilaPlanSourceRouter]()
+
+    func bind(_ source: AgentSource, store: UsageStore) -> PilaPlanSourceRouter {
+        let actions = PilaPlanSourceActions(
+            onRetry: { store.refreshQuota(for: source, force: true) },
+            onToggleOverflow: { store.togglePlanOverflow(for: source) },
+            onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() })
+        if let router = routers[source] {
+            router.actions = actions
+            return router
+        }
+        let router = PilaPlanSourceRouter(actions: actions)
+        routers[source] = router
+        return router
+    }
+}
+
+struct PilaPlanDeckView: View {
+    @ObservedObject var store: UsageStore
+    @StateObject private var pilaRoutes = PilaPlanDeckRoutes()
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    // Strict comparison retains source and window order for simultaneous estimates.
+    private func urgentFocus(in summaries: [PlanSourceSummary]) -> (source: AgentSource, windowId: String)? {
+        var winner: (source: AgentSource, windowId: String)?
+        var earliest = Date.distantFuture
+        for summary in summaries where summary.status == .ready && !summary.activeWindows.isEmpty {
+            guard case .ready = store.effectiveQuotaPhase(for: summary.source) else { continue }
+            for window in summary.activeWindows {
+                if let depletion = window.pilaDepletion(updatedAt: summary.updatedAt), depletion.time < earliest {
+                    earliest = depletion.time
+                    winner = (summary.source, window.id)
+                }
+            }
+        }
+        return winner
+    }
+
+    var body: some View {
+        let now = Date()
+        let boundary = isPanelVisible && !isStaticRender ? store.nextPlanBoundary(at: now) : nil
+        let summaries = store.dataSources.orderedActiveSources.map { store.planPresentationSummary(for: $0, now: now) }
+        let winner = urgentFocus(in: summaries)
+        let single = summaries.count == 1
+        let context = PilaRenderContext(
+            revision: store.quotaClockRevision, effectiveUsageSources: store.dataSources.effectiveUsageSources,
+            usageFilter: store.dataSources.usageFilter, deviceScopeRevision: store.deviceScopeRevision,
+            theme: theme.cacheKey, language: loc.language)
+        VStack(spacing: 8) {
+            ForEach(Array(summaries.enumerated()), id: \.element.id) { index, summary in
+                let source = summary.source
+                let snapshot = PilaPlanSourceRenderSnapshot(
+                    context: context, source: source, phase: store.effectiveQuotaPhase(for: source), summary: summary,
+                    isOverflowExpanded: store.expandedPlanSources.contains(source), isSingleSource: single,
+                    isAlternateCoolCard: !index.isMultiple(of: 2),
+                    isAuthDisclosureExpanded: source == .codex && store.isPlanAuthDisclosureExpanded,
+                    compact: !single, topologyDriver: store.activeTopologyDriver(for: source),
+                    urgentFocusWindowId: winner?.source == source ? winner?.windowId : nil)
+                PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store))
+                    .equatable()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+        .task(id: boundary) {
+            guard let boundary else { return }
+            while boundary > Date() {
+                do { try await Task.sleep(for: .seconds(min(604800, max(0, boundary.timeIntervalSinceNow)))) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            store.reconcilePlanBoundary(at: Date())
+        }
+    }
+}
+
+extension PlanSourceSummary {
+    // Pair the Claude 5h and Sonnet dials in the two-dial layout only. Both
+    // risk detection and the panel height bucket must use this same partition.
+    func pilaDisplayOrder(single: Bool) -> Self {
+        guard source == .claudeCode, !single || activeWindows.count > 4,
+              activeWindows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d]
+        else { return self }
+        var windows = activeWindows
+        windows.swapAt(1, 2)
+        return Self(source: source, status: status, isRefreshing: isRefreshing, isOfflineCached: isOfflineCached,
+                    notice: notice, planTier: planTier, updatedAt: updatedAt, logUpdatedAt: logUpdatedAt,
+                    isSampleTimestampFallback: isSampleTimestampFallback,
+                    activeWindows: windows, expiredWindows: expiredWindows)
+    }
+}
+
 struct PilaPlanSourceRenderedView: View, Equatable {
     let snapshot: PilaPlanSourceRenderSnapshot
     let router: PilaPlanSourceRouter
@@ -30,57 +127,91 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
-    private var healthColor: Color? {
-        switch status {
-        case .loading, .noAccount, .unobserved, .staleExpired:
-            return nil
-        case .failed(let error, _):
-            return error == .rateLimited ? theme.pila.signalTextAmber : theme.pila.signalTextRed
-        case .ready:
-            // Include offscreen pools so collapsing the list never hides a risk.
-            let windows = summary.activeWindows
-            if windows.contains(where: \.pilaCritical) {
-                return theme.pila.signalTextRed
-            }
-            if windows.contains(where: { $0.alertLevel == .warning || $0.willExhaustBeforeReset }) || summary.notice != .none
-                || summary.isOfflineCached || snapshot.phase.snapshot?.codex?.limitReasons.isEmpty == false {
-                return theme.pila.signalTextAmber
-            }
-            return nil
-        }
+    private var authIdentity: String {
+        guard snapshot.source == .codex, let codex = snapshot.phase.snapshot?.codex else { return "" }
+        return [codex.authPlanTier, codex.accountEmail].compactMap { CoreKit.nonEmpty($0) }.joined(separator: " · ")
+    }
+
+    private var showsAuth: Bool {
+        snapshot.isAuthDisclosureExpanded && !isStaticRender && !authIdentity.isEmpty
     }
 
     var body: some View {
-        PilaCard(tone: cardTone, cornerRadius: 13) {
-            VStack(alignment: .leading, spacing: snapshot.compact ? 8 : 10) {
-                header
-                Rectangle().fill(hairline).frame(width: 14, height: 0.75)
-                switch status {
-                case .loading:
-                    loading
-                case .noAccount:
-                    stateRow(.at, text: noAccountText, color: theme.pila.inkSecondary,
-                             hint: loc("pilaStateNoAccountHint"))
-                case .failed(let error, let retryAt):
-                    failure(error, retryAt: retryAt)
-                case .ready, .unobserved, .staleExpired:
-                    if status == .ready {
-                        quotaWindows
-                    } else if status == .staleExpired {
-                        stateRow(.hourglass, text: loc("codexStale"), color: theme.pila.signalTextAmber,
-                                 retryEnabled: canRefresh, showExpired: true)
-                    } else {
-                        stateRow(.signal, text: loc(snapshot.source == .codex ? "codexUnobserved" : "planRowUnobserved"),
-                                 color: theme.pila.inkSecondary, hint: loc("pilaStateUnobservedHint"), retryEnabled: canRefresh)
+        let ledger = ledgerRows
+        if status == .ready {
+            let single = snapshot.isSingleSource
+            let windows = PilaPlanWindows(summary.pilaDisplayOrder(single: single), isSingleSource: single)
+            if !windows.secondary.isEmpty || !ledger.isEmpty {
+                let rows = SecondaryRows(windows, expanded: snapshot.isOverflowExpanded)
+                let primaryHeight = Metrics.header + (showsAuth ? Metrics.auth : 0)
+                    + (windows.riskBanner == nil ? 0 : Metrics.risk)
+                    + CGFloat((windows.primary.count + 1) / 2) * Metrics.dial
+                let secondaryHeight = rows.height + ledger.reduce(0) { $0 + $1.height } + 8
+                let gap = PilaBridgeTicketMetrics().seamGap
+                let height = primaryHeight + gap + secondaryHeight
+                PilaSplitTicketCard(splitFraction: (primaryHeight + gap / 2) / height, tone: cardTone) {
+                    upperPane(windows)
+                } secondary: {
+                    VStack(spacing: 0) {
+                        secondaryRows(rows)
+                        ledgerView(ledger)
                     }
-                    if let quota = snapshot.phase.snapshot, hasLedger(quota) {
-                        Rectangle().fill(hairline).frame(height: 0.75)
-                        ledger(quota)
-                    }
+                    .padding(.horizontal, 14)
+                }
+                .frame(height: height)
+            } else {
+                PilaCard(tone: cardTone, cornerRadius: 13) {
+                    upperPane(windows).padding(.bottom, 4)
                 }
             }
-            .padding(.horizontal, snapshot.compact ? 14 : 15)
-            .padding(.vertical, snapshot.compact ? 11 : 14)
+        } else {
+            PilaCard(tone: cardTone, cornerRadius: 13) {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                    stateMessage.padding(.vertical, 6)
+                    ledgerView(ledger)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private enum Metrics {
+        static let header: CGFloat = 34
+        static let auth: CGFloat = 18
+        static let risk: CGFloat = 28
+        static let dial: CGFloat = 146
+        static let band: CGFloat = 34
+        static let overflow: CGFloat = 26
+    }
+
+    private func upperPane(_ windows: PilaPlanWindows) -> some View {
+        VStack(spacing: 0) {
+            header
+            if let risk = windows.riskBanner {
+                riskBanner(risk).frame(height: Metrics.risk)
+            }
+            dialRow(windows.primary.prefix(2))
+            if windows.primary.count > 2 { dialRow(windows.primary.dropFirst(2)) }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder
+    private var stateMessage: some View {
+        switch status {
+        case .loading: loading
+        case .noAccount:
+            stateRow(.at, text: noAccountText, color: theme.pila.inkSecondary, hint: loc("pilaStateNoAccountHint"))
+        case .failed(let error, let retryAt): failure(error, retryAt: retryAt)
+        case .staleExpired:
+            stateRow(.hourglass, text: loc("codexStale"), color: theme.pila.signalTextAmber,
+                     retryEnabled: canRefresh, showExpired: true)
+        case .unobserved:
+            stateRow(.signal, text: loc(snapshot.source == .codex ? "codexUnobserved" : "planRowUnobserved"),
+                     color: theme.pila.inkSecondary, hint: loc("pilaStateUnobservedHint"), retryEnabled: canRefresh)
+        case .ready: EmptyView()
         }
     }
 
@@ -88,16 +219,15 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     private var header: some View {
         let quota = snapshot.phase.snapshot
-        let codex = quota?.codex
-        let identity = [codex?.authPlanTier, codex?.accountEmail].compactMap { CoreKit.nonEmpty($0) }.joined(separator: " · ")
-        let expanded = snapshot.source == .codex && !identity.isEmpty && snapshot.isAuthDisclosureExpanded && !isStaticRender
-        return VStack(alignment: .leading, spacing: 6) {
+        let identity = authIdentity
+        let expanded = showsAuth
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                AgentSourceIcon(source: snapshot.source, size: snapshot.compact ? 13 : 14, color: theme.pila.inkPrimary)
+                AgentSourceIcon(source: snapshot.source, size: 13, color: theme.pila.inkPrimary)
                     .accessibilityHidden(true)
                 Text(snapshot.source.displayName)
-                    .font(.system(size: snapshot.compact ? 15 : 16, weight: .medium))
-                    .tracking(-0.3)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .tracking(-0.25)
                     .foregroundStyle(theme.pila.inkPrimary)
                     .lineLimit(1)
                     .fixedSize()
@@ -109,7 +239,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                 if snapshot.source == .codex {
                     if let stamp = summary.updatedAt {
                         let prefix = summary.isSampleTimestampFallback ? "FILE" : "LOG"
-                        PilaPlanClock { now in
+                        PilaPlanClock(interval: 60) { now in
                             let age = PlanSummaryBuilder.formatCompactAge(since: stamp, now: now)
                             monoText("\(prefix) · \(age)", 8.5, color: theme.pila.readableMetaInk, tabular: true)
                                 .fixedSize()
@@ -123,7 +253,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                     PilaOvalBadge(text: loc("subOfflineCached"), tone: cardTone, accent: theme.pila.signalTextAmber)
                         .fixedSize()
                 } else if let email = CoreKit.nonEmpty(quota?.accountEmail) {
-                    monoText(email, 8.5, color: theme.pila.readableMetaInk)
+                    monoText(email, 9, weight: .medium, color: theme.pila.inkSecondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 if summary.isRefreshing {
@@ -132,16 +262,15 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                         .frame(width: 10, height: 10)
                         .accessibilityLabel(loc("planRowSyncing"))
                 }
-                if let healthColor {
-                    Circle().fill(healthColor).frame(width: 5, height: 5)
-                }
             }
+            .frame(height: Metrics.header)
             if expanded {
                 HStack(spacing: 5) {
                     monoText(loc("codexAuthHint"), 8.5, color: theme.pila.readableMetaInk).fixedSize()
                     monoText("· \(identity)", 8.5, color: theme.pila.inkSecondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
+                .frame(height: Metrics.auth)
             }
         }
     }
@@ -162,9 +291,8 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
         .fixedSize()
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .frame(height: 18)
         .background(enabled ? theme.pila.cardElevated : cardTone.fill(theme.pila), in: Capsule())
-        .overlay(Capsule().strokeBorder(hairline, lineWidth: 0.75))
 
         if #available(macOS 14, *) {
             content.modifier(PlanStaticSafeTapModifier(
@@ -277,28 +405,8 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     // MARK: - Quota windows
 
-    @ViewBuilder
-    private var quotaWindows: some View {
-        let windows = PilaPlanWindows(summary, isSingleSource: snapshot.isSingleSource)
-        let primary = windows.primary
-        let secondary = windows.secondary
-        if let risk = windows.riskBanner {
-            riskBanner(risk)
-        }
-
-        VStack(spacing: 12) {
-            dialRow(primary.prefix(2))
-            if primary.count > 2 { dialRow(primary.dropFirst(2)) }
-        }
-        .frame(maxWidth: .infinity)
-
-        if !secondary.isEmpty {
-            secondaryRows(secondary)
-        }
-    }
-
     private func riskBanner(_ window: PlanWindowSummary) -> some View {
-        let ink = window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber
+        let ink = theme.pila.signalTextRed
         return HStack(spacing: 8) {
             monoText(loc("pilaOtherPoolRiskNote"), 8.5, color: ink)
                 .fixedSize()
@@ -319,66 +427,54 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     }
 
     private func dialRow(_ windows: ArraySlice<PlanWindowSummary>) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(spacing: 10) {
             ForEach(windows) { window in
                 dial(window)
-                    .frame(maxWidth: 180)
             }
             if windows.count == 1 && summary.activeWindows.count > 1 {
-                Spacer(minLength: 0).frame(maxWidth: 180)
+                Color.clear.frame(maxWidth: .infinity)
             }
         }
+        .frame(height: Metrics.dial)
     }
 
     private func dial(_ window: PlanWindowSummary) -> some View {
-        let diameter: CGFloat = snapshot.compact ? 134 : 144
-        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt)
-        return PilaPlanStaticDial(
-            title: window.pilaTitle, coverage: window.pilaCoverage, remaining: window.pilaRemaining,
-            isCritical: window.pilaCritical, warnsEarly: depletion != nil,
-            diameter: diameter, themeKey: snapshot.context.theme, language: snapshot.context.language
+        PilaPlanStaticDial(
+            title: window.pilaTitle, remaining: window.pilaRemaining,
+            expectedRemainingFraction: window.staticPace?.expectedRemainingFraction,
+            isUrgentFocus: window.id == snapshot.urgentFocusWindowId,
+            themeKey: snapshot.context.theme, language: snapshot.context.language
         )
         .equatable()
         .accessibilityHidden(true)
-        .overlay(alignment: .bottom) {
+        .overlay {
             PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
-                dialReadout(window, diameter: diameter, now: now)
+                dialReadout(window, now: now)
             }
         }
         .modifier(burnHelp(window))
     }
 
-    private func dialReadout(_ window: PlanWindowSummary, diameter: CGFloat, now: Date) -> some View {
+    private func dialReadout(_ window: PlanWindowSummary, now: Date) -> some View {
         let pace = window.pilaPace(at: now)
         let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
         let reset = window.resetAt.map { formatQuotaResetDuration($0, now: now).uppercased() }
+        let ink = depletion != nil || window.pilaCritical ? theme.pila.signalTextRed : theme.pila.inkSecondary
         return ZStack {
-            if let pace {
-                let marker = PilaDotRingDialLayout.markerPoint(pace.expectedRemainingFraction)
-                Circle().stroke(theme.pila.inkSecondary, lineWidth: 1.2)
-                    .frame(width: diameter * 0.039, height: diameter * 0.039)
-                    .offset(x: diameter * (marker.x - 0.5), y: diameter * (marker.y - 0.5))
-            }
-            if let depletion {
-                Text(verbatim: depletion.text(loc))
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber)
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: diameter * 0.94)
-                    .offset(y: diameter * 0.445)
-            } else if let pace {
-                PilaPlanPaceReadout(pace: pace).offset(y: diameter * 0.445)
-            }
+            Color.clear
             if let reset {
-                Text(verbatim: String(format: loc("planResetShortFmt"), reset))
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.pila.inkSecondary)
+                monoText(String(format: loc("planResetShortFmt"), reset), 8.5, weight: .medium,
+                         color: theme.pila.inkSecondary, tabular: true)
                     .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: diameter * 0.44)
-                    .offset(y: diameter * 0.325)
+                    .frame(width: 64)
+                    .offset(y: 47)
+            }
+            if let detail = depletion?.text(loc) ?? pace?.pilaText(loc) {
+                monoText(detail, 9.5, weight: .semibold, color: ink, tabular: true)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .offset(y: 62)
             }
         }
-        .frame(width: diameter, height: diameter)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(dialAccessibility(window, pace: pace, depletion: depletion, reset: reset))
     }
@@ -400,119 +496,167 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             projection: window.burnProjection, driver: snapshot.topologyDriver,
             includeDays: QuotaPaceLogic.isWeeklyWindowDuration(window.durationSeconds ?? 0)
         )
-        return PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: tip)
+        let help = [window.pilaTitle, window.pilaCoverage, tip].filter { !$0.isEmpty }.joined(separator: "\n")
+        return PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: help)
+    }
+
+    private struct SecondaryRows {
+        let visible: ArraySlice<PlanWindowSummary>
+        let hiddenCount: Int
+        let expanded: Bool
+        let viewportCount: Int
+
+        init(_ windows: PilaPlanWindows, expanded: Bool) {
+            let count = windows.primary.count + windows.secondary.count
+            hiddenCount = max(0, count - PilaPlanConstants.maxCollapsedWindows)
+            self.expanded = hiddenCount > 0 && expanded
+            visible = windows.secondary.dropLast(self.expanded ? 0 : hiddenCount)
+            viewportCount = min(visible.count, PilaPlanConstants.maxExpandedWindowsBeforeScrolling - windows.primary.count)
+        }
+
+        var viewportHeight: CGFloat { CGFloat(viewportCount) * Metrics.band }
+        var height: CGFloat { viewportHeight + (hiddenCount > 0 ? Metrics.overflow : 0) }
     }
 
     @ViewBuilder
-    private func secondaryRows(_ windows: [PlanWindowSummary]) -> some View {
-        let count = summary.activeWindows.count
-        let hiddenCount = max(0, count - PilaPlanConstants.maxCollapsedWindows)
-        let expanded = hiddenCount > 0 && snapshot.isOverflowExpanded
-        let visible = windows.dropLast(expanded ? 0 : hiddenCount)
-        let rows = VStack(spacing: snapshot.compact ? 10 : 12) {
-            ForEach(visible) { window in
-                secondaryRow(window)
+    private func secondaryRows(_ rows: SecondaryRows) -> some View {
+        let content = VStack(spacing: 0) {
+            ForEach(rows.visible) { window in secondaryRow(window) }
+        }
+        if rows.visible.count > rows.viewportCount {
+            if isStaticRender {
+                content.frame(height: rows.viewportHeight, alignment: .top).clipped()
+            } else {
+                ScrollView(.vertical) { content }
+                    .frame(height: rows.viewportHeight)
             }
-        }
-
-        if expanded && count > PilaPlanConstants.maxExpandedWindowsBeforeScrolling {
-            ScrollView(.vertical) { rows }
-                .frame(height: snapshot.compact ? 280 : 300)
         } else {
-            rows
+            content
         }
-        if hiddenCount > 0 {
-            let title = expanded ? loc("pilaShowLess") : String(format: loc("pilaMoreItemsFormat"), hiddenCount)
-            let label = expanded ? title : String(format: loc("planOverflowA11yFmt"), hiddenCount)
-            capsule(title, token: "overflow", disclosure: expanded, label: label) { router.actions.onToggleOverflow() }
-                .frame(maxWidth: .infinity)
+        if rows.hiddenCount > 0 {
+            let title = rows.expanded ? loc("pilaShowLess") : String(format: loc("pilaMoreItemsFormat"), rows.hiddenCount)
+            let label = rows.expanded ? title : String(format: loc("planOverflowA11yFmt"), rows.hiddenCount)
+            capsule(title, token: "overflow", disclosure: rows.expanded, label: label) { router.actions.onToggleOverflow() }
+                .frame(maxWidth: .infinity, minHeight: Metrics.overflow)
+        }
+    }
+
+    private func bandHeading(_ title: String, amount: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            monoText(title, 9.5, weight: .semibold, color: theme.pila.inkPrimary, tracking: 0.2)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            monoText(amount, 11, weight: .semibold, color: theme.pila.inkPrimary, tabular: true)
+                .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
         }
     }
 
     private func secondaryRow(_ window: PlanWindowSummary) -> some View {
         let remaining = window.pilaRemaining
-        return HStack(alignment: .top, spacing: 6) {
-            if window.pilaRisk || window.alertLevel == .warning {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber)
-                    .padding(.top, 3)
-                    .accessibilityLabel(loc("needsAttention"))
-            }
-            PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
-                let pace = window.pilaPace(at: now)
-                let risk = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)?.text(loc) ?? pace?.pilaText(loc)
-                VStack(alignment: .leading, spacing: 4) {
-                    PilaCompactArcRowView(
-                        label: window.pilaTitle, value: "\(remaining)%", fraction: Double(remaining) / 100.0,
-                        direction: .remaining, expectedFraction: pace?.expectedRemainingFraction
-                    )
+        let pace = window.staticPace
+        return VStack(spacing: 2) {
+            bandHeading(window.pilaTitle, amount: "\(remaining)%")
+            HStack(spacing: 4) {
+                PilaCeramicDotBandView(fraction: Double(remaining) / 100.0, expectedFraction: pace?.expectedRemainingFraction)
+                    .frame(width: 186, height: 8)
+                Spacer(minLength: 0)
+                PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
+                    let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
+                    let detail = depletion?.text(loc) ?? window.pilaPace(at: now)?.pilaText(loc)
                     let reset = window.resetAt.map {
                         String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased())
                     }
-                    let subtitle = [risk, reset, window.pilaCoverage].compactMap { $0 }.joined(separator: " · ")
-                    monoText(subtitle, 9, color: theme.pila.readableMetaInk)
+                    let subtitle = [detail, reset].compactMap { $0 }.joined(separator: " · ")
+                    let ink = depletion != nil || window.pilaExhausted ? theme.pila.signalTextRed : theme.pila.inkSecondary
+                    monoText(subtitle, 9, weight: .medium, color: ink, tabular: true)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .lineLimit(1)
-            .minimumScaleFactor(0.9)
         }
+        .frame(height: Metrics.band)
         .accessibilityElement(children: .combine)
+        .accessibilityHint(window.pilaCoverage)
         .modifier(burnHelp(window))
     }
 
     // MARK: - Account ledger
 
-    private func hasLedger(_ quota: OAuthUsage) -> Bool {
-        if summary.notice != .none { return true }
-        switch snapshot.source {
-        case .antigravity: return quota.hasCredits || quota.extra_usage?.is_enabled == true
-        case .claudeCode: return quota.extra_usage?.is_enabled == true
-        case .codex:
-            return quota.codex?.credits != nil || quota.codex?.limitReasons.isEmpty == false
-                || (status != .staleExpired && !summary.expiredWindows.isEmpty)
+    // The same rows drive both the height of the die cut and its contents.
+    private enum LedgerRow {
+        case credits(OAuthUsage)
+        case extraEnabled
+        case extraUsage(OAuthExtraUsage)
+        case codexCredits(CodexQuotaUsage.Credits)
+        case expired
+        case limits([CodexLimitReason])
+        case notice(QuotaRefreshNotice)
+
+        var height: CGFloat {
+            switch self {
+            case .credits: return 28
+            case .extraUsage: return 33
+            case .expired, .limits: return 30
+            case .notice: return 32
+            case .codexCredits, .extraEnabled: return 22
+            }
         }
     }
 
-    private func ledger(_ quota: OAuthUsage) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            switch snapshot.source {
-            case .antigravity:
-                if quota.hasCredits { credits(quota) }
-                if quota.extra_usage?.is_enabled == true {
-                    entry("EXTRA") { value(loc("subExtraOn"), color: theme.pila.inkSecondary) }
-                }
-            case .codex:
-                if let credits = quota.codex?.credits {
-                    entry(loc("codexCreditsTitle")) {
-                        switch credits {
-                        case .unlimited:
-                            PilaOvalBadge(text: loc("codexUnlimited"), tone: cardTone)
-                        case .metered(let amount):
-                            value(amount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "—")
-                        }
-                    }
-                }
-                if status != .staleExpired && !summary.expiredWindows.isEmpty {
-                    entry(loc("codexStale"), warning: true) { expiredTitles }
-                }
-                if let reasons = quota.codex?.limitReasons, !reasons.isEmpty {
-                    let message = reasons.map(reasonLabel).joined(separator: " · ")
-                    entry("LIMIT", warning: true) {
-                        value(message, color: theme.pila.signalTextAmber)
-                            .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: message))
-                    }
-                }
-            case .claudeCode:
-                if let extra = quota.extra_usage, extra.is_enabled { extraUsage(extra) }
+    private var ledgerRows: [LedgerRow] {
+        guard let quota = snapshot.phase.snapshot else { return [] }
+        var rows = [LedgerRow]()
+        switch snapshot.source {
+        case .antigravity:
+            if quota.hasCredits { rows.append(.credits(quota)) }
+            if quota.extra_usage?.is_enabled == true { rows.append(.extraEnabled) }
+        case .codex:
+            if let credits = quota.codex?.credits { rows.append(.codexCredits(credits)) }
+            if status != .staleExpired && !summary.expiredWindows.isEmpty { rows.append(.expired) }
+            if let reasons = quota.codex?.limitReasons, !reasons.isEmpty { rows.append(.limits(reasons)) }
+        case .claudeCode:
+            if let extra = quota.extra_usage, extra.is_enabled { rows.append(.extraUsage(extra)) }
+        }
+        if summary.notice != .none { rows.append(.notice(summary.notice)) }
+        return rows
+    }
+
+    private func ledgerView(_ rows: [LedgerRow]) -> some View {
+        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+            ledgerEntry(row).frame(height: row.height)
+        }
+    }
+
+    @ViewBuilder
+    private func ledgerEntry(_ row: LedgerRow) -> some View {
+        switch row {
+        case .credits(let quota):
+            VStack(spacing: 0) {
+                Rectangle().fill(hairline).frame(height: 0.5).padding(.top, 4)
+                credits(quota).frame(height: 23)
             }
-            switch summary.notice {
-            case .none: EmptyView()
-            case .rateLimited(let retryAt):
-                notice(.rateLimited, retryAt: retryAt, showRetry: retryAt == nil)
-            case .staleError(let error):
-                notice(error, retryAt: nil, showRetry: error != .rateLimited)
+        case .extraEnabled:
+            entry("EXTRA") { value(loc("subExtraOn"), color: theme.pila.inkSecondary) }
+        case .extraUsage(let extra): extraUsage(extra)
+        case .codexCredits(let credits):
+            entry(loc("codexCreditsTitle")) {
+                switch credits {
+                case .unlimited: PilaOvalBadge(text: loc("codexUnlimited"), tone: cardTone)
+                case .metered(let amount): value(amount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "—")
+                }
             }
+        case .expired:
+            entry(loc("codexStale"), warning: true) { expiredTitles }
+        case .limits(let reasons):
+            let message = reasons.map(reasonLabel).joined(separator: " · ")
+            entry("LIMIT", warning: true) {
+                value(message, color: theme.pila.signalTextAmber)
+                    .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: message))
+            }
+        case .notice(.none): EmptyView()
+        case .notice(.rateLimited(let retryAt)):
+            notice(.rateLimited, retryAt: retryAt, showRetry: retryAt == nil)
+        case .notice(.staleError(let error)):
+            notice(error, retryAt: nil, showRetry: error != .rateLimited)
         }
     }
 
@@ -523,6 +667,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     private func value(_ text: String, color: Color? = nil) -> some View {
         monoText(text, 9, color: color ?? theme.pila.inkPrimary, tabular: true)
+            .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -548,18 +693,20 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                 Spacer(minLength: 0)
                 ForEach(pools, id: \.name) { pool in
                     HStack(spacing: 5) {
-                        key(pool.name)
-                        value(formatNumber(pool.amount)).fixedSize()
+                        monoText(pool.name.uppercased(), 8, color: theme.pila.readableMetaInk).fixedSize()
+                        value(formatNumber(pool.amount), color: theme.pila.inkSecondary).fixedSize()
                     }
                     .accessibilityElement(children: .combine)
                 }
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 0) {
                 key(title)
-                ForEach(pools, id: \.name) { pool in
-                    entry(pool.name) { value(formatNumber(pool.amount)) }
-                }
+                let details = pools.map { "\($0.name.uppercased()) \(formatNumber($0.amount))" }.joined(separator: "  ")
+                monoText(details, 8.5, color: theme.pila.inkSecondary, tabular: true)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStaticRender, helpText: details))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -585,15 +732,30 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         let used = extra.used_credits.map { max(0, $0) / 100.0 }
         let limit = extra.monthly_limit.map { max(0, $0) / 100.0 }
         if let used, let limit, limit > 0 {
-            PilaCompactArcRowView(
-                label: title,
-                value: String(format: loc("pilaExtraUsageSpentFmt"), formatCostTabular(used), formatCostTabular(limit)),
-                fraction: min(1, max(0, used / limit)), direction: .spent
-            )
+            VStack(spacing: 2) {
+                bandHeading(title, amount: "\(formatCostTabular(used)) / \(formatCostTabular(limit))")
+                HStack {
+                    PilaCeramicDotBandView(fraction: used / limit, expectedFraction: nil)
+                        .frame(width: 186, height: 8)
+                    Spacer()
+                    monoText(spentLabel, 8.5, weight: .medium, color: theme.pila.readableMetaInk)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title + ", " + String(format: loc("pilaExtraUsageSpentFmt"),
+                                                      formatCostTabular(used), formatCostTabular(limit)))
         } else if let used {
             entry(title) { value(formatCostTabular(used)) }
         } else {
             entry(title) { value(loc("claudeExtraUsageEnabled"), color: theme.pila.inkSecondary) }
+        }
+    }
+
+    private var spentLabel: String {
+        switch loc.language {
+        case .en: return "SPENT"
+        case .zhHans, .zhHant: return "已花"
+        case .ja: return "使用済"
         }
     }
 
@@ -622,59 +784,46 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 // The clock overlay is outside both equality boundaries. Even the 40-point
 // geometry is built only when the snapshot inputs to this column change.
 private struct PilaPlanStaticDial: View, Equatable {
-    let title, coverage: String
+    let title: String
     let remaining: Int
-    let isCritical, warnsEarly: Bool
-    let diameter: CGFloat
+    let expectedRemainingFraction: Double?
+    let isUrgentFocus: Bool
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
-        VStack(spacing: 2) {
-            PilaPlanDialHeader(title: title, coverage: coverage)
-            PilaPlanStaticDialFace(remaining: remaining, isCritical: isCritical, warnsEarly: warnsEarly,
-                                   diameter: diameter, themeKey: themeKey, language: language)
+        ZStack {
+            PilaPlanStaticDialFace(remaining: remaining, expectedRemainingFraction: expectedRemainingFraction,
+                                   isUrgentFocus: isUrgentFocus, themeKey: themeKey, language: language)
                 .equatable()
+            PilaPlanDialHeader(title: title).offset(y: -69)
         }
+        .frame(maxWidth: .infinity)
     }
 }
 
 private struct PilaPlanStaticDialFace: View, Equatable {
     let remaining: Int
-    let isCritical, warnsEarly: Bool
-    let diameter: CGFloat
+    let expectedRemainingFraction: Double?
+    let isUrgentFocus: Bool
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
-        PilaDotRingDialView(layout: .build(remainingFraction: Double(remaining) / 100),
-                            isCritical: isCritical, warnsEarly: warnsEarly, diameter: diameter)
+        let layout = PilaDotRingDialLayout.build(remainingFraction: Double(remaining) / 100.0,
+                                                 expectedRemainingFraction: expectedRemainingFraction)
+        PilaDotRingDialView(layout: layout, diameter: 128, isUrgentFocus: isUrgentFocus,
+                            showsExpectedPaceRing: !isUrgentFocus)
     }
 }
 
 private struct PilaPlanDialHeader: View {
-    let title, coverage: String
+    let title: String
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        VStack(spacing: 3) {
-            monoText(title, 9, weight: .medium, color: theme.pila.inkPrimary, tracking: 0.4)
-                .lineLimit(1).truncationMode(.middle)
-            monoText(coverage, 8, color: theme.pila.readableMetaInk, tracking: 0.3)
-                .lineLimit(1).truncationMode(.tail)
-        }
-    }
-}
-
-private struct PilaPlanPaceReadout: View {
-    let pace: QuotaPaceSnapshot
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        monoText(pace.pilaText(loc), 8.5, color: pace.isOverPaceWarning ? theme.pila.signalTextAmber : theme.pila.readableMetaInk,
-                 tabular: true)
-            .lineLimit(1)
+        monoText(title, 10, weight: .semibold, color: theme.pila.inkPrimary, tracking: 0.45)
+            .lineLimit(1).truncationMode(.middle)
     }
 }
 
@@ -696,7 +845,12 @@ private struct PilaPlanClock<Label: View>: View {
 private extension PilaPlanDepletion {
     func text(_ loc: Localizer) -> String {
         let duration = formatQuotaBurnETADuration(secondsEarly)
-        return String(format: loc("pilaDepletesEarlyFmt"), duration)
+        guard loc.language == .en else { return String(format: loc("pilaDepletesEarlyFmt"), duration) }
+        if secondsEarly >= 86_400 { return "EARLY  −\(duration)" }
+        let minutes = Int((secondsEarly / 60).rounded())
+        if minutes == 0 { return "EARLY  <1m" }
+        if minutes < 60 { return "EARLY  −\(minutes)m" }
+        return "EARLY  −\(minutes / 60)h \(minutes % 60)m"
     }
 }
 
@@ -707,15 +861,19 @@ private extension QuotaPaceSnapshot {
 }
 
 private extension PlanWindowSummary {
+    // Keep the marker stable across disclosure and overflow changes. Only the
+    // clock's text needs a fresh evaluation every minute.
+    var staticPace: QuotaPaceSnapshot? { pace ?? pilaPace(at: Date()) }
+
     var pilaRemaining: Int { remainingPercent ?? (100 - usedPercent) }
 
     var pilaCritical: Bool { pilaRemaining == 0 || usedPercent >= 100 || alertLevel == .critical }
-    var pilaRisk: Bool { pilaCritical || willExhaustBeforeReset || isLowRisk }
 
     var pilaTitle: String {
         let name: String
         switch poolKind {
-        case .codexMain, .codexScoped: name = (rawDisplayName ?? label).prefix(16).uppercased()
+        case .codexMain: name = "CODEX"
+        case .codexScoped: name = (rawDisplayName ?? label).prefix(16).uppercased()
         case .agyCustomScoped, .claudeCustomScoped: name = (rawDisplayName ?? label).uppercased()
         default: name = label.uppercased()
         }
