@@ -473,6 +473,24 @@ struct PilaV36PlanTests {
         #expect(winner([zero, window("also-empty", remaining: 0)]) == zero)
     }
 
+    @Test func hiddenDepletionRanksRemainingBeforeETARegardlessOfAlertLevel() {
+        let safe = (1...6).map { window(String($0)) }
+        let lower = window("lower", remaining: 15, eta: 3600)
+        let earlier = window("earlier", remaining: 40, eta: 2100)
+        let urgent = window("urgent", remaining: 40, eta: 600)
+        #expect(!lower.pilaCritical && !earlier.pilaCritical && urgent.pilaCritical)
+        for other in [earlier, urgent] {
+            for hidden in [[lower, other], [other, lower]] {
+                let pools = PilaPlanWindows(summary(safe + hidden), isSingleSource: false)
+                let collapsed = pools.presentationRisk(isOverflowExpanded: false)
+                #expect(collapsed?.window == lower && collapsed?.kind == .hiddenUrgent)
+                #expect(collapsed?.localizationKey == "pilaHiddenPoolUrgentRiskNote")
+                let expanded = pools.presentationRisk(isOverflowExpanded: true)
+                #expect(expanded?.window == other && expanded?.kind == .lowerEarlier)
+            }
+        }
+    }
+
     @Test func hiddenCriticalPrecedesVisibleRiskOnlyWhileCollapsed() {
         let visible = window("visible", eta: 2100)
         let shown = [window("primary", eta: 3600), window("2"), visible, window("4"), window("5"), window("6")]

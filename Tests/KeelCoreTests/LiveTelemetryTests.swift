@@ -732,6 +732,64 @@ struct LiveTelemetryTests {
         #expect(afterExpiry.isStale)
     }
 
+    @Test func singleSampleWithoutDurationRefreshesOnlyOnProgress() {
+        var tracker = LiveTPSTracker()
+        func tick(_ tokens: Int, _ now: Double) -> LiveTPSSnapshot {
+            let sample = OutputTokenSample(stepIndex: 5, timestamp: 2000, outputTokens: tokens, durationSeconds: nil)
+            return tracker.update(busySessionIds: ["sub"], samplesBySession: ["sub": [sample]], now: now)
+        }
+        #expect(!tick(1000, 2010).isStale)
+        let growing = tick(1500, 2016)
+        #expect(!growing.isStale && growing.pilaPresentation.isWorking)
+        #expect(abs(growing.currentTPS - 88) < 1e-9)
+        #expect(growing.pilaPresentation.currentTPS == growing.currentTPS)
+        #expect(PilaLiveHalftoneMistLayout.build(snapshot: growing).isActive)
+
+        let stopped = tick(1500, 2018)
+        #expect(stopped.isStale && stopped.pilaPresentation == .idle)
+        #expect(stopped.currentTPS > 0 && stopped.currentTPS < growing.currentTPS)
+        #expect(tick(1600, 2031).isStale)
+        #expect(tick(1700, 2036).isStale)
+        tracker.reset()
+        #expect(tick(1000, 2016).isStale)
+        tracker.reset()
+        _ = tick(1, 2010)
+        let belowFloor = tick(2, 2016)
+        #expect(belowFloor.currentTPS == 0 && belowFloor.isStale)
+    }
+
+    @Test func hungContributorDoesNotCarryPeakOrVisibilityIntoFreshSession() {
+        var tracker = LiveTPSTracker()
+        let stream = LiveGeneratingStep(stepIndex: 2, startedAt: 100, streamStartedAt: 100,
+                                        streamedBytes: 720, lastObservedActivityAt: 200)
+        let baseline = OutputTokenSample(stepIndex: 1, timestamp: 90, outputTokens: 800, durationSeconds: 10)
+        let initial = tracker.update(busySessionIds: ["a"], samplesBySession: ["a": [baseline]],
+                                     generatingBySession: ["a": stream], now: 700)
+        #expect(initial.pilaPresentation.currentTPS == 80 && initial.pilaPresentation.shouldShowInNotch)
+
+        let slow = OutputTokenSample(stepIndex: 1, timestamp: 702, outputTokens: 4, durationSeconds: 10)
+        let mixed = tracker.update(busySessionIds: ["a", "b"], samplesBySession: ["a": [baseline], "b": [slow]],
+                                   generatingBySession: ["a": stream], now: 702)
+        #expect(!mixed.isStale && mixed.activeGeneratingCount == 0)
+        #expect(abs(mixed.currentTPS - 70.8) < 1e-9 && mixed.sparkline == [80, mixed.currentTPS])
+        #expect(mixed.peakTPS == 80 && mixed.shouldShowInNotch && mixed.shouldShowInMenuBar)
+        let display = mixed.pilaPresentation
+        #expect(display.perSessionTPS == ["b": 0.4] && display.currentTPS == 0.4)
+        #expect(display.sparkline == [0.4] && display.peakTPS == 0.4)
+        #expect(!display.shouldShowInNotch && !display.shouldShowInMenuBar)
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: display) == .fallbackValue)
+
+        // A join keeps prior samples. Losing just one contributor invalidates
+        // the combined peak and both visibility thresholds, even if B stays.
+        let fast = OutputTokenSample(stepIndex: 1, timestamp: 704, outputTokens: 800, durationSeconds: 10)
+        let joined = tracker.update(busySessionIds: ["b", "c"], samplesBySession: ["b": [slow], "c": [fast]], now: 704)
+        #expect(joined.pilaPresentation.sparkline == [0.4, 80.4])
+        let continued = OutputTokenSample(stepIndex: 1, timestamp: 702, outputTokens: 6, durationSeconds: 10)
+        let remaining = tracker.update(busySessionIds: ["b"], samplesBySession: ["b": [continued]], now: 706).pilaPresentation
+        #expect(remaining.sparkline == [0.6] && !remaining.shouldShowInMenuBar && !remaining.shouldShowInNotch)
+    }
+
     @Test func observedProgressRequiresANewRate() {
         var tracker = LiveTPSTracker()
         let first = OutputTokenSample(stepIndex: 1, timestamp: 100, outputTokens: 200, durationSeconds: 2)

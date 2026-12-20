@@ -790,6 +790,7 @@ public struct LiveTPSTracker: Equatable, Sendable {
     }
 
     private var history = RateHistory(), freshHistory = RateHistory()
+    private var freshContributors: Set<String> = []
     private var sessionStates: [String: SessionState] = [:]
 
     private static let maxSaneSessionTPS = 1200.0, minLiveByteTPS = 10.0, bytesPerTokenEstimate = 3.6
@@ -808,6 +809,7 @@ public struct LiveTPSTracker: Equatable, Sendable {
     public mutating func reset() {
         history = RateHistory()
         freshHistory = RateHistory()
+        freshContributors.removeAll()
         sessionStates.removeAll(keepingCapacity: false)
     }
 
@@ -885,9 +887,14 @@ public struct LiveTPSTracker: Equatable, Sendable {
         }
         history.record(currentTPS, now: now, capacity: sparklineCapacity)
         let isStale = activeGenerating == 0 && freshPerSession.isEmpty
-        if isStale {
+        // Aggregate samples cannot separate a departed contributor's peak or
+        // hysteresis. Start a new Pila history on dropout, but keep it on joins.
+        let contributors = Set(freshPerSession.keys)
+        if isStale || !freshContributors.isSubset(of: contributors) {
             freshHistory = RateHistory()
-        } else {
+        }
+        freshContributors = contributors
+        if !isStale {
             freshHistory.record(freshTPS, now: now, capacity: sparklineCapacity)
         }
         var activeSubs = 0
@@ -1016,8 +1023,13 @@ public struct LiveTPSTracker: Equatable, Sendable {
             if age <= max(windowSeconds, Self.singleSampleMaxAge) {
                 var rate = Double(sample.outputTokens) / max(2.0, min(15.0, age + 2.0))
                 if age > Self.singleSampleDecayThreshold { rate *= pow(Self.decayPerSecond, (age - Self.singleSampleDecayThreshold) * 0.5) }
+                let cl = clampTPS(rate)
+                if inWinCnt == 1, age > Self.singleSampleDecayThreshold,
+                   prevStep?.hasProgress(to: sample) == true, cl >= Self.decayFloor {
+                    hasFreshOutput = true
+                }
                 state.lastSeenStep = SeenStepSignature(stepIndex: sample.stepIndex, outputTokens: sample.outputTokens)
-                let cl = clampTPS(rate); return cl < Self.decayFloor ? 0.0 : cl
+                return cl < Self.decayFloor ? 0.0 : cl
             }
         }
         return (prevTPS != nil && prevTPS! > 0) ? decayed(prevTPS!, dt: dtSinceLastUpdate) : 0.0

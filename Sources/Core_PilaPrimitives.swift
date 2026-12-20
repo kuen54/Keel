@@ -796,22 +796,23 @@ extension PilaPlanWindows {
         let hidden = secondary.dropFirst(visibleBands)
         // min(by:) retains the first pool on a full tie. Compare absolute
         // depletion times because different pools may have different samples.
-        let critical = hidden.lazy.filter(\.pilaCritical).min { lhs, rhs in
+        let candidate = hidden.lazy.filter {
+            $0.pilaCritical || $0.pilaDepletion(updatedAt: updatedAt) != nil
+        }.min { lhs, rhs in
             if lhs.pilaExhausted != rhs.pilaExhausted { return lhs.pilaExhausted }
             if lhs.pilaRemaining != rhs.pilaRemaining { return lhs.pilaRemaining < rhs.pilaRemaining }
             guard let time = lhs.pilaDepletion(updatedAt: updatedAt)?.time else { return false }
             return rhs.pilaDepletion(updatedAt: updatedAt).map { time < $0.time } ?? true
         }
-        if let critical {
-            // An imminent ETA alone can make a well-funded pool critical.
-            if critical.pilaRemaining < 10 || critical.usedPercent >= 100 {
-                return .init(window: critical, kind: .hiddenLow)
+        if let candidate {
+            if candidate.pilaRemaining < 10 || candidate.usedPercent >= 100 {
+                return .init(window: candidate, kind: .hiddenLow)
             }
-            return .init(window: critical, kind: critical.id == riskBanner?.id ? .hiddenEarlier : .hiddenUrgent)
+            // Ranking by remaining quota can select a later depletion.
+            return .init(window: candidate, kind: candidate.id == riskBanner?.id ? .hiddenEarlier : .hiddenUrgent)
         }
         guard let riskBanner else { return nil }
-        let isHidden = hidden.contains { $0.id == riskBanner.id }
-        return .init(window: riskBanner, kind: isHidden ? .hiddenEarlier : .lowerEarlier)
+        return .init(window: riskBanner, kind: .lowerEarlier)
     }
 }
 
