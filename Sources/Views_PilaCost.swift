@@ -2,139 +2,306 @@ import SwiftUI
 
 struct PilaCostView: View {
     let input: PilaCostInput
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let entries = InstrumentMath.capDisplayModels(
-            input.usage.models.filter { $0.cost >= 0.005 }, maxRows: 6, byCost: true
-        )
-        let workspaces = resolveEffectiveWorkspaces(
-            usage: input.usage, scope: input.activeScope, daily: input.daily, todayKey: input.todayKey
-        )
-        VStack(spacing: 8) {
-            PilaUsageTicket(input: input, metric: .cost, lowerHeight: 90) {
-                if input.activeScope == .today, let day = Int(input.todayKey.suffix(2)),
-                   let delta = UsageTelemetryLogic.costDeltaPercent(
-                       todayCost: input.usage.cost, daily: input.daily ?? [], todayDay: day
-                   ) {
-                    monoText(String(format: loc("vs7dAvgFmt"), formatSignedPercent(delta)).uppercased(),
-                             8.5, color: theme.pila.readableMetaInk, tabular: true)
-                }
-            } lower: {
-                PilaDailyBarcode(input: input, metric: .cost, entries: entries)
-            }
-            if input.drillDownPhase.activeDay != nil {
-                PilaDrillDownCard(input: input.drillDown(.cost))
-            }
-            PilaCard(tone: .cool) {
-                PilaModelArchive(input: input, metric: .cost, entries: entries)
-                    .padding(16)
-            }
-            if !workspaces.isEmpty {
-                PilaWorkspaces(input: input, workspaces: Array(workspaces.prefix(CostDrillDownMachine.maxSessions)))
-            }
-            if input.drillDownPhase.activeWorkspaceName != nil {
-                PilaDrillDownCard(input: input.drillDown(.cost))
-            }
-            monoText(loc(costRateFootnoteKey(for: input.effectiveUsageSources)), 8.5, color: theme.pila.readableMetaInk)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        PilaUsageBridge(input: input, metric: .cost)
+            .id(input.focusObservable.map(ObjectIdentifier.init))
     }
 }
 
-// MARK: - Shared ledger and stream ticket
-
-extension PilaUsageInput {
-    var activeScope: UsagePeriodScope { selectedScope?.wrappedValue ?? .month }
-    var periodLabel: String { String(format: "%04d.%02d", year, month) }
-
-    func drillDown(_ metric: DisplayTab) -> PilaDrillDownInput {
-        PilaDrillDownInput(phase: drillDownPhase, metric: metric, showSourceBadge: showSourceBadge, actions: actions)
-    }
-
-    var inspectionKey: String {
-        "\(periodLabel)-\(activeScope.rawValue)-\(usageFilter.rawValue)-\(AGYTheme.sourceMask(effectiveUsageSources))-\(deviceScopeRevision)"
-    }
-}
-
-struct PilaUsageTicket<Readout: View, Lower: View>: View {
+/// Legacy shell adapter. Only the period binding is read here. The router and
+/// focus channel have stable identities across equal-snapshot callback changes.
+struct PilaUsageBridge: View {
     let input: PilaUsageInput
     let metric: DisplayTab
-    let lowerHeight: CGFloat
-    @ViewBuilder let readout: () -> Readout
-    @ViewBuilder let lower: () -> Lower
-    @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @StateObject private var fallback = ModelFocusBox()
+    @State private var router: PilaUsageRouter
+
+    init(input: PilaUsageInput, metric: DisplayTab) {
+        self.input = input
+        self.metric = metric
+        _router = State(initialValue: PilaUsageRouter(actions: input.actions, onSelectScope: { _ in }, onFocus: { _ in }))
+    }
 
     var body: some View {
-        // The cut sits at the center of the gap. Budget both panes independently
-        // so an optional source line never displaces content into the perforations.
-        let metrics = PilaBridgeTicketMetrics(axis: .horizontalSeam)
-        let upperHeight: CGFloat = 141 + (input.splitSummary == nil ? 0 : 20)
-        let height = upperHeight + metrics.seamGap + lowerHeight
-        PilaSplitTicketCard(metrics: metrics, splitFraction: (upperHeight + metrics.seamGap / 2) / height,
-                            tone: .warm) {
-            VStack(alignment: .leading, spacing: 0) {
-                route.frame(height: 19).padding(.bottom, 10)
-                HStack(spacing: 6) {
-                    Text(loc(metric == .cost ? "cost" : "tokens"))
-                        .font(.system(size: 17, weight: .medium)).tracking(-0.3)
+        let focus = input.focusObservable ?? fallback.observable
+        let snapshot = renderSnapshot(updating: router, focus: focus)
+        Group {
+            if metric == .cost {
+                PilaCostRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
+            } else {
+                PilaTokensRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
+            }
+        }
+        .background {
+            if input.focusObservable == nil {
+                PilaFocusBinding(id: input.focusedModelId, observable: focus, snapshot: snapshot)
+            }
+        }
+    }
+
+    private func renderSnapshot(updating router: PilaUsageRouter, focus: ModelFocusObservable) -> PilaUsageRenderSnapshot {
+        let actions = input.actions
+        router.actions = actions
+        router.onSelectScope = { [selection = input.selectedScope] in selection?.wrappedValue = $0 }
+        router.onFocus = { [id = input.focusedModelId, usesBinding = input.focusObservable == nil] target in
+            focus.setFocusedTarget(target)
+            if usesBinding, id.wrappedValue != target?.rowId { id.wrappedValue = target?.rowId }
+        }
+        // The legacy input has no epoch. All data and action capabilities are
+        // compared by value, with live callbacks resolved through the router.
+        let context = PilaRenderContext(revision: 0, effectiveUsageSources: input.effectiveUsageSources,
+            usageFilter: input.usageFilter, deviceScopeRevision: input.deviceScopeRevision,
+            theme: theme.cacheKey, language: loc.language)
+        return PilaUsageRenderSnapshot(context: context, metric: metric, usage: input.usage, bundle: input.bundle,
+            daily: input.daily ?? input.bundle?.dailyBreakdown, selectedScope: input.selectedScope?.wrappedValue,
+            year: input.year, month: input.month, todayKey: input.todayKey,
+            sourceBreakdown: input.sourceBreakdown, splitSummary: input.splitSummary,
+            dailyModelSources: input.dailyModelSources, gitOutcomes: input.gitOutcomes,
+            drillDownPhase: input.drillDownPhase, focusedModel: nil, showSourceBadge: input.showSourceBadge,
+            canToggleDay: actions.onToggleDay != nil, canToggleWorkspace: actions.onToggleWorkspace != nil,
+            canCollapseDrillDown: actions.onCollapseDrillDown != nil, canOpenReplay: actions.onOpenReplay != nil)
+    }
+}
+
+extension PilaUsageRenderSnapshot {
+    var activeScope: UsagePeriodScope { selectedScope ?? .month }
+    var periodLabel: String { String(format: "%04d.%02d", year, month) }
+
+    var inspectionKey: String {
+        "\(metric)-\(periodLabel)-\(todayKey)-\(selectedScope?.rawValue ?? "locked")-\(context.usageFilter.rawValue)-\(AGYTheme.sourceMask(context.effectiveUsageSources))-\(context.deviceScopeRevision)"
+    }
+
+    @MainActor func drillDown(router: PilaUsageRouter) -> PilaDrillDownInput {
+        let actions = PilaUsageActions(onToggleDay: nil, onToggleWorkspace: nil,
+            onCollapseDrillDown: canCollapseDrillDown ? { router.actions.onCollapseDrillDown?() } : nil,
+            onOpenReplay: canOpenReplay ? { router.actions.onOpenReplay?($0) } : nil)
+        return PilaDrillDownInput(phase: drillDownPhase, metric: metric, showSourceBadge: showSourceBadge, actions: actions)
+    }
+}
+
+struct PilaCostRenderedView: View, Equatable {
+    let snapshot: PilaUsageRenderSnapshot
+    let router: PilaUsageRouter
+    let focusObservable: ModelFocusObservable?
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+
+    var body: some View {
+        // The core cap preserves input order when no tail needs folding.
+        let ranked = snapshot.usage.models.filter { $0.cost >= 0.005 }.sorted { $0.cost > $1.cost }
+        let entries = InstrumentMath.capDisplayModels(ranked, maxRows: 6, byCost: true)
+        let focus = PilaUsageFocus(observable: focusObservable, fallback: snapshot.focusedModel,
+                                   targets: entries.map(\.focusTarget), router: router)
+        let workspaces = resolveEffectiveWorkspaces(usage: snapshot.usage, scope: snapshot.activeScope,
+                                                    daily: snapshot.daily, todayKey: snapshot.todayKey)
+        VStack(spacing: 8) {
+            PilaUsageHero(snapshot: snapshot, router: router) {
+                PilaDailyTrend(snapshot: snapshot, focus: focus)
+            }
+            if snapshot.drillDownPhase.activeDay != nil {
+                PilaDrillDownCard(input: snapshot.drillDown(router: router))
+            }
+            PilaCostModels(snapshot: snapshot, entries: entries, focus: focus)
+            if !workspaces.isEmpty {
+                PilaWorkspaces(snapshot: snapshot, router: router,
+                               workspaces: Array(workspaces.prefix(CostDrillDownMachine.maxSessions)))
+            }
+            if snapshot.drillDownPhase.activeWorkspaceName != nil {
+                PilaDrillDownCard(input: snapshot.drillDown(router: router))
+            }
+            monoText(loc(costRateFootnoteKey(for: snapshot.context.effectiveUsageSources)), 8.5,
+                     color: theme.pila.readableMetaInk)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .modifier(PilaUsagePage(focus: focus, inspectionKey: snapshot.inspectionKey))
+    }
+}
+
+// MARK: - Narrow focus subscriptions
+
+/// Mirror a standalone binding without making the page depend on its value.
+/// Preserve the full target when an aggregated row writes back just its ID.
+private struct PilaFocusBinding: View {
+    @Binding var id: String?
+    let observable: ModelFocusObservable
+    let snapshot: PilaUsageRenderSnapshot
+    @Environment(\.telemetryPanelVisible) private var visible
+    @Environment(\.telemetryStaticRender) private var staticRender
+
+    var body: some View {
+        let scope = UsageFocusScope(tab: snapshot.metric, period: snapshot.activeScope,
+            monthKey: snapshot.inspectionKey, visualMode: .pila, usageFilter: snapshot.context.usageFilter,
+            effectiveSourcesMask: AGYTheme.sourceMask(snapshot.context.effectiveUsageSources),
+            deviceScopeRevision: snapshot.context.deviceScopeRevision, isPanelVisible: visible && !staticRender)
+        Color.clear
+            .onAppear {
+                observable.syncScope(scope)
+                if visible && !staticRender { observable.setFocusedModelId(id) }
+            }
+            .onChange(of: scope) { observable.syncScope($0) }
+            .onChange(of: id) { next in
+                if observable.focusedModelId != next { observable.setFocusedModelId(next) }
+            }
+    }
+}
+
+@MainActor struct PilaUsageFocus {
+    let observable: ModelFocusObservable?
+    let fallback: ModelFocusTarget?
+    let targets: [ModelFocusTarget]
+    let router: PilaUsageRouter
+
+    var current: ModelFocusTarget? {
+        if let observable { return observable.focusedTarget }
+        return fallback
+    }
+
+    func resolved(_ target: ModelFocusTarget?) -> ModelFocusTarget? {
+        InstrumentMath.reconcileFocusedTarget(target, validTargets: targets)
+    }
+}
+
+struct PilaModelFocusObserver<Content: View>: View {
+    let focus: PilaUsageFocus
+    @ObservedObject private var observable: ModelFocusObservable
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
+    @ViewBuilder let content: (ModelFocusTarget?) -> Content
+
+    init(_ focus: PilaUsageFocus, @ViewBuilder content: @escaping (ModelFocusTarget?) -> Content) {
+        self.focus = focus
+        self.observable = focus.observable ?? .inert
+        self.content = content
+    }
+
+    var body: some View {
+        let target = focus.observable == nil ? focus.fallback : observable.focusedTarget
+        content(visible && !staticRender ? focus.resolved(target) : nil)
+    }
+}
+
+struct PilaUsagePage: ViewModifier {
+    let focus: PilaUsageFocus
+    let inspectionKey: String
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
+    var gate = PilaMotionGate()
+
+    func body(content: Content) -> some View {
+        let animated = gate.allows(true)
+        content
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .allowsHitTesting(visible && !staticRender)
+            .transaction { transaction in
+                if !animated {
+                    transaction.disablesAnimations = true
+                    transaction.animation = nil
+                }
+            }
+            .background {
+                PilaModelFocusObserver(focus) { _ in
+                    Color.clear
+                        .onAppear { reconcile() }
+                        .onChange(of: focus.targets) { _ in reconcile() }
+                        .onChange(of: focus.current) { _ in reconcile() }
+                }
+            }
+            .onChange(of: inspectionKey) { _ in clear() }
+            .onChange(of: visible) { if !$0 { clear() } }
+            .onDisappear { clear() }
+    }
+
+    private func reconcile() {
+        let resolved = visible ? focus.resolved(focus.current) : nil
+        guard !staticRender, focus.current != resolved else { return }
+        focus.router.onFocus(resolved)
+    }
+
+    private func clear() {
+        if !staticRender { focus.router.onFocus(nil) }
+    }
+}
+
+// MARK: - Shared period and totals
+
+extension Localizer {
+    var pilaModels: String { language == .en ? "MODELS" : self("colModel") }
+
+    func pilaPeriod(_ scope: UsagePeriodScope) -> String {
+        switch scope {
+        case .today: return self("periodTodayShort").uppercased()
+        case .week: return self("periodWeekShort").uppercased()
+        case .month: return self("periodMonthShort").uppercased()
+        }
+    }
+}
+
+struct PilaUsageHero<Detail: View>: View {
+    let snapshot: PilaUsageRenderSnapshot
+    let router: PilaUsageRouter
+    @ViewBuilder let detail: () -> Detail
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+    @Environment(\.telemetryPanelVisible) private var visible
+    @Environment(\.telemetryStaticRender) private var staticRender
+    var gate = PilaMotionGate()
+
+    var body: some View {
+        PilaCard(tone: .warm) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Text(loc(snapshot.metric == .cost ? "cost" : "tokens"))
+                        .font(.system(size: 16, weight: .medium)).tracking(-0.3)
                         .foregroundStyle(theme.pila.inkPrimary)
-                    Spacer(minLength: 4)
-                    readout()
+                    monoText(snapshot.periodLabel, 8.5, color: theme.pila.readableMetaInk)
+                    if snapshot.sourceBreakdown?.isComplete == false {
+                        PilaOvalBadge(text: loc("sourcePartialTag"), accent: theme.pila.signalTextAmber)
+                    }
+                    Spacer(minLength: 0)
+                    if snapshot.metric == .cost, snapshot.activeScope == .today,
+                       let day = Int(snapshot.todayKey.suffix(2)),
+                       let delta = UsageTelemetryLogic.costDeltaPercent(todayCost: snapshot.usage.cost,
+                           daily: snapshot.daily ?? [], todayDay: day) {
+                        monoText(String(format: loc("vs7dAvgFmt"), formatSignedPercent(delta)),
+                                 8.5, color: theme.pila.readableMetaInk, tabular: true)
+                    }
                 }
-                .frame(height: 21)
-                hero.frame(height: 34).padding(.top, 2)
-                PilaPeriodSelector(selection: input.selectedScope, metric: metric)
-                    .frame(height: 21).padding(.top, 8)
-                if let summary = input.splitSummary {
-                    splitLine(summary).frame(height: 12).padding(.top, 8)
-                }
+                .lineLimit(1).minimumScaleFactor(0.8)
+                total
+                track
+                if let summary = snapshot.splitSummary { splitLine(summary) }
+                Rectangle().fill(theme.pila.hairlineWarm).frame(height: 0.75)
+                detail()
             }
-            .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 12)
-        } secondary: {
-            lower().padding(.horizontal, 14)
-        }
-        .frame(height: height)
-    }
-
-    private var route: some View {
-        HStack(spacing: 8) {
-            if metric == .tokens {
-                HStack(spacing: 3) {
-                    PilaDotMatrixGlyph(kind: .at)
-                    PilaDotMatrixGlyph(kind: .braces)
-                }
-            }
-            let name = metric == .cost ? "COST.LEDGER" : "TOKENS.STREAM"
-            monoText("\(name) // \(input.periodLabel)", 8.5, weight: .medium,
-                     color: theme.pila.readableMetaInk, tracking: 0.8)
-            if input.sourceBreakdown?.isComplete == false {
-                PilaOvalBadge(text: loc("sourcePartialTag"), accent: theme.pila.signalTextAmber)
-            }
-            Spacer(minLength: 4)
-            PilaGlowDot(color: theme.pila.glowIndigo, size: 19, breathing: false)
+            .padding(14)
         }
     }
 
-    private var hero: some View {
-        let usage = input.usage
+    private var total: some View {
+        let usage = snapshot.usage
         let cost = splitCurrencyParts(usage.cost)
         let tokens = splitTokenParts(usage.totalTokens)
-        let isCost = metric == .cost
+        let isCost = snapshot.metric == .cost
         return HStack(alignment: .bottom, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: isCost ? 0 : 2) {
                 Text(isCost ? cost.prefix + cost.whole : tokens.number)
-                    .font(.system(size: 27, weight: .medium).monospacedDigit()).tracking(-0.6)
+                    .font(.system(size: 28, weight: .medium).monospacedDigit()).tracking(-0.6)
                     .foregroundStyle(theme.pila.inkPrimary)
                     .lineLimit(1).minimumScaleFactor(0.65)
                 Text(isCost ? cost.frac : tokens.unit)
                     .font(.system(size: 15, weight: .medium).monospacedDigit())
                     .foregroundStyle(theme.pila.inkSecondary).fixedSize()
             }
+            .contentTransition(gate.allows(true) ? .numericText() : .identity)
+            .animation(PilaMotion.gated(PilaMotion.dataSettle, gate: gate),
+                       value: isCost ? formatCostTabular(usage.cost) : tokens.number + tokens.unit)
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 2) {
@@ -146,15 +313,45 @@ struct PilaUsageTicket<Readout: View, Lower: View>: View {
         }
     }
 
+    private var track: some View {
+        let locked = snapshot.selectedScope == nil
+        return VStack(alignment: .leading, spacing: 5) {
+            PilaSegmentedTrack(options: UsagePeriodScope.allCases, selection: snapshot.activeScope,
+                               tone: .elevated, locked: locked) { scope in
+                guard visible, !staticRender, !locked, scope != snapshot.activeScope else { return }
+                router.onSelectScope(scope)
+                CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
+            } label: { scope, selected in
+                VStack(spacing: 1) {
+                    Text(loc.pilaPeriod(scope)).font(.mono(7.5, weight: selected ? .semibold : .regular))
+                    if let bundle = snapshot.bundle {
+                        let usage = scope == .today ? bundle.today : scope == .week ? bundle.week : bundle.month
+                        Text(snapshot.metric == .cost ? formatCost(usage.cost) : formatTokensShort(usage.totalTokens).uppercased())
+                            .font(.mono(9, weight: .medium, tabular: true))
+                    }
+                }
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .padding(.vertical, 4)
+                .opacity(locked && !selected ? 0.55 : 1)
+            }
+            if locked {
+                monoText(loc("pilaMonthLockedHint"), 8.5, color: theme.pila.readableMetaInk)
+            }
+        }
+        .help(locked ? loc("pilaMonthLockedHint") : "")
+    }
+
     private func splitLine(_ summary: UsageSourceSplitSummary) -> some View {
         let sources = AgentSource.allCases.filter(summary.breakdown.requestedSources.contains)
-        let partial = sources.filter(summary.isPartial)
+        let zero = !summary.canShowPercentages && !sources.contains(where: summary.isPartial)
+            && (snapshot.metric == .cost ? summary.breakdown.totalCostUSD == 0 : summary.breakdown.totalTokens == 0)
         return HStack(spacing: 14) {
             ForEach(sources, id: \.self) { source in
                 let flagged = summary.isPartial(source)
-                let help = flagged ? String(format: loc("sourcePartialHelpFmt"), source.displayName) : source.displayName
+                let help = flagged ? String(format: loc("sourcePartialHelpFmt"), source.displayName)
+                    : zero ? loc("pilaAllZeroPeriod") : source.displayName
                 HStack(spacing: 4) {
-                    if flagged {
+                    if flagged || (zero && source == sources.first) {
                         Circle().fill(theme.pila.signalTextAmber).frame(width: 4, height: 4)
                     }
                     monoText(source.badgeCode + " " + (summary.percentage(source) ?? "—"), 8.5,
@@ -164,337 +361,138 @@ struct PilaUsageTicket<Readout: View, Lower: View>: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityHint(help)
             }
-            // A complete zero denominator cannot produce percentages either.
-            // Don't label individual sources as missing in that case.
-            if !summary.canShowPercentages && partial.isEmpty {
-                Circle().fill(theme.pila.signalTextAmber).frame(width: 4, height: 4)
-                    .help(loc("pilaAllZeroPeriod"))
-            }
         }
     }
 }
 
-private struct PilaPeriodSelector: View {
-    let selection: Binding<UsagePeriodScope>?
-    let metric: DisplayTab
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryReduceMotion) private var reduceMotion
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @State private var hovered: UsagePeriodScope?
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if let selection {
-                ForEach(UsagePeriodScope.allCases, id: \.self) { scope in
-                    let active = selection.wrappedValue == scope
-                    let text = label(scope)
-                    pill(text, active: active, highlighted: !isStaticRender && hovered == scope)
-                        .modifier(TelemetryStaticSafeActionModifier(
-                            isStaticRender: isStaticRender, cursorToken: "pila-\(metric)-scope-\(scope.rawValue)",
-                            enabled: true, helpText: "", a11yLabel: text, isSelected: active,
-                            onHoverChanged: { inside in
-                                if inside || hovered == scope { hovered = inside ? scope : nil }
-                            },
-                            onActivate: {
-                                guard !isStaticRender, selection.wrappedValue != scope else { return }
-                                selection.wrappedValue = scope
-                                CraftEngine.shared.perform(metric == .cost ? .costStrataShift : .tabDetent,
-                                                           enabled: hapticsEnabled)
-                            }
-                        ))
-                }
-            } else {
-                pill(label(.month), active: true, highlighted: false)
-                monoText(loc("pilaMonthLockedHint"), 8.5, color: theme.pila.readableMetaInk)
-                    .lineLimit(1)
-            }
-        }
-        .help(selection == nil ? loc("pilaMonthLockedHint") : "")
-    }
-
-    private func label(_ scope: UsagePeriodScope) -> String {
-        switch scope {
-        case .today: return loc("periodTodayShort").uppercased()
-        case .week: return loc("periodWeekShort").uppercased()
-        case .month: return loc("periodMonthShort").uppercased()
-        }
-    }
-
-    private func pill(_ text: String, active: Bool, highlighted: Bool) -> some View {
-        monoText(text, 8.5, weight: active ? .medium : .regular,
-                 color: active ? theme.pila.inkPrimary : theme.pila.readableMetaInk, tracking: 0.5)
-            .frame(width: 58, height: 21)
-            .background(Capsule().fill(theme.pila.cardElevated.opacity(active ? 1 : highlighted ? 0.65 : 0)))
-            .animation(isStaticRender || reduceMotion ? nil : .easeOut(duration: 0.1), value: highlighted)
-    }
-}
-
-// MARK: - Model focus and Tidewatch archive
-
-/// Only the linked plots and rows subscribe. Resolve by row ID against the
-/// current entries so a refreshed synthetic Other always uses its new members.
-struct PilaFocusedContent<Content: View>: View {
-    let input: PilaUsageInput
-    let entries: [DisplayModelEntry]
-    @ViewBuilder let content: (DisplayModelEntry?) -> Content
-    @ObservedObject private var focusObservable: ModelFocusObservable
-    @Binding private var fallbackID: String?
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-
-    init(input: PilaUsageInput, entries: [DisplayModelEntry],
-         @ViewBuilder content: @escaping (DisplayModelEntry?) -> Content) {
-        self.input = input
-        self.entries = entries
-        self.content = content
-        self.focusObservable = input.focusObservable ?? .inert
-        self._fallbackID = input.focusObservable == nil ? input.focusedModelId : .constant(nil)
-    }
-
-    var body: some View {
-        let id = input.focusObservable == nil ? fallbackID : (isStaticRender ? nil : focusObservable.focusedTarget?.rowId)
-        content(entries.first { $0.id == id })
-    }
-}
-
-struct PilaModelArchive: View {
-    let input: PilaUsageInput
-    let metric: DisplayTab
-    let entries: [DisplayModelEntry]
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryPanelVisible) private var panelVisible
-    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-
-    var body: some View {
-        let targets = entries.map(\.focusTarget)
-        let attribution = input.sourceBreakdown?.modelSourcesById ?? [:]
-        let sources = attribution.reduce(into: [String: Set<AgentSource>]()) { map, pair in
-            map[pair.key.lowercased(), default: []].formUnion(pair.value)
-        }
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                monoText(String(format: "MODELS // %02d STRATA", entries.count), 8.5,
-                         weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
-                monoText("—", 10, color: theme.pila.inkSecondary)
-            }
-            .padding(.bottom, 10)
-            if entries.isEmpty {
-                monoText(loc("noData"), 9, color: theme.pila.readableMetaInk)
-            }
-            PilaFocusedContent(input: input, entries: entries) { focused in
-                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                    let known = entry.focusTarget.memberIds.reduce(into: Set<AgentSource>()) { result, id in
-                        result.formUnion(sources[id] ?? [])
-                    }
-                    modelRow(index, entry, sources: known, focusedID: focused?.id)
-                }
-            }
-        }
-        .onAppear { reconcile(targets) }
-        .onChange(of: targets) { reconcile($0) }
-        .onChange(of: input.inspectionKey) { _ in setFocus(nil) }
-        .onChange(of: panelVisible) { if !$0 { setFocus(nil) } }
-        .onDisappear { setFocus(nil) }
-    }
-
-    private var currentTarget: ModelFocusTarget? {
-        if let observable = input.focusObservable { return observable.focusedTarget }
-        return input.focusedModelId.wrappedValue.map(ModelFocusTarget.single)
-    }
-
-    private func reconcile(_ targets: [ModelFocusTarget]) {
-        let next = InstrumentMath.reconcileFocusedTarget(currentTarget, validTargets: targets)
-        setFocus(next)
-    }
-
-    private func setFocus(_ target: ModelFocusTarget?) {
-        guard !isStaticRender else { return }
-        if input.focusedModelId.wrappedValue != target?.rowId {
-            input.focusedModelId.wrappedValue = target?.rowId
-        }
-        if let observable = input.focusObservable, observable.focusedTarget != target {
-            observable.setFocusedTarget(target)
-        }
-    }
-
-    private func modelRow(_ index: Int, _ entry: DisplayModelEntry, sources: Set<AgentSource>,
-                          focusedID: String?) -> some View {
-        let model = entry.usage
-        let focused = focusedID == entry.id
-        let dimmed = focusedID != nil && !focused
-        let value = metric == .cost ? model.cost : Double(model.totalTokens)
-        let total = metric == .cost ? input.usage.cost : Double(input.usage.totalTokens)
-        let share = total > 0 ? min(1, max(0, value / total)) : 0
-        let amount = metric == .cost ? formatCostTabular(model.cost) : formatTokensShort(model.totalTokens).uppercased()
-        return HStack(spacing: 6) {
-            monoText(String(format: "%02d", index + 1), 8, color: theme.pila.readableMetaInk, tabular: true)
-            if input.showSourceBadge && !sources.isEmpty {
-                SourceAttributionIconCluster(sources: sources, color: theme.pila.inkSecondary)
-            }
-            PilaOvalBadge(text: entry.focusTarget.shortCode, tone: .cool).fixedSize()
-            Text(model.name).font(.system(size: 9.5, weight: focused ? .medium : .regular))
-                .foregroundStyle(focused ? theme.pila.inkPrimary : theme.pila.inkSecondary)
-                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            // Fade marks only. Text must retain its full contrast even out of focus.
-            Canvas { context, size in
-                for i in 0..<20 {
-                    let filled = Double(i) < (share * 20).rounded()
-                    let point = CGPoint(x: 2 + CGFloat(i) * 4, y: size.height / 2)
-                    context.fillCircle(at: point, radius: filled ? 1.35 : 0.85,
-                                       color: filled ? theme.pila.inkPrimary : theme.pila.decorativeInk)
-                }
-            }
-            .frame(width: 80, height: 8).opacity(dimmed ? 0.42 : 1).accessibilityHidden(true)
-            monoText(String(format: "%.1f%%", 100 * share), 8.5, color: theme.pila.readableMetaInk, tabular: true)
-                .frame(width: 36, alignment: .trailing)
-            monoText(amount, 9.5, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
-                .frame(minWidth: 62, alignment: .trailing).fixedSize()
-        }
-        .padding(.horizontal, 4).frame(height: 21)
-        .background(Capsule().fill(theme.pila.cardElevated.opacity(focused ? 1 : 0)))
-        .contentShape(Rectangle())
-        .help(model.name)
-        .onHover { inside in
-            guard !isStaticRender, panelVisible else { return }
-            if inside, currentTarget?.rowId != entry.id {
-                setFocus(entry.focusTarget)
-                CraftEngine.shared.perform(metric == .cost ? .costStrataShift : .tokenStreamLock, enabled: hapticsEnabled)
-            } else if !inside, currentTarget?.rowId == entry.id {
-                setFocus(nil)
-            }
-        }
-        .allowsHitTesting(!isStaticRender)
-    }
-}
-
-// MARK: - Complete calendar, shared by both metrics
+// MARK: - Shared calendar
 
 private struct PilaDailySeries {
-    let dailyLookup: [Int: DailyUsage]
+    let days: [String: DailyUsage]
     let slots: [PilaCalendarBarInput]
-    let bars: [PilaBarcodeBar]
-    let average: Double
-    let maximum: Double
+    let isCost: Bool
+    let cliffDayKeys: Set<String>
+    let activeKeys: Set<String>
+    let sourceLabels: [String: String]
 
-    init(input: PilaUsageInput, metric: DisplayTab, target: ModelFocusTarget?) {
-        let count = AppDate.daysInMonth(year: input.year, month: input.month) ?? 30
-        let lookup = Dictionary((input.daily ?? []).map { ($0.day, $0) }, uniquingKeysWith: { _, last in last })
-        let isCost = metric == .cost
-        let calendar = (1...count).map { day -> PilaCalendarBarInput in
-            let key = AppDate.formatDayKey(year: input.year, month: input.month, day: day)
-            let future = key > input.todayKey
-            let usage = lookup[day]
-            var value = 0.0
-            if !future, let usage {
-                if let target {
-                    for model in usage.models where target.memberIds.contains(model.id.lowercased()) {
-                        value += isCost ? model.cost : Double(model.totalTokens)
-                    }
-                } else {
-                    value = isCost ? usage.cost : Double(usage.totalTokens)
+    init(_ snapshot: PilaUsageRenderSnapshot) {
+        let daily = snapshot.daily ?? []
+        let lookup = Dictionary(daily.map { ($0.dateString, $0) }, uniquingKeysWith: { _, last in last })
+        let cost = snapshot.metric == .cost
+        let count = AppDate.daysInMonth(year: snapshot.year, month: snapshot.month) ?? 30
+        days = lookup
+        isCost = cost
+        slots = (1...count).map { day in
+            let key = AppDate.formatDayKey(year: snapshot.year, month: snapshot.month, day: day)
+            let future = key > snapshot.todayKey
+            let usage = lookup[key]
+            let value = usage.map { cost ? $0.cost : Double($0.totalTokens) } ?? 0
+            return PilaCalendarBarInput(dayKey: key, dayOfMonth: day, value: value,
+                isMissing: !future && usage == nil, isFuture: future, isToday: key == snapshot.todayKey)
+        }
+        cliffDayKeys = cost ? [] : Set(daily.filter { $0.cacheCliffs > 0 }.map(\.dateString))
+        // Resolve attribution once per snapshot. A scrub only looks up the day.
+        sourceLabels = !snapshot.showSourceBadge ? [:] : lookup.mapValues { day in
+            let map = snapshot.dailyModelSources[day.dateString] ?? snapshot.sourceBreakdown?.dailyModelSources[day.dateString]
+                ?? snapshot.sourceBreakdown?.modelSourcesById ?? [:]
+            let ids = Set(day.models.map { $0.id.lowercased() })
+            let sources = map.reduce(into: Set<AgentSource>()) { result, pair in
+                if ids.contains(pair.key.lowercased()) { result.formUnion(pair.value) }
+            }
+            return AgentSource.allCases.filter(sources.contains).map(\.badgeCode).joined(separator: " · ")
+        }
+        switch snapshot.activeScope {
+        case .month: activeKeys = []
+        case .today: activeKeys = [snapshot.todayKey]
+        case .week: activeKeys = Set(ScanCalendarIdentity.weekDayKeys(containingDayKey: snapshot.todayKey))
+        }
+    }
+
+    func layout(for target: ModelFocusTarget?) -> PilaDailyColumnLayout {
+        let values = target.map { target in
+            days.mapValues { day in
+                day.models.reduce(0.0) { sum, model in
+                    guard target.memberIds.contains(model.id.lowercased()) else { return sum }
+                    return sum + (isCost ? model.cost : Double(model.totalTokens))
                 }
             }
-            return PilaCalendarBarInput(dayKey: key, dayOfMonth: day, value: CoreKit.nonNeg(value),
-                                        isMissing: !future && usage == nil, isFuture: future, isToday: key == input.todayKey)
         }
-        dailyLookup = lookup
-        slots = calendar
-        bars = PilaBarcodeLayout.build(slots: calendar, availableWidth: 368)
-        maximum = calendar.map(\.value).max() ?? 0
-        if target == nil {
-            let measured = calendar.compactMap { $0.isFuture ? nil : lookup[$0.dayOfMonth] }
-            average = UsageTelemetryLogic.dailyAverage(daily: measured, modeIsCost: isCost)
-        } else {
-            // Match dailyAverage's active-day denominator for the projected model.
-            let positive = calendar.map(\.value).filter { $0 > 0 }
-            average = positive.isEmpty ? 0 : positive.reduce(0, +) / Double(positive.count)
-        }
+        return PilaDailyColumnLayout.build(slots: slots, availableWidth: 368, focusedValuesByDayKey: values)
+    }
+
+    func formatted(_ value: Double) -> String {
+        isCost ? formatCostTabular(value) : formatTokensShort(safeRoundedInt(value, min: 0, max: Int.max)).uppercased()
     }
 }
 
-struct PilaDailyBarcode: View {
-    let input: PilaUsageInput
-    let metric: DisplayTab
-    let entries: [DisplayModelEntry]
-
-    var body: some View {
-        PilaFocusedContent(input: input, entries: entries) { focused in
-            let target = focused?.focusTarget
-            PilaBarcodeInspection(input: input, metric: metric, target: target,
-                                  series: PilaDailySeries(input: input, metric: metric, target: target))
-                .id(input.inspectionKey)
-        }
-    }
-}
-
-/// Keep cursor updates local to this strip. The monthly projection and cached
-/// bar geometry are built outside this view, never during a day-to-day sweep.
-private struct PilaBarcodeInspection: View {
-    let input: PilaUsageInput
-    let metric: DisplayTab
-    let target: ModelFocusTarget?
-    let series: PilaDailySeries
+struct PilaDailyTrend: View {
+    let snapshot: PilaUsageRenderSnapshot
+    let focus: PilaUsageFocus
+    // State retains the reference without subscribing to its publisher.
+    @State private var hoverChannel = PilaChartHoverChannel<String>()
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.telemetryPanelVisible) private var panelVisible
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
-    @State private var hoveredKey: String?
 
     var body: some View {
-        let pinned = series.slots.first { $0.dayOfMonth == input.drillDownPhase.activeDay }
-        let hovered = isStaticRender ? nil : series.slots.first { $0.dayKey == hoveredKey }
-        let route = metric == .cost ? "DAILY" : "THROUGHPUT"
-        VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                monoText("\(route) // \(target?.shortCode ?? input.periodLabel)", 8.5, weight: .medium,
-                         color: theme.pila.readableMetaInk, tracking: 0.8)
+        let series = PilaDailySeries(snapshot)
+        let layout = series.layout(for: nil)
+        let hasData = layout.columns.contains { $0.state == .value || $0.state == .zero }
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                monoText(snapshot.periodLabel, 9, weight: .medium, color: theme.pila.inkPrimary)
+                if snapshot.activeScope != .month {
+                    PilaOvalBadge(text: loc.pilaPeriod(snapshot.activeScope))
+                }
                 Spacer(minLength: 0)
-                if let slot = hovered ?? pinned {
-                    let sources = daySources(slot)
-                    if input.showSourceBadge && !sources.isEmpty {
-                        SourceAttributionIconCluster(sources: sources, color: theme.pila.inkSecondary)
-                    }
-                    let prefix = String(format: hovered == nil ? "◆ D%02d" : "DAY %02d", slot.dayOfMonth)
-                    monoText("\(prefix) · \(readout(slot))", 9, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
-                } else {
-                    let avg = String(format: loc("avgFmt"), formatted(series.average))
-                    let peak = String(format: loc("maxFmt"), formatted(series.maximum))
-                    monoText("\(avg)/D · \(peak)", 8.5, color: theme.pila.readableMetaInk, tabular: true)
-                }
+                let average = layout.activeAverageValue > 0 ? series.formatted(layout.activeAverageValue) : "—"
+                monoText(String(format: loc("avgFmt"), average) + "/D", 8.5,
+                         color: theme.pila.readableMetaInk, tabular: true)
+                    .help(loc("pilaMonthAvgActiveNote"))
             }
-            .lineLimit(1).minimumScaleFactor(0.85)
-            .frame(height: 12).padding(.bottom, 8)
-            PilaPillBarcodeView(bars: series.bars, focusedDayKey: pinned?.dayKey,
-                                onHoverDay: { key in
-                                    guard !isStaticRender, panelVisible else { return }
-                                    hoveredKey = key
-                                }, onSelectDay: select)
-                .frame(height: 32)
-                .pointingCursor("pila-\(metric)-daily", enabled: input.actions.onToggleDay != nil)
-                .accessibilityRepresentation {
-                    ForEach(series.slots, id: \.dayKey) { slot in
-                        Text("\(slot.dayKey) · \(readout(slot))")
-                            .accessibilityAction { select(slot.dayKey) }
+            .frame(height: 14)
+            PilaModelFocusObserver(focus) { target in
+                let plot = target == nil ? layout : series.layout(for: target)
+                PilaDailyColumnChartView(layout: plot, cliffDayKeys: series.cliffDayKeys, showsPeak: true,
+                    formatValue: series.formatted, onSelectDay: snapshot.canToggleDay ? { key in
+                        select(key, series: series, layout: layout)
+                    } : nil, hoverChannel: hoverChannel)
+                    .id(snapshot.inspectionKey)
+                    .overlay(alignment: .top) {
+                        // Share the projection with the centered header readout.
+                        PilaDayReadout(channel: hoverChannel, snapshot: snapshot, series: series,
+                                       layout: plot, target: target)
+                            .frame(maxWidth: 134, minHeight: 14, maxHeight: 14)
+                            .offset(y: -18)
+                            .allowsHitTesting(false)
                     }
-                }
+                    .accessibilityRepresentation {
+                        ForEach(plot.columns.filter { $0.state != .future }, id: \.dayKey) { column in
+                            let label = dayLabel(column, target: target, series: series)
+                            if snapshot.canToggleDay && column.state == .value && visible && !staticRender {
+                                Button(label) { select(column.dayKey, series: series, layout: layout) }
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+            }
+            .frame(height: 104)
+            .background { periodMarks(layout, activeKeys: series.activeKeys) }
             HStack {
                 tick(1)
                 Spacer()
-                if series.maximum == 0 {
-                    monoText(loc("pilaAllZeroPeriod"), 8.5, color: theme.pila.readableMetaInk)
+                if layout.maxValue == 0 {
+                    monoText(loc(hasData ? "pilaAllZeroPeriod" : "noData"), 8.5, color: theme.pila.readableMetaInk)
                 } else {
                     tick((series.slots.count + 1) / 2)
                 }
                 Spacer()
                 tick(series.slots.count)
             }
-            .frame(height: 11).padding(.top, 3)
         }
-        .onChange(of: panelVisible) { if !$0 && !isStaticRender { hoveredKey = nil } }
     }
 
     private func tick(_ day: Int) -> some View {
@@ -502,63 +500,227 @@ private struct PilaBarcodeInspection: View {
             .frame(width: 12)
     }
 
-    private func formatted(_ value: Double) -> String {
-        metric == .cost ? formatCostTabular(value) : formatTokensShort(safeRoundedInt(value, min: 0, max: Int.max)).uppercased()
+    private func periodMarks(_ layout: PilaDailyColumnLayout, activeKeys: Set<String>) -> some View {
+        let range = layout.columns.filter { activeKeys.contains($0.dayKey) }
+        let pinned = layout.columns.first { $0.dayOfMonth == snapshot.drillDownPhase.activeDay }
+        return GeometryReader { proxy in
+            let scale = proxy.size.width / layout.availableWidth
+            let height = max(0, proxy.size.height - 16)
+            if let first = range.first, let last = range.last {
+                RoundedRectangle(cornerRadius: 5).fill(theme.pila.inkPrimary.opacity(0.07))
+                    .frame(width: (last.hitMaxX - first.hitMinX) * scale, height: height)
+                    .offset(x: first.hitMinX * scale, y: 16)
+            }
+            if let pinned {
+                RoundedRectangle(cornerRadius: 5).strokeBorder(theme.pila.inkSecondary.opacity(0.65), lineWidth: 1)
+                    .frame(width: (pinned.hitMaxX - pinned.hitMinX) * scale, height: height)
+                    .offset(x: pinned.hitMinX * scale, y: 16)
+            }
+        }
+        .allowsHitTesting(false)
     }
 
-    private func readout(_ slot: PilaCalendarBarInput) -> String {
-        if slot.isFuture { return "FUTURE" }
-        if slot.isMissing { return loc("noData").uppercased() }
-        return formatted(slot.value)
+    private func dayLabel(_ column: PilaDailyColumn, target: ModelFocusTarget?, series: PilaDailySeries) -> String {
+        let value = column.state == .missing ? loc("noData") : series.formatted(column.value)
+        var label = "\(column.dayKey) · \(value)"
+        if let target, column.state == .value {
+            label += " · \(target.shortCode) \(series.formatted(column.focusedValue))"
+        }
+        if series.cliffDayKeys.contains(column.dayKey), let day = series.days[column.dayKey] {
+            label += " · " + String(format: loc("pilaCliffTagFormat"), day.cacheCliffs)
+        }
+        return label
     }
 
-    private func daySources(_ slot: PilaCalendarBarInput) -> Set<AgentSource> {
-        guard input.showSourceBadge, !slot.isFuture, let day = series.dailyLookup[slot.dayOfMonth] else { return [] }
-        let attribution = input.dailyModelSources[slot.dayKey] ?? input.sourceBreakdown?.dailyModelSources[slot.dayKey]
-        let map = attribution ?? input.sourceBreakdown?.modelSourcesById ?? [:]
-        let ids = Set(day.models.map { $0.id.lowercased() })
-        return map.reduce(into: Set<AgentSource>()) { sources, pair in
-            let id = pair.key.lowercased()
-            if ids.contains(id), target?.memberIds.contains(id) != false { sources.formUnion(pair.value) }
+    private func select(_ key: String, series: PilaDailySeries, layout: PilaDailyColumnLayout) {
+        guard visible, !staticRender, snapshot.canToggleDay, let toggle = focus.router.actions.onToggleDay,
+              let column = layout.column(dayKey: key), column.state == .value else { return }
+        CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
+        toggle(column.dayOfMonth, series.days[key])
+    }
+}
+
+private struct PilaDayReadout: View {
+    @ObservedObject var channel: PilaChartHoverChannel<String>
+    let snapshot: PilaUsageRenderSnapshot
+    let series: PilaDailySeries
+    let layout: PilaDailyColumnLayout
+    let target: ModelFocusTarget?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
+
+    var body: some View {
+        let column = visible && !staticRender ? channel.target.flatMap(layout.column(dayKey:)) : nil
+        let actionable = snapshot.canToggleDay && column?.state == .value
+        HStack(spacing: 4) {
+            if let target { PilaOvalBadge(text: target.shortCode) }
+            if let column {
+                monoText(detail(column), 8.5, color: theme.pila.inkSecondary, tabular: true)
+            } else if column == nil, let pin = snapshot.drillDownPhase.activeDay {
+                monoText(String(format: "◆ %02d", pin), 8.5, color: theme.pila.inkSecondary)
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .onChange(of: actionable) { point($0) }
+        .onDisappear { point(false) }
+    }
+
+    private func point(_ active: Bool) {
+        PointingCursorCoordinator.shared.setPointing(active, token: "pila-\(snapshot.metric)-daily")
+    }
+
+    private func detail(_ column: PilaDailyColumn) -> String {
+        guard target != nil else { return series.sourceLabels[column.dayKey] ?? "" }
+        guard column.value > 0 else { return "—" }
+        return String(format: "%.1f%%", column.focusedValue / column.value * 100)
+    }
+}
+
+// MARK: - Cost attribution
+
+private struct PilaCostModels: View {
+    let snapshot: PilaUsageRenderSnapshot
+    let entries: [DisplayModelEntry]
+    let focus: PilaUsageFocus
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
+
+    var body: some View {
+        let attribution = snapshot.sourceBreakdown?.modelSourcesById ?? [:]
+        let sources = attribution.reduce(into: [String: Set<AgentSource>]()) { map, pair in
+            map[pair.key.lowercased(), default: []].formUnion(pair.value)
+        }
+        PilaCard(tone: .cool) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    monoText(loc.pilaModels, 9, weight: .medium, color: theme.pila.inkPrimary, tracking: 0.6)
+                    monoText(String(format: "%02d", entries.count), 8.5, color: theme.pila.readableMetaInk)
+                }
+                if entries.isEmpty {
+                    monoText(loc("noData"), 9, color: theme.pila.readableMetaInk)
+                } else {
+                    PilaModelFocusObserver(focus) { target in
+                        segments(focusedID: target?.rowId)
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            let known = entry.focusTarget.memberIds.reduce(into: Set<AgentSource>()) { result, id in
+                                result.formUnion(sources[id] ?? [])
+                            }
+                            let names = AgentSource.allCases.filter(known.contains).map(\.displayName)
+                            let help = ([entry.usage.name] + names).joined(separator: " · ")
+                            PilaModelFocusObserver(focus) { target in
+                                row(index, entry, focusedID: target?.rowId)
+                            }
+                            .contentShape(Rectangle())
+                            .help(help)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityHint(help)
+                            .onHover { inside in
+                                guard visible, !staticRender else { return }
+                                if inside, focus.current?.rowId != entry.id {
+                                    focus.router.onFocus(entry.focusTarget)
+                                    CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
+                                } else if !inside, focus.current?.rowId == entry.id {
+                                    focus.router.onFocus(nil)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(14)
         }
     }
 
-    private func select(_ key: String) {
-        guard !isStaticRender, let toggle = input.actions.onToggleDay,
-              let day = series.slots.first(where: { $0.dayKey == key })?.dayOfMonth else { return }
-        CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
-        toggle(day, series.dailyLookup[day])
+    private func segments(focusedID: String?) -> some View {
+        let ink = theme.pila
+        let tones = [ink.inkPrimary, ink.inkSecondary, ink.readableMetaInk,
+                     ink.readableMetaInk.opacity(0.8), ink.decorativeInk, ink.decorativeInk.opacity(0.72)]
+        // Leave any excluded sub-cent spend unfilled instead of inflating the visible rows.
+        let denominator = max(snapshot.usage.cost, entries.reduce(0) { $0 + $1.usage.cost })
+        return GeometryReader { proxy in
+            let width = max(0, proxy.size.width - 1.5 * CGFloat(entries.count - 1))
+            HStack(spacing: 1.5) {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                    let active = focusedID == entry.id
+                    Rectangle()
+                        .fill(active ? ink.inkPrimary : tones[index])
+                        .opacity(focusedID == nil || active ? 1 : 0.35)
+                        .frame(width: width * entry.usage.cost / denominator)
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 7)
+        .accessibilityHidden(true)
+    }
+
+    private func row(_ index: Int, _ entry: DisplayModelEntry, focusedID: String?) -> some View {
+        let model = entry.usage
+        let focused = focusedID == entry.id
+        let total = snapshot.usage.cost
+        let share = total > 0 ? min(1, max(0, model.cost / total)) : 0
+        return HStack(spacing: 6) {
+            monoText(String(format: "%02d", index + 1), 8, color: theme.pila.readableMetaInk, tabular: true)
+            PilaOvalBadge(text: entry.focusTarget.shortCode, tone: .cool).fixedSize()
+            Text(model.name).font(.system(size: 10, weight: focused ? .medium : .regular))
+                .foregroundStyle(focused ? theme.pila.inkPrimary : theme.pila.inkSecondary)
+                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Capsule().fill(theme.pila.decorativeInk.opacity(0.24))
+                .frame(width: 76, height: 4)
+                .overlay(alignment: .leading) {
+                    if share > 0 {
+                        Capsule().fill(theme.pila.inkPrimary)
+                            .frame(width: max(2, 76 * share))
+                            .opacity(focusedID == nil || focused ? 1 : 0.4)
+                    }
+                }
+                .accessibilityHidden(true)
+            monoText(total > 0 ? String(format: "%.1f%%", 100 * share) : "—",
+                     8.5, color: theme.pila.readableMetaInk, tabular: true)
+                .frame(width: 36, alignment: .trailing)
+            monoText(formatCostTabular(model.cost), 10, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
+                .frame(minWidth: 62, alignment: .trailing).fixedSize()
+        }
+        .padding(.horizontal, 4).frame(height: 22)
+        .background(Capsule().fill(theme.pila.cardElevated.opacity(focused ? 1 : 0)))
     }
 }
 
 // MARK: - Workspaces
 
 private struct PilaWorkspaces: View {
-    let input: PilaCostInput
+    let snapshot: PilaUsageRenderSnapshot
+    let router: PilaUsageRouter
     let workspaces: [WorkspaceUsage]
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
     var body: some View {
-        let breakdown = input.sourceBreakdown
+        let breakdown = snapshot.sourceBreakdown
         let approximate = breakdown?.workspaceSharesAreApproximate == true || breakdown?.workspaceAttributionIsTop5Truncated == true
         PilaCard(tone: .warm) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    monoText(String(format: "WORKSPACES // %02d", workspaces.count), 8.5, weight: .medium,
-                             color: theme.pila.readableMetaInk, tracking: 0.8)
+                    monoText(String(format: "%@  %02d", loc("topWorkspacesTitle"), workspaces.count), 9, weight: .medium,
+                             color: theme.pila.inkPrimary, tracking: 0.6)
                     Spacer()
                     if approximate {
                         PilaOvalBadge(text: loc("workspaceKnownSourcesTag")).help(loc("workspaceApproxFootnote"))
-                    } else if let selected = workspaces.first(where: { $0.name == input.drillDownPhase.activeWorkspaceName }),
-                              input.usage.cost > 0 {
-                        monoText(String(format: "◆ %.1f%%", selected.cost / input.usage.cost * 100),
+                    } else if let selected = workspaces.first(where: { $0.name == snapshot.drillDownPhase.activeWorkspaceName }),
+                              snapshot.usage.cost > 0 {
+                        monoText(String(format: "◆ %.1f%%", selected.cost / snapshot.usage.cost * 100),
                                  8.5, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
                     }
                 }
                 .padding(.bottom, 8)
                 ForEach(Array(workspaces.enumerated()), id: \.element.id) { index, ws in
-                    PilaWorkspaceRow(input: input, index: index, workspace: ws, approximate: approximate)
+                    PilaWorkspaceRow(snapshot: snapshot, router: router, index: index, workspace: ws, approximate: approximate)
                 }
             }
             .padding(14)
@@ -567,22 +729,24 @@ private struct PilaWorkspaces: View {
 }
 
 private struct PilaWorkspaceRow: View {
-    let input: PilaCostInput
+    let snapshot: PilaUsageRenderSnapshot
+    let router: PilaUsageRouter
     let index: Int
     let workspace: WorkspaceUsage
     let approximate: Bool
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
+    @Environment(\.telemetryPanelVisible) private var panelVisible
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var hovered = false
 
     private var sources: Set<AgentSource> {
-        input.sourceBreakdown?.workspaceKnownSourcesByName[workspace.name] ?? []
+        snapshot.sourceBreakdown?.workspaceKnownSourcesByName[workspace.name] ?? []
     }
 
     private var verifiedRepo: WorkspaceGitOutcome? {
-        let outcome = input.gitOutcomes[workspace.name]
+        let outcome = snapshot.gitOutcomes[workspace.name]
         return TopWorkspacesSection.hasAttributableGitRepo(outcome) ? outcome : nil
     }
 
@@ -601,7 +765,7 @@ private struct PilaWorkspaceRow: View {
             lines.append(loc("workspaceApproxFootnote"))
         }
         if let outcome = verifiedRepo {
-            let breakdown = input.sourceBreakdown
+            let breakdown = snapshot.sourceBreakdown
             let localCost = TopWorkspacesSection.resolvedVerifiedLocalCost(
                 workspaceName: workspace.name, outcome: outcome,
                 localWorkspaceCostByName: breakdown?.localWorkspaceCostByName ?? [:],
@@ -616,26 +780,23 @@ private struct PilaWorkspaceRow: View {
             ) {
                 lines.append(summary)
             }
-        } else if input.gitOutcomes[workspace.name]?.status == .missingDirectory {
+        } else if snapshot.gitOutcomes[workspace.name]?.status == .missingDirectory {
             lines.append(loc("gitDirRemovedNote"))
         }
         return lines.joined(separator: "\n")
     }
 
     var body: some View {
-        let selected = input.drillDownPhase.activeWorkspaceName == workspace.name
-        let highlighted = selected || (!isStaticRender && hovered)
+        let selected = snapshot.drillDownPhase.activeWorkspaceName == workspace.name
+        let highlighted = selected || (!isStaticRender && panelVisible && hovered)
         let amount = formatCostTabular(workspace.cost)
         let row = HStack(spacing: 5) {
             monoText(String(format: "%02d", index + 1), 8, color: theme.pila.readableMetaInk, tabular: true)
-            if input.actions.onToggleWorkspace != nil || selected {
+            if snapshot.canToggleWorkspace {
                 monoText(selected ? "▾" : "▸", 8, color: selected ? theme.pila.inkPrimary : theme.pila.readableMetaInk)
             }
-            if input.showSourceBadge && !sources.isEmpty {
-                SourceAttributionIconCluster(sources: sources, color: theme.pila.inkSecondary)
-            }
             Text(workspace.name)
-                .font(.system(size: 9.5, weight: selected ? .medium : .regular))
+                .font(.system(size: 10, weight: selected ? .medium : .regular))
                 .foregroundStyle(highlighted ? theme.pila.inkPrimary : theme.pila.inkSecondary)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -645,26 +806,28 @@ private struct PilaWorkspaceRow: View {
                 monoText(outcome.commitCount == 0 ? loc("gitZeroCommits") : "\(commits) \(delta)",
                          8.5, color: theme.pila.readableMetaInk, tabular: true).fixedSize()
             }
-            monoText(amount, 9.5, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
+            monoText(amount, 10.5, weight: .medium, color: theme.pila.inkPrimary, tabular: true)
                 .frame(minWidth: 56, alignment: .trailing).fixedSize()
         }
-        .padding(.horizontal, 4).frame(height: 21)
+        .padding(.horizontal, 4).frame(height: 23)
         .background(Capsule().fill(theme.pila.cardElevated.opacity(highlighted ? 1 : 0)))
 
-        if let toggle = input.actions.onToggleWorkspace {
+        if snapshot.canToggleWorkspace {
             let help = tooltip
             row.modifier(TelemetryStaticSafeActionModifier(
-                isStaticRender: isStaticRender, cursorToken: "pila-ws-\(workspace.name)",
+                isStaticRender: isStaticRender || !panelVisible, cursorToken: "pila-ws-\(workspace.name)",
                 enabled: true, helpText: help, a11yLabel: "\(help)\n\(amount)", isSelected: selected,
                 onHoverChanged: { hovered = $0 },
                 onActivate: {
-                    guard !isStaticRender else { return }
+                    guard !isStaticRender, panelVisible, let toggle = router.actions.onToggleWorkspace else { return }
                     CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
                     toggle(workspace)
                 }
             ))
         } else {
             row.help(tooltip)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint(tooltip)
         }
     }
 }
@@ -675,6 +838,7 @@ struct PilaDrillDownCard: View {
     let input: PilaDrillDownInput
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryPanelVisible) private var panelVisible
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var closeHovered = false
@@ -689,6 +853,7 @@ struct PilaDrillDownCard: View {
                 }
                 .padding(14)
             }
+            .allowsHitTesting(!isStaticRender && panelVisible)
         }
     }
 
@@ -699,24 +864,24 @@ struct PilaDrillDownCard: View {
         case .workspace(let name, _): label = name.uppercased()
         }
         let isTokens = input.metric == .tokens
-        let tag = loc(isTokens ? "drillDownLocalTopCostTag" : "drillDownTopSessionsTag").uppercased()
+        let tag = isTokens ? loc("pilaLocalCostTopLabel") : loc("drillDownTopSessionsTag")
         return HStack(spacing: 6) {
             monoText(label, 9, weight: .semibold, color: theme.pila.inkPrimary, tabular: true)
                 .lineLimit(1).truncationMode(.middle).help(label)
-            monoText("// \(tag)", 8.5, color: theme.pila.readableMetaInk, tracking: 0.4)
+            PilaOvalBadge(text: tag, tone: .warm)
                 .fixedSize().help(isTokens ? loc("drillDownLocalTopCostHint") : "")
             Spacer(minLength: 0)
             if let close = input.actions.onCollapseDrillDown {
                 let help = loc("drillDownCloseHelp")
                 monoText("✕", 9, weight: .medium, color: theme.pila.inkPrimary)
                     .frame(width: 28, height: 18)
-                    .background(Capsule().fill(theme.pila.cardElevated.opacity(closeHovered && !isStaticRender ? 1 : 0.75)))
+                    .background(Capsule().fill(theme.pila.cardElevated.opacity(closeHovered && !isStaticRender && panelVisible ? 1 : 0.75)))
                     .modifier(TelemetryStaticSafeActionModifier(
-                        isStaticRender: isStaticRender, cursorToken: "pila-\(input.metric)-close",
+                        isStaticRender: isStaticRender || !panelVisible, cursorToken: "pila-\(input.metric)-close",
                         enabled: true, helpText: help, a11yLabel: help, isSelected: false,
                         onHoverChanged: { closeHovered = $0 },
                         onActivate: {
-                            guard !isStaticRender else { return }
+                            guard !isStaticRender, panelVisible else { return }
                             CraftEngine.shared.perform(.chronometerUnpin, enabled: hapticsEnabled)
                             close()
                         }
@@ -759,6 +924,7 @@ private struct PilaSessionDetailRow: View {
     let onOpenReplay: ((String) -> Void)?
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryPanelVisible) private var panelVisible
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var hovered = false
@@ -774,7 +940,7 @@ private struct PilaSessionDetailRow: View {
 
     var body: some View {
         let canReplay = session.isPlayable && onOpenReplay != nil
-        let highlighted = hovered && !isStaticRender
+        let highlighted = hovered && !isStaticRender && panelVisible
         let amount = formatCostTabular(session.costUSD)
         let prefix = showSourceBadge ? "[\(session.source.displayName)] " : ""
         let summary = "\(prefix)\(session.title) · \(formatTokensShort(session.totalTokens).uppercased()) TOK"
@@ -804,19 +970,19 @@ private struct PilaSessionDetailRow: View {
         if canReplay, let replay = onOpenReplay {
             let help = "\(summary)\n\(loc("drillDownReplayHelp"))"
             row.modifier(TelemetryStaticSafeActionModifier(
-                isStaticRender: isStaticRender, cursorToken: "pila-replay-\(session.source)-\(session.id)",
+                isStaticRender: isStaticRender || !panelVisible, cursorToken: "pila-replay-\(session.source)-\(session.id)",
                 enabled: true, helpText: help,
                 a11yLabel: "\(summary) · \(session.topology.badgeCode) · \(duration) · \(amount) · \(loc("drillDownReplayBtn"))",
                 isSelected: false, onHoverChanged: { hovered = $0 },
                 onActivate: {
-                    guard !isStaticRender else { return }
+                    guard !isStaticRender, panelVisible else { return }
                     CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
                     replay(session.id)
                 }
             ))
         } else {
             row.help(summary)
-                .onHover { if !isStaticRender { hovered = $0 } }
+                .onHover { if !isStaticRender && panelVisible { hovered = $0 } }
                 .allowsHitTesting(!isStaticRender)
         }
     }

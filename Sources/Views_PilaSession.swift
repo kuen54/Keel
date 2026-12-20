@@ -6,35 +6,99 @@ struct PilaSessionView: View {
     var body: some View { PilaLiveDeckView(input: input) }
 }
 
-private extension PilaLiveDeckInput {
-    var projection: LiveProjection { pathInput.projection }
-    var showSourceIcons: Bool { showSourceBadges || projection.hasAnyDelegation }
-    var codexAvailable: Bool { codexHandlerAvailable && snapshot.enabledSources.contains(.codex) }
-
-    func makeFingerprint(for item: DelegationItem, copyAction: LiveCopyAction? = nil) -> DelegationActionFingerprint {
-        let command = copyAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) }
-        return DelegationActionFingerprint(item: item, expectedCommand: command, sourceAuthEpoch: snapshot.sourceAuthEpoch)
-    }
-}
-
+// The legacy host supplies SessionStore.liveTPS across enabled sources. Its
+// projection can be filtered independently and cannot establish a scoped rate.
 struct PilaLiveDeckView: View {
     let input: PilaLiveDeckInput
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @State private var router: PilaLiveRouter
+    @State private var channel: PilaLiveTPSChannel
+
+    init(input: PilaLiveDeckInput) {
+        self.input = input
+        _router = State(initialValue: PilaLiveRouter(actions: input.actions))
+        // ImageRenderer doesn't run onAppear.
+        _channel = State(initialValue: PilaLiveTPSChannel(snapshot: input.pathInput.liveTPS))
+    }
 
     var body: some View {
-        let projection = input.projection
+        let path = input.pathInput
+        let live = input.snapshot
+        let context = PilaRenderContext(revision: live.revision, effectiveUsageSources: live.enabledSources,
+            usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
+        let snapshot = PilaLiveRenderSnapshot(
+            context: context, projection: path.projection,
+            topology: PilaTopologyStripLayout.build(projection: path.projection, titlesByKey: path.titlesByKey),
+            titlesByKey: path.titlesByKey, instructionsByKey: live.instructionsByKey,
+            contextSnapshotsByKey: live.contextSnapshotsByKey, sourceAuthEpoch: live.sourceAuthEpoch,
+            selectedRowKey: path.selectedRowKey, expandedParentKeys: path.expandedParentKeys,
+            filter: input.filter, deckMode: input.deckMode, expandedDetailKey: input.expandedDetailKey,
+            expandedOrphanKey: input.expandedOrphanKey, showSourceBadges: input.showSourceBadges,
+            codexAvailable: input.codexHandlerAvailable && live.enabledSources.contains(.codex))
+        router.actions = input.actions
+        return PilaLiveRenderedView(snapshot: snapshot, router: router, tpsChannel: channel,
+                                    hoverBox: input.hoverBox, copyFeedbackBox: input.copyFeedbackBox)
+            .equatable()
+            .onChange(of: path.liveTPS) { channel.update($0, isFilteredScope: false) }
+    }
+}
+
+private struct PilaLiveRows {
+    let snapshot: PilaLiveRenderSnapshot
+    let router: PilaLiveRouter
+    let hoverBox: SessionHoverBox?
+    let copyFeedbackBox: LiveCopyFeedbackBox?
+
+    // Reuse the core title and activity fallback rules without a TPS dependency.
+    var labels: PilaLivePathInput {
+        .init(projection: snapshot.projection, titlesByKey: snapshot.titlesByKey)
+    }
+}
+
+struct PilaLiveRenderedView: View, Equatable {
+    let snapshot: PilaLiveRenderSnapshot
+    let router: PilaLiveRouter
+    let tpsChannel: PilaLiveTPSChannel
+    let hoverBox: SessionHoverBox?
+    let copyFeedbackBox: LiveCopyFeedbackBox?
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+
+    init(snapshot: PilaLiveRenderSnapshot, router: PilaLiveRouter, tpsChannel: PilaLiveTPSChannel,
+         hoverBox: SessionHoverBox? = nil, copyFeedbackBox: LiveCopyFeedbackBox? = nil) {
+        self.snapshot = snapshot
+        self.router = router
+        self.tpsChannel = tpsChannel
+        self.hoverBox = hoverBox
+        self.copyFeedbackBox = copyFeedbackBox
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.snapshot == rhs.snapshot
+    }
+
+    private var input: PilaLiveRows {
+        .init(snapshot: snapshot, router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
+    }
+
+    var body: some View {
+        let projection = snapshot.projection
         let empty = projection.filteredLiveCount == 0 || projection.orderedRowKeys.isEmpty
         VStack(spacing: PilaLiveGeometry.spacing) {
             filterBar
-            if empty {
-                let hint = projection.filteredLiveCount == 0
-                    ? loc(input.showSourceIcons ? "sessionEmptyMulti" : "sessionEmpty")
-                    : "→ \(loc("filterAll")) · \(String(format: loc("liveTagFmt"), projection.filterCounts.all))"
-                PilaStateCard(glyph: .directory, title: loc("pilaNoSessions"), description: hint)
+            if projection.filteredLiveCount == 0 {
+                PilaStateCard(glyph: .directory, title: loc("pilaNoSessions"),
+                              description: loc(snapshot.showSourceBadges ? "sessionEmptyMulti" : "sessionEmpty"))
+            } else if projection.orderedRowKeys.isEmpty {
+                PilaStateCard(glyph: .signal, title: loc("pilaStateEmptyFilter"),
+                              description: "→ \(filterLabel(.all))")
+                    .modifier(PilaLiveTap(label: "\(loc("pilaStateEmptyFilter")) · \(filterLabel(.all))") {
+                        router.actions.onSelectFilter(.all)
+                    })
             } else {
-                PilaPathTicket(input: input)
+                overview
                 if !projection.attentionGroups.isEmpty || !projection.attentionPassthroughRows.isEmpty {
                     section(loc("needsAttention"), groups: projection.attentionGroups,
                             relays: projection.attentionPassthroughRows)
@@ -53,39 +117,83 @@ struct PilaLiveDeckView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var overview: some View {
+        let topology = snapshot.topology
+        return PilaCard(tone: .cool) {
+            VStack(spacing: 0) {
+                HStack(spacing: 14) {
+                    PilaRateStrip(channel: tpsChannel)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        monoText(String(format: loc("liveTagFmt"), topology.totalActiveRoots), 10,
+                                 weight: .medium, color: theme.pila.inkPrimary, tabular: true)
+                        monoText("\(topology.attentionCount) \(loc("filterWaiting"))", 9,
+                                 color: topology.attentionCount > 0 ? theme.pila.signalTextAmber : theme.pila.readableMetaInk,
+                                 tabular: true)
+                    }
+                    .fixedSize()
+                }
+                .frame(maxHeight: .infinity)
+                if topology.shouldShowTopology {
+                    theme.pila.hairlineCool.frame(height: 0.75)
+                    PilaTopologyStrip(input: input).frame(height: 35)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: PilaLiveGeometry.topDeckHeight(hasTopology: topology.shouldShowTopology))
+        }
+    }
+
     private var filterBar: some View {
-        let counts = input.projection.filterCounts
-        return HStack(spacing: 2) {
-            if input.projection.filteredLiveCount == 0 {
-                monoText(String(format: loc("liveTagFmt"), 0), 8.5, color: theme.pila.readableMetaInk, tabular: true)
-                    .padding(.horizontal, 6)
+        HStack(spacing: 8) {
+            if snapshot.projection.filteredLiveCount > 0 {
+                segments(SessionStatusFilter.allCases, selected: snapshot.filter, tone: .warm,
+                         select: { router.actions.onSelectFilter($0) }, title: filterLabel)
             } else {
-                filter(.all, "filterAll", counts.all)
-                filter(.running, "filterRunning", counts.running)
-                filter(.waiting, "filterWaiting", counts.waiting)
-                filter(.done, "filterDone", counts.done)
+                monoText(String(format: loc("liveTagFmt"), 0), 9, color: theme.pila.readableMetaInk)
+                Spacer()
             }
-            Spacer(minLength: 2)
-            HStack(spacing: 0) {
-                mode(.live, "sessionModeLive")
-                mode(.blackBox, "sessionModeBlackBox")
+            segments(SessionDeckMode.allCases, selected: snapshot.deckMode, tone: .cool,
+                     select: { router.actions.onSelectDeckMode($0) }) {
+                loc($0 == .live ? "sessionModeLive" : "sessionModeBlackBox")
             }
-            .padding(1)
-            .background(theme.pila.cardCool, in: Capsule())
-            .fixedSize()
+            .frame(width: 120)
         }
         .frame(height: PilaLiveGeometry.metrics.filterStripPt - PilaLiveGeometry.spacing)
     }
 
-    private func filter(_ kind: SessionStatusFilter, _ key: String, _ count: Int) -> some View {
-        PilaLivePill(text: "\(loc(key)) \(count)", selected: input.filter == kind) {
-            input.actions.onSelectFilter(kind)
+    private func filterLabel(_ filter: SessionStatusFilter) -> String {
+        let counts = snapshot.projection.filterCounts
+        switch filter {
+        case .all: return "\(loc("filterAll")) \(counts.all)"
+        case .running: return "\(loc("filterRunning")) \(counts.running)"
+        case .waiting: return "\(loc("filterWaiting")) \(counts.waiting)"
+        case .done: return "\(loc("filterDone")) \(counts.done)"
         }
     }
 
-    private func mode(_ target: SessionDeckMode, _ key: String) -> some View {
-        PilaLivePill(text: loc(key), selected: input.deckMode == target) {
-            input.actions.onSelectDeckMode(target)
+    @ViewBuilder
+    private func segments<Option: Hashable>(_ options: [Option], selected: Option, tone: PilaCardTone,
+                                            select: @escaping (Option) -> Void,
+                                            title: @escaping (Option) -> String) -> some View {
+        let label = { (option: Option, active: Bool) in
+            Text(verbatim: title(option))
+                .font(.system(size: 8.5, weight: active ? .semibold : .regular, design: .monospaced))
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        if isStaticRender {
+            // Mirror the compact track without instantiating native controls.
+            HStack(spacing: 2) {
+                ForEach(options, id: \.self) { option in
+                    label(option, option == selected)
+                        .foregroundStyle(option == selected ? theme.pila.inkPrimary : theme.pila.inkSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 18)
+                        .background(option == selected ? theme.pila.canvas : .clear, in: Capsule())
+                }
+            }
+            .padding(2).background(tone.fill(theme.pila), in: Capsule())
+        } else {
+            PilaSegmentedTrack(options: options, selection: selected, tone: tone, compact: true,
+                               onSelect: select, label: label)
         }
     }
 
@@ -108,7 +216,7 @@ struct PilaLiveDeckView: View {
             }
             ForEach(relays) { row in
                 PilaCard(tone: .warm) {
-                    PilaRelayRow(input: input, item: row.item, viaSource: row.viaSource)
+                    PilaRelayRow(input: input, item: row.item, parentSource: row.viaSource, viaSource: row.viaSource)
                         .padding(.horizontal, 14).padding(.vertical, PilaLiveGeometry.relayInset)
                 }
             }
@@ -182,14 +290,14 @@ private struct PilaLivePill: View {
 }
 
 private struct PilaRowHighlight: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let rowKey: LiveRowKey
     var expanded = false
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        if input.pathInput.selectedRowKey == rowKey || expanded {
+        if input.snapshot.selectedRowKey == rowKey || expanded {
             fill
         } else if !isStaticRender, let state = input.hoverBox?.observable.rowState(for: rowKey) {
             HoverFill(state: state, fill: fill)
@@ -211,7 +319,7 @@ private struct PilaRowHighlight: View {
 }
 
 private struct PilaReplayControl: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let rowKey: LiveRowKey
     let item: DelegationItem?
     var showLabel = false
@@ -236,11 +344,9 @@ private struct PilaReplayControl: View {
     }
 
     private func replay() {
-        input.actions.onOpenReplay(rowKey, item.map { input.makeFingerprint(for: $0) })
+        input.router.actions.onOpenReplay(rowKey, item.map { input.snapshot.fingerprint(for: $0) })
     }
 }
-
-// MARK: - Path
 
 extension PilaLiveStatusTone {
     func glow(_ colors: PilaSurfaceTokens) -> Color {
@@ -250,6 +356,16 @@ extension PilaLiveStatusTone {
         case .running: return colors.glowBlue
         case .done: return colors.glowMint
         case .idle: return .clear
+        }
+    }
+
+    fileprivate func ink(_ tokens: PilaSurfaceTokens) -> Color {
+        switch self {
+        case .error: return tokens.signalTextRed
+        case .waiting: return tokens.signalTextAmber
+        case .running: return tokens.signalTextBlue
+        case .done: return tokens.inkPrimary
+        case .idle: return tokens.readableMetaInk
         }
     }
 
@@ -264,98 +380,129 @@ extension PilaLiveStatusTone {
     }
 }
 
-private struct PilaPathTicket: View {
-    let input: PilaLiveDeckInput
-    @Environment(\.agyTheme) private var theme
+private struct PilaRateStrip: View {
+    @ObservedObject var channel: PilaLiveTPSChannel
     @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let pathLayout = PilaLivePathLayout.build(input: input.pathInput)
-        PilaSplitTicketCard(metrics: PilaBridgeTicketMetrics(axis: .verticalSeam), splitFraction: 0.58, tone: .cool) {
-            PilaHalftoneFieldView(field: .live(pathLayout), cornerRadius: 0,
-                onHoverRow: isStaticRender ? nil : input.actions.onHoverRow,
-                onSelectRow: { key in
-                    if !isStaticRender, let node = pathLayout.visibleNodes.first(where: { $0.rowKey == key }) {
-                        handlePathNodeTap(node)
-                    }
-                })
-        } secondary: {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Path").font(.system(size: 16, weight: .medium)).tracking(-0.3)
-                        .foregroundStyle(theme.pila.inkPrimary)
-                    Spacer()
-                    if let tone = pathLayout.primaryAccentTone {
-                        PilaGlowDot(color: tone.glow(theme.pila), size: 12, breathing: tone.breathes)
-                    }
+        let layout = PilaThroughputBarsLayout.build(snapshot: channel.snapshot, isFilteredScope: channel.isFilteredScope)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                monoText(loc(layout.isFilteredScope ? "pilaScopedTPSLabel" : "pilaGlobalTPSLabel"),
+                         9, color: theme.pila.readableMetaInk)
+                Text(verbatim: rate(layout)).font(.system(size: 19, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(theme.pila.inkPrimary).lineLimit(1).minimumScaleFactor(0.72)
+            }
+            .frame(width: 94, alignment: .leading)
+            // The cached bars use physical x coordinates. Keep the SwiftUI
+            // frontier in the same coordinate space when the card mirrors.
+            PilaThroughputBarsView(layout: layout)
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(height: 40)
+        }
+    }
+
+    private func rate(_ layout: PilaThroughputBarsLayout) -> String {
+        if layout.isPrefillThinking { return "THINK" }
+        guard layout.isObserved else { return "—" }
+        if layout.currentTPS < 0.1 { return "<0.1 t/s" }
+        if layout.currentTPS < 100 { return String(format: "%.1f t/s", layout.currentTPS) }
+        return LiveTPSTracker.formatCompactTPS(layout.currentTPS)
+    }
+}
+
+// Each cluster owns its connector. Reserve space for hidden roots separately
+// from hidden rounds within a root so neither count implies a new relationship.
+private struct PilaTopologyStrip: View {
+    let input: PilaLiveRows
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        GeometryReader { proxy in
+            let tracks = input.snapshot.topology.tracks
+            let count = min(tracks.count, max(1, Int((proxy.size.width + 10) / 168)))
+            let extra = tracks.count - count
+            HStack(spacing: 10) {
+                ForEach(tracks.prefix(count), id: \.id) { track in
+                    cluster(track, compact: count > 1)
                 }
-                HStack(spacing: 2) {
-                    monoText("LIVE TELEMETRY", 7.5, color: theme.pila.readableMetaInk, tracking: 0.7)
-                    Spacer(minLength: 0)
-                    let tps = input.pathInput.liveTPS
-                    if tps.isWorking {
-                        monoText(readout(tps), 8, weight: .semibold, color: theme.pila.signalTextBlue, tabular: true)
-                    }
-                }
-                .lineLimit(1)
-                .padding(.top, 2)
-                theme.pila.hairlineCool.frame(height: 0.75).padding(.vertical, 6)
-                Spacer(minLength: 0)
-                // Reserve LiveRowKey scroll targets for the list below Path.
-                ForEach(pathLayout.visibleNodes, id: \.identity) { node in
-                    indexRow(node)
-                }
-                if pathLayout.overflowCount > 0 {
-                    monoText(String(format: loc("pilaMoreItemsFormat"), pathLayout.overflowCount),
-                             7.5, color: theme.pila.readableMetaInk)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.top, 2)
+                if extra > 0 { PilaOvalBadge(text: "+\(extra)", tone: .cool).fixedSize() }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
+        }
+    }
+
+    private func cluster(_ track: PilaTopologyTrack, compact: Bool) -> some View {
+        let swarm = track.swarmWorkerCount > 0
+        let limit = compact ? (swarm ? 1 : 2) : (swarm ? 4 : 6)
+        let extra = max(0, track.branches.count - limit)
+        return HStack(spacing: 3) {
+            anchor(track)
+                .frame(maxWidth: compact ? 59 : 112, alignment: .leading)
+            theme.pila.hairlineCool.frame(width: 10, height: 1)
+            ForEach(track.branches.prefix(limit), id: \.rowKey) { branch in
+                if let row = branch.rowKey, let key = row.delegationKey {
+                    let label = "R\(branch.round ?? key.round)"
+                    let title = "\(branch.source.displayName) · \(label) · \(branch.label) · \(branch.statusTone.abbreviation)"
+                    PilaOvalBadge(text: label, tone: .cool, accent: branch.statusTone.ink(theme.pila))
+                        .fixedSize().frame(height: 24)
+                        .background(PilaRowHighlight(input: input, rowKey: row))
+                        .modifier(PilaLiveTap(label: title, help: title, selected: input.snapshot.selectedRowKey == row,
+                                              highlightsRow: true, onHover: { input.router.actions.onHoverRow($0 ? row : nil) }) {
+                            let snapshot = input.snapshot
+                            if snapshot.projection.rootGroupByKey[track.id]?.orphanDelegation?.key == key {
+                                input.router.actions.onSelectRow(.root(track.id))
+                                input.router.actions.onToggleOrphanDetail(track.id)
+                            } else if snapshot.selectedRowKey == row, snapshot.expandedDetailKey == key,
+                                      let item = snapshot.projection.delegationByKey[key] {
+                                input.router.actions.onActivateDelegation(snapshot.fingerprint(for: item))
+                            } else {
+                                input.router.actions.onRevealDelegation(key, track.id)
+                            }
+                        })
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 11)
-        }
-        .frame(height: PilaLiveGeometry.metrics.topDeckPt)
-    }
-
-    private func readout(_ tps: LiveTPSSnapshot) -> String {
-        if tps.isPrefillThinking { return "THINK" }
-        let value = tps.currentTPS
-        guard value.isFinite, value >= 0 else { return "— T/S" }
-        if value < 1 { return String(format: "%.1f T/S", value) }
-        return LiveTPSTracker.formatCompactTPS(value).uppercased()
-    }
-
-    private func indexRow(_ node: PilaLivePathNode) -> some View {
-        let ink = node.isSelected ? theme.pila.inkPrimary : theme.pila.readableMetaInk
-        return HStack(spacing: 6) {
-            monoText(node.indexLabel, 8, color: ink, tabular: true).fixedSize()
-            Text(node.title).font(.system(size: 9, weight: node.isSelected ? .medium : .regular))
-                .foregroundStyle(node.isSelected ? theme.pila.inkPrimary : theme.pila.inkSecondary)
-                .lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 0)
-            monoText(node.statusTone.abbreviation, 8, color: ink).fixedSize()
-        }
-        .padding(.horizontal, 4).frame(height: 18)
-        .background(PilaRowHighlight(input: input, rowKey: node.rowKey))
-        .modifier(PilaLiveTap(label: "\(node.indexLabel) \(node.title) \(node.statusTone.abbreviation)",
-                              help: node.title, selected: node.isSelected, highlightsRow: true,
-                              onHover: { input.actions.onHoverRow($0 ? node.rowKey : nil) },
-                              action: { handlePathNodeTap(node) }))
-    }
-
-    private func handlePathNodeTap(_ node: PilaLivePathNode) {
-        switch node.identity {
-        case .root(let key):
-            input.actions.onSelectRow(node.rowKey)
-            input.actions.onActivateRoot(key)
-        case .delegation(let key, let parent, _):
-            // Exited delegations can still be inspected and activated without a live child session.
-            if node.isSelected, input.expandedDetailKey == key, let item = input.projection.delegationByKey[key] {
-                input.actions.onActivateDelegation(input.makeFingerprint(for: item))
-            } else {
-                input.actions.onRevealDelegation(key, parent)
+            if extra > 0 {
+                monoText("+\(extra)", 8, color: theme.pila.readableMetaInk).fixedSize()
             }
+            if swarm {
+                let label = String(format: loc("pilaSwarmClusterFmt"), track.swarmWorkerCount)
+                HStack(spacing: 3) {
+                    HStack(spacing: 1) {
+                        ForEach(0..<min(track.swarmWorkerCount, 3), id: \.self) { _ in
+                            Circle().fill(theme.pila.inkSecondary).frame(width: 2.5, height: 2.5)
+                        }
+                    }
+                    monoText(compact ? "×\(track.swarmWorkerCount)" : label, 8, color: theme.pila.inkSecondary)
+                }
+                .padding(.horizontal, 4).frame(height: 14)
+                .background(theme.pila.cardElevated, in: Capsule())
+                .fixedSize().accessibilityElement(children: .ignore).accessibilityLabel(label)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func anchor(_ track: PilaTopologyTrack) -> some View {
+        if let row = track.rootRowKey, !track.isPassthroughCluster {
+            let title = "\(track.rootSource.displayName) · \(track.rootLabel) · \(track.rootTone.abbreviation)"
+            HStack(spacing: 4) {
+                Circle().fill(track.rootTone.ink(theme.pila)).frame(width: 4, height: 4)
+                Text(track.rootLabel).font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(theme.pila.inkPrimary).lineLimit(1)
+            }
+            .frame(height: 24)
+            .background(PilaRowHighlight(input: input, rowKey: row))
+            .modifier(PilaLiveTap(label: title, help: title, selected: input.snapshot.selectedRowKey == row,
+                                  highlightsRow: true, onHover: { input.router.actions.onHoverRow($0 ? row : nil) }) {
+                input.router.actions.onSelectRow(row)
+                input.router.actions.onActivateRoot(track.id)
+            })
+        } else {
+            monoText(String(format: loc("pilaViaFormat"), track.rootSource.shortLabel), 8, color: theme.pila.readableMetaInk)
+                .lineLimit(1).accessibilityLabel(String(format: loc("pilaViaFormat"), track.rootSource.displayName))
         }
     }
 }
@@ -363,7 +510,7 @@ private struct PilaPathTicket: View {
 // MARK: - Sending
 
 private struct PilaSendingCard: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let group: LiveRootGroupProjection
     let attention: Bool
     @Environment(\.agyTheme) private var theme
@@ -378,42 +525,37 @@ private struct PilaSendingCard: View {
     private var hasTags: Bool { PilaLiveGeometry.hasTags(group, hasContext: context != nil) }
 
     var body: some View {
-        let orphan = input.expandedOrphanKey == sk ? group.orphanDelegation : nil
-        if hasChildren || orphan != nil {
-            let metrics = PilaBridgeTicketMetrics(axis: .horizontalSeam)
-            let secondaryHeight = PilaLiveGeometry.secondaryHeight(group, orphan: orphan,
-                expandedDetailKey: input.expandedDetailKey, codexAvailable: input.codexAvailable)
-            VStack(spacing: metrics.seamGap) {
+        let orphan = input.snapshot.expandedOrphanKey == sk ? group.orphanDelegation : nil
+        PilaCard(tone: .warm) {
+            VStack(spacing: 0) {
                 parent
-                VStack(spacing: 0) {
-                    if let orphan { PilaContactDetails(input: input, item: orphan, rowKey: rowKey) }
-                    ForEach(group.visibleChildren, id: \.key) { child in
-                        PilaRelayRow(input: input, item: child)
+                if hasChildren || orphan != nil {
+                    theme.pila.hairlineWarm.frame(height: 0.75)
+                        .frame(height: PilaBridgeTicketMetrics().seamGap)
+                        .padding(.horizontal, 14)
+                    VStack(spacing: 0) {
+                        if let orphan {
+                            PilaContactDetails(input: input, item: orphan, rowKey: rowKey)
+                                .padding(.leading, hasChildren ? 24 : 0)
+                        }
+                        ForEach(group.visibleChildren, id: \.key) { child in
+                            PilaRelayRow(input: input, item: child, parentSource: session.source)
+                        }
+                        if group.hiddenOrdinaryCount > 0 { more }
                     }
-                    if group.hiddenOrdinaryCount > 0 { more }
-                }
-                .padding(.horizontal, 14).padding(.vertical, PilaLiveGeometry.secondaryInset)
-                .frame(height: secondaryHeight)
-            }
-            .background {
-                GeometryReader { proxy in
-                    let height = max(1, proxy.size.height)
-                    let split = height - secondaryHeight - metrics.seamGap / 2
-                    PilaSplitTicketCard(metrics: metrics, splitFraction: split / height, tone: .warm) {
-                        Color.clear
-                    } secondary: {
-                        Color.clear
+                    .overlay(alignment: .leading) {
+                        if hasChildren {
+                            theme.pila.hairlineWarm.frame(width: 1).padding(.leading, 8).allowsHitTesting(false)
+                        }
                     }
+                    .padding(.horizontal, 14).padding(.vertical, PilaLiveGeometry.secondaryInset)
                 }
-                .allowsHitTesting(false)
             }
-        } else {
-            PilaCard(tone: .warm) { parent }
         }
     }
 
     private var title: String {
-        let title = input.pathInput.title(for: group)
+        let title = input.labels.title(for: group)
         return title.isEmpty ? loc("sessionUntitled") : title
     }
 
@@ -424,7 +566,6 @@ private struct PilaSendingCard: View {
             return own.isStalled ? "STALLED · \(activity)" : activity
         }
         if own.isStalled { return "STALLED · \(fallback)" }
-        if !hasChildren, let summary = session.delegatedChildSummary { return summary.inlineSubtitle }
         return fallback
     }
 
@@ -437,12 +578,26 @@ private struct PilaSendingCard: View {
         }
     }
 
-    private var matrixTone: PilaLiveStatusTone? {
-        if attention || group.isAttentionPromoted {
-            let urgency = max(session.effectiveBubbledUrgency, group.orphanDelegation?.urgency ?? .none)
-            return own.hasError || session.hasError || urgency == .error ? .error : .waiting
+    private var statusDot: Color {
+        if own.hasError { return theme.pila.signalTextRed }
+        if own.status == .waiting || own.isStalled { return theme.pila.signalTextAmber }
+        if own.status == .busy { return theme.pila.signalTextBlue }
+        return group.isDoneUnseen ? theme.pila.glowMint : theme.pila.decorativeInk
+    }
+
+    private var childCue: (text: String, ink: Color)? {
+        if let child = group.allChildren.first(where: { $0.state.isFault || $0.urgency == .error }) {
+            return ("R\(child.round) ERR", theme.pila.signalTextRed)
         }
-        return own.status == .busy && !own.isStalled ? .running : nil
+        if let child = group.allChildren.first(where: {
+            $0.state.needsParentInput || $0.kind == .needParentInput || $0.urgency == .waiting || $0.liveStatus == .waiting
+        }) {
+            return (String(format: loc("pilaWaitingInputChildFmt"), child.round), theme.pila.signalTextAmber)
+        }
+        if let child = group.allChildren.first(where: { $0.urgency == .stalled }) {
+            return ("R\(child.round) STALLED", theme.pila.signalTextAmber)
+        }
+        return nil
     }
 
     private var status: (text: String, alert: AlertPillKind?) {
@@ -465,28 +620,25 @@ private struct PilaSendingCard: View {
     }
 
     private var parent: some View {
-        let selected = input.pathInput.selectedRowKey == rowKey || input.expandedOrphanKey == sk
+        let selected = input.snapshot.selectedRowKey == rowKey || input.snapshot.expandedOrphanKey == sk
         let tag = status
+        let cue = childCue
         let help = [title, own.waitingToolName ?? own.faultReason].compactMap { $0 }.joined(separator: "\n")
-        let tap = PilaLiveTap(label: "\(session.source.displayName) \(title) \(tag.text) \(subtitle)",
+        let tap = PilaLiveTap(label: "\(session.source.displayName) \(title) \(tag.text) \(subtitle) \(cue?.text ?? "")",
                               help: help, selected: selected, highlightsRow: true,
-                              onHover: { input.actions.onHoverRow($0 ? rowKey : nil) }) {
-            input.actions.onSelectRow(rowKey)
-            input.actions.onActivateRoot(sk)
+                              onHover: { input.router.actions.onHoverRow($0 ? rowKey : nil) }) {
+            input.router.actions.onSelectRow(rowKey)
+            input.router.actions.onActivateRoot(sk)
         }
         return VStack(spacing: PilaLiveGeometry.tagSpacing) {
             HStack(spacing: 6) {
                 HStack(spacing: 10) {
-                    if let tone = matrixTone {
-                        PilaCrosshairMatrix(color: tone.glow(theme.pila), breathing: tone.breathes)
-                    } else {
-                        PilaDotMatrixGlyph(kind: group.isDoneUnseen ? .flag : .prompt)
+                    VStack(spacing: 4) {
+                        AgentSourceIcon(source: session.source, size: 17, color: theme.pila.inkSecondary)
+                        Circle().fill(statusDot).frame(width: 4, height: 4)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
-                            if input.showSourceIcons {
-                                AgentSourceIcon(source: session.source, color: theme.pila.inkSecondary)
-                            }
                             Text(title).font(.system(size: 13.5, weight: .medium)).tracking(-0.2)
                                 .foregroundStyle(theme.pila.inkPrimary)
                                 .lineLimit(1).truncationMode(.tail)
@@ -498,10 +650,11 @@ private struct PilaSendingCard: View {
                             }
                         }
                         HStack(spacing: 4) {
-                            if attention, !group.workspaceLabel.isEmpty {
+                            if let cue {
+                                monoText(cue.text, 9, weight: .medium, color: cue.ink).fixedSize()
+                            } else if attention, !group.workspaceLabel.isEmpty {
                                 monoText(group.workspaceLabel, 8.5, color: theme.pila.readableMetaInk)
                                     .truncationMode(.middle).frame(maxWidth: 78, alignment: .leading)
-                                    .fixedSize(horizontal: true, vertical: false)
                                 monoText("·", 8.5, color: theme.pila.readableMetaInk)
                             }
                             Text(subtitle).font(.system(size: 10)).foregroundStyle(theme.pila.inkSecondary)
@@ -530,39 +683,40 @@ private struct PilaSendingCard: View {
                     .modifier(tap)
                     if context?.needsCompactHint == true {
                         PilaCopyPill(input: input, rowKey: rowKey, action: .compact) {
-                            input.actions.onCopyCompact(sk)
+                            input.router.actions.onCopyCompact(sk)
                         }
                     }
                     if group.canCollapseMore {
-                        PilaLivePill(text: loc("delegationCollapseRunning")) { input.actions.onCollapseMore(sk) }
+                        PilaLivePill(text: loc("pilaShowLess")) { input.router.actions.onCollapseMore(sk) }
                     }
                     if let orphan = group.orphanDelegation {
                         let label = String(format: loc("delegationDetailExpandA11yFmt"), orphan.round, title)
-                        Image(systemName: input.expandedOrphanKey == sk ? "chevron.up" : "chevron.down")
+                        Image(systemName: input.snapshot.expandedOrphanKey == sk ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .medium)).foregroundStyle(theme.pila.inkPrimary)
                             .frame(width: 24, height: 24).background(theme.pila.cardElevated, in: Capsule())
-                            .modifier(PilaLiveTap(label: label, help: label, selected: input.expandedOrphanKey == sk) {
-                                input.actions.onToggleOrphanDetail(sk)
+                            .modifier(PilaLiveTap(label: label, help: label, selected: input.snapshot.expandedOrphanKey == sk) {
+                                input.router.actions.onToggleOrphanDetail(sk)
                             })
                     }
                 }
+                .frame(height: PilaLiveGeometry.tagHeight)
             }
         }
         .padding(5)
-        .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: input.expandedOrphanKey == sk))
+        .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: input.snapshot.expandedOrphanKey == sk))
         .padding(.horizontal, 9).padding(.vertical, PilaLiveGeometry.parentInset - 5)
         .id(rowKey)
     }
 
     private var more: some View {
         let key = LiveRowKey.more(parentKey: sk)
-        let label = String(format: loc("delegationMoreExpandFmt"), group.hiddenOrdinaryCount)
+        let label = String(format: loc("pilaMoreItemsFormat"), group.hiddenOrdinaryCount)
         return monoText("⌄  \(label)", 8.5, weight: .medium, color: theme.pila.inkPrimary)
             .frame(maxWidth: .infinity, minHeight: PilaLiveGeometry.metrics.moreRowPt)
             .background(PilaRowHighlight(input: input, rowKey: key))
-            .modifier(PilaLiveTap(label: label, selected: input.pathInput.selectedRowKey == key, highlightsRow: true,
-                                  onHover: { input.actions.onHoverRow($0 ? key : nil) }) {
-                input.actions.onExpandMore(sk)
+            .modifier(PilaLiveTap(label: label, selected: input.snapshot.selectedRowKey == key, highlightsRow: true,
+                                  onHover: { input.router.actions.onHoverRow($0 ? key : nil) }) {
+                input.router.actions.onExpandMore(sk)
             })
             .id(key)
     }
@@ -585,24 +739,25 @@ private extension DelegationItem {
 }
 
 private struct PilaRelayRow: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let item: DelegationItem
+    let parentSource: AgentSource
     var viaSource: AgentSource?
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     private var rowKey: LiveRowKey { .delegation(item.key) }
-    private var expanded: Bool { input.expandedDetailKey == item.key }
+    private var expanded: Bool { input.snapshot.expandedDetailKey == item.key }
     private var detail: PilaContactDetails? {
         expanded ? PilaContactDetails(input: input, item: item, rowKey: rowKey) : nil
     }
     private var rowHeight: CGFloat { PilaLiveGeometry.childHeight(item) }
 
     var body: some View {
-        let selected = input.pathInput.selectedRowKey == rowKey || expanded
+        let selected = input.snapshot.selectedRowKey == rowKey || expanded
         let tag = item.pilaStatus(loc)
         let via = viaSource.map { String(format: loc("pilaViaFormat"), $0.shortLabel) }
-        let display = input.pathInput.delegationDisplay(for: item)
+        let display = input.labels.delegationDisplay(for: item)
         let suffix = display.detail.map { " · \($0)" } ?? ""
         let summary = display.title + suffix
         let secondary = Text(verbatim: suffix).foregroundColor(theme.pila.inkSecondary)
@@ -610,12 +765,17 @@ private struct PilaRelayRow: View {
         VStack(spacing: 0) {
             HStack(spacing: 5) {
                 HStack(spacing: 6) {
-                    PilaMetaballBridgeView()
-                    AgentSourceIcon(source: item.childSource, size: 13, color: theme.pila.inkSecondary)
+                    if viaSource == nil {
+                        theme.pila.hairlineWarm.frame(width: 10, height: 1).padding(.leading, 8)
+                    }
+                    monoText("R\(item.round)", 9, weight: .medium, color: theme.pila.inkSecondary, tabular: true)
+                        .fixedSize()
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
                             if let via { PilaOvalBadge(text: via).fixedSize() }
-                            monoText("R\(item.round)", 8.5, weight: .medium, color: theme.pila.readableMetaInk, tabular: true)
+                            if item.childSource != parentSource {
+                                PilaOvalBadge(text: item.childSource.shortLabel).fixedSize()
+                            }
                             if let alert = tag.alert {
                                 PilaOvalBadge(text: tag.text, alert: alert).fixedSize()
                             } else {
@@ -632,28 +792,28 @@ private struct PilaRelayRow: View {
                         .font(.system(size: 8, weight: .medium)).foregroundStyle(theme.pila.readableMetaInk)
                 }
                 .frame(maxWidth: .infinity, minHeight: rowHeight - 6, alignment: .leading)
-                .modifier(PilaLiveTap(label: [label, via, tag.text].compactMap { $0 }.joined(separator: " · "),
+                .modifier(PilaLiveTap(label: [parentSource.displayName, item.childSource.displayName, label, tag.text].joined(separator: " · "),
                                       help: summary, selected: selected, highlightsRow: true,
-                                      onHover: { input.actions.onHoverRow($0 ? rowKey : nil) }) {
-                    input.actions.onSelectRow(rowKey)
-                    input.actions.onToggleDetail(item.key)
+                                      onHover: { input.router.actions.onHoverRow($0 ? rowKey : nil) }) {
+                    input.router.actions.onSelectRow(rowKey)
+                    input.router.actions.onToggleDetail(item.key)
                 })
                 PilaDelegationControl(input: input, item: item, rowKey: rowKey,
-                                      action: item.rowAction(codexAvailable: input.codexAvailable))
+                                      action: item.rowAction(codexAvailable: input.snapshot.codexAvailable))
                     .fixedSize()
                 PilaReplayControl(input: input, rowKey: rowKey, item: item)
             }
             .frame(height: rowHeight - 4)
             .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: expanded))
             .frame(height: rowHeight)
-            if let detail { detail }
+            if let detail { detail.padding(.leading, viaSource == nil ? 24 : 0) }
         }
         .id(rowKey)
     }
 }
 
 private struct PilaDelegationControl: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let item: DelegationItem
     let rowKey: LiveRowKey
     let action: DelegationRowAction
@@ -666,17 +826,17 @@ private struct PilaDelegationControl: View {
         switch action {
         case .parent:
             PilaLivePill(text: loc("delegationActionJumpParent"), help: loc("delegationDetailJumpParent")) {
-                input.actions.onOpenDelegationAction(input.makeFingerprint(for: item), .parent)
+                input.router.actions.onOpenDelegationAction(input.snapshot.fingerprint(for: item), .parent)
             }
         case .codex:
             PilaLivePill(text: loc("delegationCodex"), help: codexHelp) {
-                input.actions.onOpenDelegationAction(input.makeFingerprint(for: item), .codex)
+                input.router.actions.onOpenDelegationAction(input.snapshot.fingerprint(for: item), .codex)
             }
         case .copy(let copy):
             PilaCopyPill(input: input, rowKey: rowKey, action: copy, inDetail: inDetail,
                          onHover: { preview?(copy, $0) }) {
-                let fingerprint = input.makeFingerprint(for: item, copyAction: copy)
-                input.actions.onOpenDelegationAction(fingerprint, action)
+                let fingerprint = input.snapshot.fingerprint(for: item, copyAction: copy)
+                input.router.actions.onOpenDelegationAction(fingerprint, action)
             }
         case .starting:
             PilaOvalBadge(text: loc("delegationActionStarting"), accent: theme.pila.readableMetaInk)
@@ -693,7 +853,7 @@ private struct PilaDelegationControl: View {
 }
 
 private struct PilaCopyPill: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let rowKey: LiveRowKey
     let action: LiveCopyAction
     var inDetail = false
@@ -753,10 +913,10 @@ private struct PilaCopyPill: View {
     }
 }
 
-// MARK: - Contact physics
+// MARK: - Delegation detail
 
 private struct PilaContactDetails: View {
-    let input: PilaLiveDeckInput
+    let input: PilaLiveRows
     let item: DelegationItem
     let rowKey: LiveRowKey
     @Environment(\.localizer) private var loc
@@ -764,17 +924,17 @@ private struct PilaContactDetails: View {
     @State private var previewAction: LiveCopyAction?
 
     private var model: String { item.pilaModelLabel }
-    private var canOpenCodex: Bool { input.codexAvailable && item.codexThreadURL != nil }
+    private var canOpenCodex: Bool { input.snapshot.codexAvailable && item.codexThreadURL != nil }
     private var copyActions: [LiveCopyAction] { item.pilaCopyActions }
     private var defaultCommand: String? {
-        if case .copy(let action) = item.rowAction(codexAvailable: input.codexAvailable) {
+        if case .copy(let action) = item.rowAction(codexAvailable: input.snapshot.codexAvailable) {
             return SessionLogic.resolvedCopyCommand(for: item, action: action)
         }
         return item.actionCapability.copyableCommand ?? item.handoffOnlyCommand ?? item.watchCommand
     }
 
-    private var separateCopyRow: Bool { item.pilaSeparateCopyRow(codexAvailable: input.codexAvailable) }
-    private var height: CGFloat { item.pilaDetailHeight(codexAvailable: input.codexAvailable) }
+    private var separateCopyRow: Bool { item.pilaSeparateCopyRow(codexAvailable: input.snapshot.codexAvailable) }
+    private var height: CGFloat { item.pilaDetailHeight(codexAvailable: input.snapshot.codexAvailable) }
 
     var body: some View {
         let command = previewAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) } ?? defaultCommand
@@ -782,17 +942,18 @@ private struct PilaContactDetails: View {
             ZStack(alignment: .top) {
                 theme.pila.hairlineWarm.frame(height: 0.75)
                 HStack(spacing: 8) {
-                    if rowKey.rootSessionKey != nil { PilaMetaballBridgeView() }
-                    monoText("CONTACT_PHYSICS", 7.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
+                    PilaMetaballBridgeView(spec: .init(r1: 4, r2: 3.8, distanceRatio: 3.2))
+                        .frame(width: 24, height: 16)
+                    let source = item.parentSessionKey?.source ?? input.snapshot.projection.parentKeyByRowKey[rowKey]?.source
+                    let route = [source, item.childSource].compactMap { $0?.shortLabel }.joined(separator: " → ")
+                    monoText("R\(item.round) · \(route)", 9, weight: .medium, color: theme.pila.inkSecondary)
                     Spacer()
                 }
-                .frame(height: 32)
+                .frame(height: 36)
             }
             field("STATE") {
                 monoText(item.pilaStatus(loc).text, 9, weight: .medium, color: theme.pila.inkPrimary)
-            }
-            field("ROUND") {
-                monoText("R\(item.round)", 9, color: theme.pila.inkPrimary, tabular: true)
+                Spacer(minLength: 0)
                 if item.isWorktree || item.managedWorktree { PilaOvalBadge(text: loc("delegationDetailWorktreeTag")) }
                 if item.backend == "app-server" { PilaOvalBadge(text: loc("delegationServerTag")) }
             }
