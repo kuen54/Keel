@@ -77,6 +77,7 @@ struct TimeTabView: View {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var rangeTransition: TabTransitionState<TimeRange>
+    @State private var pilaSelection: PilaTimeSelection?
     @State private var stripHeight: CGFloat = 28
 
     init(store: UsageStore) {
@@ -107,7 +108,13 @@ struct TimeTabView: View {
             }
             .frame(maxWidth: .infinity, alignment: .top).clipped().animation(anim, value: rangeTransition)
         }
+        .onChange(of: store.resolvedWeekMonday) { monday in
+            if let selection = pilaSelection {
+                pilaSelection = selection.inWeek(monday.map(TimeLogic.weekDayKeys) ?? [])
+            }
+        }
         .onChange(of: store.timeRange) { nextRange in
+            if nextRange != .week { pilaSelection = nil }
             var next = rangeTransition
             next.transition(to: nextRange, in: TimeRange.allCases)
             rangeTransition = next
@@ -226,7 +233,8 @@ struct TimeTabView: View {
         }
         return PilaTimeInput(
             timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
-            timeData: data, yearData: yearData, weekChartData: week,
+            timeData: data, yearData: yearData,
+            selection: pilaSelection?.inWeek(week?.dayKeys ?? []), weekChartData: week,
             canDecrementRange: canDecrement, canIncrementRange: canIncrement,
             isLoading: loading, loadFailed: failed, effectiveUsageSources: store.dataSources.effectiveUsageSources,
             actions: PilaTimeActions(
@@ -244,27 +252,31 @@ struct TimeTabView: View {
 
     private func step(_ range: TimeRange, by offset: Int) {
         switch range {
-        case .week: store.navigateTimeWeek(offset: offset)
+        case .week:
+            pilaSelection = nil
+            store.navigateTimeWeek(offset: offset)
         case .month: store.navigateMonth(offset: offset)
         case .year: store.navigateTimeYear(offset: offset)
         }
     }
 
-    private func selectDay(_ key: String, in range: TimeRange) {
+    private func selectDay(_ selection: PilaTimeSelection, in range: TimeRange) {
+        let key = selection.dayKey
         guard !isStaticRender, range == store.timeRange, let day = AppDate.parseDayKeyComponents(key) else { return }
         if range == .week {
-            // WeekPage already pins the exact row and hour, even across a month boundary.
+            pilaSelection = selection
             CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
             return
         }
         guard key <= store.currentCalendarIdentity().localDayKey else { return }
         let weeks = TimeLogic.weeksOfMonth(year: day.year, month: day.month)
-        guard let target = weeks.firstIndex(where: { TimeLogic.weekDayKeys(monday: $0).contains(key) }) else { return }
+        guard let target = selection.weekIndex(in: weeks) else { return }
         let offset = (day.year - store.viewingYear) * 12 + day.month - store.viewingMonth
         if offset != 0 { store.navigateMonth(offset: offset) }
         guard store.viewingYear == day.year, store.viewingMonth == day.month else { return }
         let current = store.resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) } ?? 0
         store.navigateTimeWeek(offset: target - current)
+        pilaSelection = selection
         store.timeRange = .week
     }
 

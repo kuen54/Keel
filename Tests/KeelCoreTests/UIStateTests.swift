@@ -12,7 +12,7 @@ struct UIStateTests {
         let pila = LiveLayoutHeightMetrics.forVisualMode(.pila)
         #expect([instrument.filterStripPt, instrument.topDeckPt, instrument.parentRowPt] == [30, 190, 42])
         #expect([classic.filterStripPt, classic.topDeckPt, classic.parentRowPt] == [30, 0, 42])
-        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [34, 172, 68, 46])
+        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [34, 172, 62, 46])
         #expect([instrument.chromePt, classic.chromePt, pila.chromePt] == [220, 30, 206])
         let roots = (1...2).map { SessionInfo(pid: $0, sessionId: String($0), cwd: "/workspace", status: .busy) }
         let parent = roots[0].sessionKey
@@ -31,12 +31,71 @@ struct UIStateTests {
                                             expandedDetailKey: children[0].key, availableListHeightPt: 319)
         #expect(original.layoutSignature == layout(.instrument, height: 319))
         for mode in TelemetryVisualMode.allCases {
-            let threshold: Double = mode == .pila ? 402 : 318
+            let threshold: Double = mode == .pila ? 467 : 318
             #expect(layout(mode, height: threshold).isOverflow)
             #expect(!layout(mode, height: threshold + 1).isOverflow)
             #expect(layout(mode, height: threshold + 1, expanded: true).isOverflow)
-            #expect(!layout(mode, height: 520, expanded: true).isOverflow)
+            if mode == .pila {
+                #expect(layout(mode, height: 521, expanded: true).isOverflow)
+                #expect(!layout(mode, height: 522, expanded: true).isOverflow)
+            } else {
+                #expect(!layout(mode, height: 520, expanded: true).isOverflow)
+            }
             #expect(layout(mode, height: threshold - 32) == layout(mode, height: threshold))
+        }
+    }
+
+    @Test("Pila counts tags, shared seams, pass-through padding and the actual expanded drawer")
+    func pilaLiveGeometry() {
+        let roots = (1...3).map { SessionInfo(pid: $0, sessionId: "r\($0)", cwd: "/w\($0)", status: .busy) }
+        let parent = roots[0].sessionKey
+        let contexts = Set(roots.map(\.sessionKey))
+        let viewport = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: false) - PilaLiveGeometry.metrics.chromePt
+        #expect(viewport == 482)
+        func projection(round: Int, tagged: Bool = true, expanded: Bool = false,
+                        sources: Set<AgentSource> = [.antigravity, .codex]) -> LiveProjection {
+            let child = DelegationItem(key: .init(childSource: .codex, jobId: "relay", round: round),
+                parentSessionKey: parent, childSource: .codex, round: round, state: .running,
+                kind: .syntheticActive, urgency: .none, model: "model", workDir: "/workspace",
+                harness: "agy2codex", actionCapability: .copyTakeover(command: "example"), backend: "app-server", activeTurnId: "turn")
+            return LiveProjection.build(resolution: .init(sessions: roots, delegationsByParent: [parent: [child]]),
+                labels: [:], doneUnseenKeys: [], filter: .all, expandedDetailKey: expanded ? child.key : nil,
+                availableListHeightPt: viewport, activeSources: sources, visualMode: .pila, contextKeys: tagged ? contexts : [])
+        }
+        // Three sections, three 90pt tagged cards, one split with 11pt seam + 16pt padding, one hint.
+        let normal = projection(round: 1)
+        #expect(normal.layoutSignature.pilaListHeightPt == 479)
+        #expect(projection(round: 1, tagged: false).layoutSignature.pilaListHeightPt == 395)
+        #expect(projection(round: 100).layoutSignature.isOverflow)
+        #expect(projection(round: 1, expanded: true).layoutSignature.isOverflow)
+        let relay = projection(round: 1, sources: [.codex])
+        #expect(relay.layoutSignature.pilaListHeightPt == 126)
+        #expect(projection(round: 1, expanded: true, sources: [.codex]).layoutSignature.pilaListHeightPt == 126 + 194)
+
+        var deck = SessionDeckState()
+        let key = DelegationKey(childSource: .codex, jobId: "relay", round: 1)
+        let effects = SessionDeckMachine.reduce(&deck, event: .revealDelegation(key, parentKey: parent, isCurrentlyVisible: true))
+        #expect(effects == [.revealRow(.delegation(key))])
+        #expect(deck.pendingScrollTarget == .delegation(key))
+        #expect(deck.expandedDetailKey == key && deck.selectedRowKey == .delegation(key))
+        SessionDeckMachine.reduce(&deck, event: .toggleDetail(key, projection: normal))
+        #expect(deck.expandedDetailKey == nil)
+    }
+
+    @Test("Pila refresh and paired Path lights resume only when motion is allowed")
+    func pilaMotion() {
+        for tone in [PilaLiveStatusTone.running, .waiting, .error, .idle, .done] {
+            let active = tone == .running || tone == .waiting
+            #expect(tone.breathes == active)
+            for visible in [true, false, true] {
+                for reduce in [true, false] {
+                    for render in [true, false] {
+                        let allowed = TelemetryAnimationGate.shouldAnimate(active: tone.breathes, panelVisible: visible,
+                            reduceMotion: reduce, staticRender: render)
+                        #expect(allowed == (active && visible && !reduce && !render))
+                    }
+                }
+            }
         }
     }
 

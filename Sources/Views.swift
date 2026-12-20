@@ -82,7 +82,8 @@ struct PanelHeightKey: Hashable, Sendable {
             availableListHeightPt: availableListHeightPt,
             usesLargeTypeForChildren: usesLargeTypeForChildren,
             activeSources: activeSources,
-            visualMode: visualMode
+            visualMode: visualMode,
+            contextKeys: visualMode == .pila ? Set(snapshot.contextSnapshotsByKey.keys) : []
         ).layoutSignature
     }
 
@@ -231,8 +232,11 @@ struct PopoverView: View {
         self.onQuit = onQuit
         self.onClose = onClose
         let tab = store.selectedTab, deckMode = store.sessionStore.deckMode
+        let initialListHeight = store.visualMode == .pila
+            ? Self.availableListHeight(store: store, budget: Self.contentBudget(store: store)) : nil
         let liveSig = PanelHeightKey.defaultLiveLayoutSignature(
-            for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, visualMode: store.visualMode
+            for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, visualMode: store.visualMode,
+            availableListHeightPt: initialListHeight
         )
         let liveHint = (store.sessionStore.jumpHint != nil)
         let replay = store.sessionStore.replayState, rBucket = PanelHeightKey.replayBucket(for: replay), rPhase = PanelHeightKey.replayContentPhase(for: replay)
@@ -241,7 +245,13 @@ struct PopoverView: View {
                                              liveLayoutSignatureOverride: liveSig, liveHasJumpHintOverride: liveHint,
                                              replayBucketOverride: rBucket, replayContentPhaseOverride: rPhase,
                                              replayHasTargetNoticeOverride: rNotice)
-        _heightState = State(initialValue: PanelHeightState(initialKey: initialKey, defaultHeight: 460.0, memory: PopoverHeightMemory.snapshot()))
+        let initialHeight: Double
+        if let initialListHeight, tab == .session, deckMode == .live, !liveSig.isEmpty {
+            initialHeight = PilaLiveGeometry.metrics.chromePt + (liveSig.isOverflow ? initialListHeight : Double(liveSig.pilaListHeightPt))
+        } else {
+            initialHeight = 460
+        }
+        _heightState = State(initialValue: PanelHeightState(initialKey: initialKey, defaultHeight: initialHeight, memory: PopoverHeightMemory.snapshot()))
         _tabTransition = State(initialValue: TabTransitionState(initial: tab))
         _sessionDeckMode = State(initialValue: deckMode)
         _liveLayoutSignature = State(initialValue: liveSig)
@@ -283,17 +293,25 @@ struct PopoverView: View {
         isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
     }
     private var panelHeightAnimation: Animation? { allowsPanelHeightAnimation ? (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.panelHeight) : nil }
-    private var maxContentHeight: CGFloat {
+    private static func contentBudget(store: UsageStore, hostHeight: CGFloat? = nil, notchHeight: CGFloat = 32) -> CGFloat {
         let budget = PanelHeightBudget.maxContentHeight(
-            hostAvailableHeight: Double(popoverHostScreenHeight ?? NSScreen.main?.visibleFrame.height ?? 900),
-            isNotch: isNotch, notchClosedHeight: Double(notchVM?.closedNotchSize.height ?? 32), hasUpdateBanner: updateService.state.bannerDisplay != .none
+            hostAvailableHeight: Double(hostHeight ?? NSScreen.main?.visibleFrame.height ?? 900),
+            isNotch: store.displayMode == .notch, notchClosedHeight: Double(notchHeight),
+            hasUpdateBanner: store.updateService.state.bannerDisplay != .none
         )
         let extra = store.legacyImportState.showsBanner ? LegacyImportBannerStrip.height : 0
         return CGFloat(max(PanelHeightBudget.minContentHeight, budget - extra))
     }
+
+    private static func availableListHeight(store: UsageStore, budget: CGFloat) -> Double {
+        max(120, Double(budget) - LiveLayoutHeightMetrics.forVisualMode(store.visualMode).chromePt)
+    }
+
+    private var maxContentHeight: CGFloat {
+        Self.contentBudget(store: store, hostHeight: popoverHostScreenHeight, notchHeight: notchVM?.closedNotchSize.height ?? 32)
+    }
     private var liveAvailableListHeightPt: Double {
-        let chromePt = LiveLayoutHeightMetrics.forVisualMode(store.visualMode).chromePt
-        return max(120.0, Double(maxContentHeight) - chromePt)
+        Self.availableListHeight(store: store, budget: maxContentHeight)
     }
 
     private func defaultLiveSignature(for snapshot: LiveSessionSnapshot) -> LiveLayoutSignature {

@@ -1205,9 +1205,11 @@ struct MultiSourceStateTests {
             #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
             #expect((expanded != collapsed) == (count > 6))
             #expect(expanded.vernierRows == collapsed.vernierRows)
+            #expect(expanded.extrasMask & ~(1 << 6) == collapsed.extrasMask)
             buckets.insert(collapsed)
+            buckets.insert(expanded)
         }
-        #expect(buckets.count == 5)
+        #expect(buckets.count == 8)
         #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
     }
 

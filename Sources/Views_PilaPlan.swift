@@ -5,7 +5,9 @@ struct PilaPlanSourceCard: View {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
-    @State private var isExpanded = false
+    private var motion = PilaMotionGate()
+
+    init(input: PilaPlanSourceInput) { self.input = input }
 
     private var cardTone: PilaCardTone { input.isAlternateCoolCard ? .cool : .warm }
     private var hairline: Color { cardTone == .cool ? theme.pila.hairlineCool : theme.pila.hairlineWarm }
@@ -28,8 +30,8 @@ struct PilaPlanSourceCard: View {
         switch status {
         case .loading, .noAccount, .unobserved, .staleExpired:
             return nil
-        case .failed:
-            return theme.pila.glowRose
+        case .failed(let error, _):
+            return error == .rateLimited ? theme.pila.glowCoral : theme.pila.glowRose
         case .ready:
             // Include offscreen pools so collapsing a credential never hides its risk.
             let windows = input.summary.activeWindows
@@ -118,12 +120,20 @@ struct PilaPlanSourceCard: View {
                     monoText(email, 8.5, color: theme.pila.readableMetaInk)
                         .lineLimit(1).truncationMode(.middle)
                 }
-                if input.summary.isRefreshing && !isStaticRender {
-                    ProgressView().controlSize(.mini).scaleEffect(0.55).frame(width: 10, height: 10)
-                        .accessibilityLabel(loc("planRowSyncing"))
+                if input.summary.isRefreshing {
+                    Group {
+                        if motion.allows(input.summary.isRefreshing) {
+                            ProgressView().controlSize(.mini).scaleEffect(0.55)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9)).foregroundStyle(theme.pila.inkSecondary)
+                        }
+                    }
+                    .frame(width: 10, height: 10)
+                    .accessibilityLabel(loc("planRowSyncing"))
                 }
                 if let healthColor {
-                    PilaGlowDot(color: healthColor, size: 14, breathing: false)
+                    PilaGlowDot(color: healthColor, size: 18, breathing: false)
                 }
             }
             if expanded {
@@ -250,19 +260,19 @@ struct PilaPlanSourceCard: View {
         let windows = input.summary.activeWindows
         let limit = PilaPlanConstants.maxCollapsedWindows
         let hiddenCount = windows.count - limit
-        let expanded = hiddenCount > 0 && isExpanded && !isStaticRender
-        if expanded {
+        let expanded = hiddenCount > 0 && input.isOverflowExpanded
+        if expanded && windows.count > PilaPlanConstants.maxExpandedWindowsBeforeScrolling {
             ScrollView(.vertical) {
                 credentialRows(windows)
             }
-            .frame(height: input.compact ? 310 : 340)
+            .frame(height: input.compact ? 400 : 450)
         } else {
-            credentialRows(Array(windows.prefix(limit)))
+            credentialRows(expanded ? windows : Array(windows.prefix(limit)))
         }
         if hiddenCount > 0 {
             let title = expanded ? loc("pilaShowLess") : String(format: loc("pilaMoreItemsFormat"), hiddenCount)
             let label = expanded ? title : String(format: loc("planOverflowA11yFmt"), hiddenCount)
-            capsule(title, token: "overflow", disclosure: expanded, label: label) { isExpanded.toggle() }
+            capsule(title, token: "overflow", disclosure: expanded, label: label, action: input.actions.onToggleOverflow)
                 .frame(maxWidth: .infinity)
         }
     }
@@ -310,7 +320,7 @@ struct PilaPlanSourceCard: View {
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 PilaDotStampText(text: "\(remaining)%", accessibilityText: String(format: loc("planRemainingA11yFmt"), remaining),
-                                 height: input.compact ? 11 : 13)
+                                 height: input.compact ? 13.5 : 14)
                 monoText("\(remaining)% LEFT", 9, weight: .medium, color: ink, tabular: true)
                     .fixedSize()
                     .accessibilityHidden(true)

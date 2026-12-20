@@ -85,10 +85,12 @@ struct PilaTimeView: View {
             .padding(2)
             .background(colors.cardElevated, in: Capsule())
             Spacer(minLength: 0)
-            step(previous: true, enabled: input.canDecrementRange, action: input.actions.onDecrementRange)
-            monoText(period, 10, weight: .medium, color: colors.inkPrimary, tabular: true)
-                .lineLimit(1).frame(minWidth: 88)
-            step(previous: false, enabled: input.canIncrementRange, action: input.actions.onIncrementRange)
+            if input.timeRange == .week {
+                step(previous: true, enabled: input.canDecrementRange, action: input.actions.onDecrementRange)
+                monoText(period, 10, weight: .medium, color: colors.inkPrimary, tabular: true)
+                    .lineLimit(1).frame(minWidth: 88)
+                step(previous: false, enabled: input.canIncrementRange, action: input.actions.onIncrementRange)
+            }
         }
     }
 
@@ -135,7 +137,7 @@ private struct TimeCards<Chart: View, Rhythm: View>: View {
                         title(input.timeRange == .year ? "Field" : "Chrono")
                         monoText(route, 8.5, weight: .medium, color: colors.readableMetaInk, tracking: 0.8)
                         Spacer(minLength: 0)
-                        PilaGlowDot(color: colors.glowIndigo, size: 14)
+                        PilaGlowDot(color: colors.glowIndigo, size: 20)
                     }
                     HStack(spacing: 8) {
                         ForEach(metrics.indices, id: \.self) { index in
@@ -176,7 +178,7 @@ private struct TimeCards<Chart: View, Rhythm: View>: View {
 
 private struct TimeReadout: View {
     let label: String
-    let seconds: Int
+    let duration: String
     var interval: ActiveInterval?
     var peak = false
     var tone: PilaCardTone = .cool
@@ -193,7 +195,7 @@ private struct TimeReadout: View {
             }
             Spacer(minLength: 0)
             if peak { PilaOvalBadge(text: loc("peakTag"), tone: tone) }
-            monoText(TimeLogic.formatDurationShort(seconds), 10, weight: .medium, color: colors.inkPrimary, tabular: true)
+            monoText(duration, 10, weight: .medium, color: colors.inkPrimary, tabular: true)
         }
         .lineLimit(1)
         .padding(.horizontal, 10)
@@ -270,29 +272,13 @@ private struct TimeMatrix {
         var cells = [Cell]()
         for row in week.rows {
             for hour in 0..<24 {
-                let seconds = row.intervals.reduce(0) { $0 + Self.overlap($1, hour: hour) }
+                let seconds = row.intervals.reduce(0) { $0 + PilaTimeSelection.overlap($1, hour: hour) }
                 cells.append(Cell(col: hour, row: row.index, dayKey: row.dayKey,
                                   intensity: Double(min(3600, seconds)) / 3600,
                                   isToday: row.isToday && hour == row.nowMin / 60))
             }
         }
         self.init(grid: PilaCalendarField(columns: 24, rows: week.rows.count, cells: cells))
-    }
-
-    private static func overlap(_ interval: ActiveInterval, hour: Int) -> Int {
-        max(0, min(interval.endSec, (hour + 1) * 3600) - max(interval.startSec, hour * 3600))
-    }
-
-    // Prefer the largest intersection. Equal intersections (including empty
-    // hours) fall back to the longer full interval, preserving its exact ends.
-    static func interval(in intervals: [ActiveInterval], hour: Int? = nil) -> ActiveInterval? {
-        intervals.max { lhs, rhs in
-            if let hour {
-                let a = overlap(lhs, hour: hour), b = overlap(rhs, hour: hour)
-                if a != b { return a < b }
-            }
-            return lhs.durationSeconds < rhs.durationSeconds
-        }
     }
 }
 
@@ -383,15 +369,12 @@ private struct WeekPage: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var staticRender
 
-    private struct Selection: Equatable {
-        let row: Int
-        var hour: Int?
-        var coordinate: PilaGridCoord? { hour.map { PilaGridCoord(col: $0, row: row) } }
+    @State private var hover: PilaTimeSelection?
+    private var focus: PilaTimeSelection? { hover ?? input.selection }
+    private var coordinate: PilaGridCoord? {
+        guard let focus, let hour = focus.hour, let row = week.dayKeys.firstIndex(of: focus.dayKey) else { return nil }
+        return PilaGridCoord(col: hour, row: row)
     }
-
-    @State private var hover: Selection?
-    @State private var pin: Selection?
-    private var focus: Selection? { hover ?? pin }
 
     var body: some View {
         let symbols = mondayFirstWeekdaySymbols(loc)
@@ -409,16 +392,15 @@ private struct WeekPage: View {
                             rowLabel(row, symbol: symbols[row.index])
                         }
                     }
-                    MatrixView(grid: matrix.grid, focus: focus?.coordinate) { cell in
-                        let next = cell.map { Selection(row: $0.row, hour: $0.col) }
+                    MatrixView(grid: matrix.grid, focus: coordinate) { cell in
+                        let next = cell.map { PilaTimeSelection(dayKey: $0.dayKey, hour: $0.col) }
                         if hover != next { hover = next }
                     } onSelect: { cell in
-                        pin = Selection(row: cell.row, hour: cell.col)
-                        input.actions.onSelectDay(cell.dayKey)
+                        input.actions.onSelectDay(.init(dayKey: cell.dayKey, hour: cell.col))
                     }
                 }
                 .frame(height: CGFloat(week.rows.count) * 17)
-                if let row = week.rows.first(where: { $0.index == focus?.row }) ?? peakDay {
+                if let row = week.rows.first(where: { $0.dayKey == focus?.dayKey }) ?? peakDay {
                     inspection(row, symbol: symbols[row.index])
                 }
             }
@@ -443,7 +425,7 @@ private struct WeekPage: View {
     }
 
     private func rowLabel(_ row: WeekTimeRowData, symbol: String) -> some View {
-        let highlighted = row.isToday || focus?.row == row.index
+        let highlighted = row.isToday || focus?.dayKey == row.dayKey
         let label = String(format: "%02d ", row.index + 1) + symbol.uppercased()
         return HStack(spacing: 3) {
             monoText(label, 8.5, weight: highlighted ? .semibold : .regular,
@@ -454,30 +436,29 @@ private struct WeekPage: View {
     }
 
     private func inspection(_ row: WeekTimeRowData, symbol: String) -> some View {
-        let interval = TimeMatrix.interval(in: row.intervals, hour: focus?.hour)
-        let peakInterval = week.longestSec > 0 && interval?.durationSeconds == week.longestSec
+        let selection = focus ?? PilaTimeSelection(dayKey: row.dayKey)
         let peakHour = matrix.peakIntensity > 0 && matrix.grid.cells.contains {
-            $0.row == row.index && $0.col == focus?.hour && $0.intensity == matrix.peakIntensity
+            $0.row == row.index && $0.col == selection.hour && $0.intensity == matrix.peakIntensity
         }
+        let readout = selection.readout(intervals: row.intervals, dayTotal: row.totalSeconds,
+                                         weekLongest: week.longestSec, peakHour: peakHour)
         return TimeReadout(label: "\(symbol.uppercased()) · \(shortMonthDay(row.dayKey))",
-                           seconds: interval?.durationSeconds ?? row.totalSeconds,
-                           interval: interval, peak: peakInterval || peakHour)
+                           duration: readout.duration, interval: readout.interval, peak: readout.isPeak)
     }
 
     private func dayRow(_ row: WeekTimeRowData, symbol: String, maximum: Int) -> some View {
-        let selection = Selection(row: row.index)
+        let selection = PilaTimeSelection(dayKey: row.dayKey)
         let label = "\(symbol) \(shortMonthDay(row.dayKey)) · \(TimeLogic.formatDurationShort(row.totalSeconds))"
         return RhythmRow(index: row.index, label: symbol.uppercased(), seconds: row.totalSeconds,
-                         maximum: maximum, today: row.isToday, focused: focus?.row == row.index)
+                         maximum: maximum, today: row.isToday, focused: focus?.dayKey == row.dayKey)
             .modifier(TelemetryStaticSafeActionModifier(
                 isStaticRender: staticRender, cursorToken: "pila-day-\(row.dayKey)", enabled: true,
-                helpText: label, a11yLabel: label, isSelected: pin?.row == row.index,
+                helpText: label, a11yLabel: label, isSelected: input.selection?.dayKey == row.dayKey,
                 onHoverChanged: { inside in
                     if inside { hover = selection }
                     else if hover == selection { hover = nil }
                 }, onActivate: {
-                    pin = selection
-                    input.actions.onSelectDay(row.dayKey)
+                    input.actions.onSelectDay(selection)
                 }
             ))
     }
@@ -558,15 +539,15 @@ private struct MonthPage: View {
                 MatrixView(grid: month.grid, focus: selected.map { PilaGridCoord(col: $0.col, row: $0.row) }) { cell in
                     if hoveredDay != cell?.dayKey { hoveredDay = cell?.dayKey }
                 } onSelect: { cell in
-                    input.actions.onSelectDay(cell.dayKey)
+                    input.actions.onSelectDay(.init(dayKey: cell.dayKey))
                 }
                 .frame(height: CGFloat(month.grid.rows) * 23)
                 let key = hoveredDay ?? month.peakDay
                 let day = key.flatMap { data.days[$0] }
                 TimeReadout(label: key.map { TimeDateFormatters.displayDate($0, languageCode: loc.language.rawValue) }
                                 ?? loc("pilaAllZeroPeriod"),
-                            seconds: day?.totalSeconds ?? 0,
-                            interval: TimeMatrix.interval(in: day?.intervals ?? []),
+                            duration: TimeLogic.formatDurationShort(day?.totalSeconds ?? 0),
+                            interval: PilaTimeSelection.interval(in: day?.intervals ?? []),
                             peak: key != nil && key == month.peakDay)
             }
         } rhythm: {
@@ -599,10 +580,10 @@ private struct YearPage: View {
             (loc("timeStreak"), String(format: loc("daysUnitFmt"), summary.longestStreakDays))
         ]) {
             YearChart(yearField: yearField, labels: labels, secondsByDay: secondsByDay,
-                      onSelect: input.actions.onSelectDay)
+                      onSelect: { input.actions.onSelectDay(.init(dayKey: $0)) })
         } rhythm: {
             MonthBarcode(slots: Self.monthSlots(field: yearField, todayKey: input.todayKey),
-                         onSelect: input.actions.onSelectDay)
+                         onSelect: { input.actions.onSelectDay(.init(dayKey: $0)) })
         }
     }
 
@@ -661,7 +642,7 @@ private struct YearChart: View {
             .frame(height: CGFloat(yearField.rowCount) * 14)
             TimeReadout(label: key.map { TimeDateFormatters.displayDate($0, languageCode: loc.language.rawValue) }
                             ?? loc("pilaAllZeroPeriod"),
-                        seconds: key.flatMap { secondsByDay[$0] } ?? 0,
+                        duration: TimeLogic.formatDurationShort(key.flatMap { secondsByDay[$0] } ?? 0),
                         peak: key.map(yearField.peakPathDayKeys.contains) ?? false)
         }
         .onDisappear { hoveredDay = nil }
@@ -692,10 +673,10 @@ private struct MonthBarcode: View {
                 .frame(height: 12)
                 if let selected {
                     let slot = slots[selected.dayOfMonth - 1]
-                    TimeReadout(label: shortMonthNames[selected.dayOfMonth - 1], seconds: Int(slot.value),
+                    TimeReadout(label: shortMonthNames[selected.dayOfMonth - 1], duration: TimeLogic.formatDurationShort(Int(slot.value)),
                                 peak: selected.isPeak, tone: .warm)
                 } else {
-                    TimeReadout(label: loc("pilaAllZeroPeriod"), seconds: 0, tone: .warm)
+                    TimeReadout(label: loc("pilaAllZeroPeriod"), duration: TimeLogic.formatDurationShort(0), tone: .warm)
                 }
             }
         }

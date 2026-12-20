@@ -66,7 +66,11 @@ class UsageStore: ObservableObject {
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
     @Published var themePreset: TelemetryThemePreset = .monolith
-    @Published var visualMode: TelemetryVisualMode = .instrument
+    @Published var visualMode: TelemetryVisualMode = .instrument {
+        didSet {
+            if oldValue != visualMode && !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+        }
+    }
     @Published var craftPreferences: CraftPreferences = .default
     @Published var isPanelVisible = false {
         didSet {
@@ -91,7 +95,13 @@ class UsageStore: ObservableObject {
     }
     @Published var costDrillDown = CostDrillDownState()
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
-    @Published private(set) var dataSources: DataSourceSelectionState
+    @Published private(set) var dataSources: DataSourceSelectionState {
+        didSet {
+            if !expandedPlanSources.isSubset(of: dataSources.activeSources) {
+                expandedPlanSources.formIntersection(dataSources.activeSources)
+            }
+        }
+    }
     @Published private(set) var detectedLocalSources: Set<AgentSource> = []
     @Published private(set) var legacyImportState = LegacyImportState()
     @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [:]
@@ -1299,6 +1309,13 @@ class UsageStore: ObservableObject {
         dataSources.orderedActiveSources.map { planSourceSummary(for: $0, now: now) }
     }
 
+    @Published private(set) var expandedPlanSources: Set<AgentSource> = []
+
+    func togglePlanOverflow(for source: AgentSource) {
+        guard visualMode == .pila, dataSources.activeSources.contains(source) else { return }
+        expandedPlanSources.formSymmetricDifference([source])
+    }
+
     var activePlanLayoutBucket: PlanFlatLayoutBucket {
         let now = Date()
         return PlanFlatLayoutBucket(selection: dataSources) { source in
@@ -1306,7 +1323,10 @@ class UsageStore: ObservableObject {
             let summary = PlanSummaryBuilder.buildSourceSummary(
                 source: source, phase: phase, burnProjector: quotaBurnProjector(for: source), now: now
             )
-            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: phase.snapshot, visualMode: visualMode)
+            return PlanSummaryBuilder.detailLayoutBucket(
+                for: summary, snapshot: phase.snapshot, visualMode: visualMode,
+                isOverflowExpanded: expandedPlanSources.contains(source)
+            )
         }
     }
 

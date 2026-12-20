@@ -1362,20 +1362,9 @@ private struct ReplayWaterfallSection: View {
                 )
             }
         }
-            .overlay {
-                HStack(spacing: 6) {
-                    Color.clear.frame(width: labelColW)
-                    Canvas { ctx, sz in
-                        guard sz.width > 4, sz.height > 4 else { return }
-                        let px = min(max(1, CGFloat(progress) * sz.width), sz.width - 1)
-                        let ink = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.accent
-                        ctx.strokeLine(CGPoint(x: px, y: 1), CGPoint(x: px, y: sz.height - 1), color: ink, lineWidth: 1.25)
-                        ctx.fillTriangle(CGPoint(x: px - 2.6, y: 1), CGPoint(x: px + 2.6, y: 1), CGPoint(x: px, y: 4), color: ink)
-                    }
-                    Color.clear.frame(width: costColW)
-                }
-                .allowsHitTesting(false)
-            }
+        // Keep the moving cursor separate from cached tracks. Opaque Pila pills mask it.
+        .background { if theme.usesPilaReplay { waterfallCursor } }
+        .overlay { if !theme.usesPilaReplay { waterfallCursor } }
 
         VStack(alignment: .leading, spacing: 6) {
             switch theme.visualMode {
@@ -1450,6 +1439,21 @@ private struct ReplayWaterfallSection: View {
         .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
+    private var waterfallCursor: some View {
+        HStack(spacing: 6) {
+            Color.clear.frame(width: labelColW)
+            Canvas { ctx, sz in
+                guard sz.width > 4, sz.height > 4 else { return }
+                let px = min(max(1, CGFloat(progress) * sz.width), sz.width - 1)
+                let ink = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.accent
+                ctx.strokeLine(CGPoint(x: px, y: 1), CGPoint(x: px, y: sz.height - 1), color: ink, lineWidth: 1.25)
+                ctx.fillTriangle(CGPoint(x: px - 2.6, y: 1), CGPoint(x: px + 2.6, y: 1), CGPoint(x: px, y: 4), color: ink)
+            }
+            Color.clear.frame(width: costColW)
+        }
+        .allowsHitTesting(false)
+    }
+
     private func toggleEpisodes() {
         CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
         waterfallHover.clear()
@@ -1465,7 +1469,10 @@ private struct ReplayWaterfallSection: View {
         return HStack(spacing: 12) {
             ForEach(entries, id: \.0) { key, band in
                 HStack(spacing: 4) {
-                    Capsule().fill(band.fill(theme.pila)).frame(width: 10, height: 6)
+                    Canvas { context, size in
+                        band.draw(in: &context, rect: CGRect(origin: .zero, size: size), tokens: theme.pila)
+                    }
+                    .frame(width: 12, height: 6)
                     monoText(loc(key), 8, color: theme.pila.readableMetaInk)
                 }
             }
@@ -2026,7 +2033,21 @@ private func replayFormatAnatomyTooltip(_ a: ReplayPhaseAnatomy) -> String {
 private enum PilaReplayBand {
     case work, verify, explore, wait, retry
 
-    func fill(_ tokens: PilaSurfaceTokens) -> Color {
+    func draw(in context: inout GraphicsContext, rect: CGRect, tokens: PilaSurfaceTokens, synthetic: Bool = false) {
+        let path = Path(roundedRect: rect, cornerRadius: min(rect.width / 2, rect.height / 2, 4))
+        let ink = fill(tokens)
+        context.fill(path, with: .color(synthetic ? ink.opacity(0.35) : ink))
+        guard self == .retry || self == .wait else { return }
+        var hatch = Path()
+        for x in stride(from: rect.minX - 4, to: rect.maxX, by: 4) {
+            hatch.addSegment(CGPoint(x: x, y: rect.maxY), CGPoint(x: x + 5, y: rect.minY))
+        }
+        var clipped = context
+        clipped.clip(to: path)
+        clipped.stroke(hatch, with: .color(self == .retry ? tokens.cardWarm : tokens.inkSecondary), lineWidth: 0.8)
+    }
+
+    private func fill(_ tokens: PilaSurfaceTokens) -> Color {
         switch self {
         case .work: return tokens.inkPrimary
         case .verify: return tokens.readableMetaInk
@@ -2063,19 +2084,7 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
                     guard width > 0 else { return }
                     let height = size.height - (highlighted ? 0 : 5)
                     let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
-                    let path = Path(roundedRect: rect, cornerRadius: min(width / 2, 4))
-                    let ink = band.fill(theme.pila)
-                    context.fill(path, with: .color(synthetic ? ink.opacity(0.35) : ink))
-                    if band == .retry || band == .wait {
-                        var hatch = Path()
-                        for x in stride(from: rect.minX, to: rect.maxX, by: 4) {
-                            hatch.addSegment(CGPoint(x: x, y: rect.maxY), CGPoint(x: x + 5, y: rect.minY))
-                        }
-                        var clipped = context
-                        clipped.clip(to: path)
-                        let line = band == .retry ? theme.pila.cardWarm : theme.pila.inkSecondary
-                        clipped.stroke(hatch, with: .color(line), lineWidth: 0.8)
-                    }
+                    band.draw(in: &context, rect: rect, tokens: theme.pila, synthetic: synthetic)
                     if let label {
                         let labelWidth = CGFloat(label.count) * 5 + 8
                         guard labelWidth + 4 <= width else { return }

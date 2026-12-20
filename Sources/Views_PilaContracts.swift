@@ -47,7 +47,7 @@ struct PilaTimeActions {
     let onDecrementRange: () -> Void
     let onIncrementRange: () -> Void
     let onRetry: () -> Void
-    let onSelectDay: (String) -> Void
+    let onSelectDay: (PilaTimeSelection) -> Void
 }
 
 struct PilaTimeInput {
@@ -55,6 +55,7 @@ struct PilaTimeInput {
     let viewingYear, viewingMonth: Int
     let todayKey: String
     let timeData, yearData: TimeData?
+    let selection: PilaTimeSelection?
     let weekChartData: WeekTimeChartData?
     let canDecrementRange, canIncrementRange: Bool
     let isLoading, loadFailed: Bool
@@ -68,6 +69,7 @@ struct PilaLiveDeckActions {
     let onSelectRow: (LiveRowKey) -> Void
     let onActivateRoot: (SessionKey) -> Void
     let onActivateDelegation: (DelegationActionFingerprint) -> Void
+    let onRevealDelegation: (DelegationKey, SessionKey?) -> Void
     let onToggleDetail: (DelegationKey) -> Void
     let onToggleOrphanDetail: (SessionKey) -> Void
     let onExpandMore: (SessionKey) -> Void
@@ -94,6 +96,7 @@ struct PilaLiveDeckInput {
 
 struct PilaPlanSourceActions {
     let onRetry: () -> Void
+    let onToggleOverflow: () -> Void
     let onToggleAuthDisclosure: () -> Void
 }
 
@@ -102,6 +105,7 @@ struct PilaPlanSourceInput {
     let now: Date
     let phase: QuotaPhase<OAuthUsage>
     let summary: PlanSourceSummary
+    let isOverflowExpanded: Bool
     let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
     let topologyDriver: ActiveTopologyDriver
     let actions: PilaPlanSourceActions

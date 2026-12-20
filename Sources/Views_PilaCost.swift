@@ -104,7 +104,10 @@ struct PilaUsageTicket<Readout: View, Lower: View>: View {
     private var route: some View {
         HStack(spacing: 8) {
             if metric == .tokens {
-                PilaDotMatrixGlyph(kind: .braces, size: 18.5)
+                HStack(spacing: 3) {
+                    PilaDotMatrixGlyph(kind: .at)
+                    PilaDotMatrixGlyph(kind: .braces)
+                }
             }
             let name = metric == .cost ? "COST.LEDGER" : "TOKENS.STREAM"
             monoText("\(name) // \(input.periodLabel)", 8.5, weight: .medium,
@@ -113,7 +116,7 @@ struct PilaUsageTicket<Readout: View, Lower: View>: View {
                 PilaOvalBadge(text: loc("sourcePartialTag"), accent: theme.pila.signalTextAmber)
             }
             Spacer(minLength: 4)
-            PilaGlowDot(color: theme.pila.glowIndigo, size: 14, breathing: false)
+            PilaGlowDot(color: theme.pila.glowIndigo, size: 19, breathing: false)
         }
     }
 

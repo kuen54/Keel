@@ -157,6 +157,7 @@ struct SessionTabView: View {
         showSourceBadges: Bool = false,
         availableListHeightPt: Double? = nil,
         previewSnapshot: LiveSessionSnapshot? = nil,
+        initialFilter: SessionStatusFilter = .all,
         initialExpandedDetailKey: DelegationKey? = nil,
         initialExpandedMoreParents: Set<SessionKey> = [],
         onClose: (() -> Void)? = nil,
@@ -175,6 +176,7 @@ struct SessionTabView: View {
         let initialSnap = previewSnapshot ?? sessionStore.liveSnapshot
         let initialDeck = SessionDeckState(
             mode: sessionStore.deckMode,
+            filter: initialFilter,
             expandedMoreParents: initialExpandedMoreParents,
             expandedDetailKey: initialExpandedDetailKey
         )
@@ -189,7 +191,8 @@ struct SessionTabView: View {
             revealedDelegationKey: initialDeck.pendingScrollTarget?.delegationKey,
             availableListHeightPt: availableListHeightPt,
             activeSources: sessionStore.activeSources,
-            visualMode: visualMode
+            visualMode: visualMode,
+            contextKeys: visualMode == .pila ? Set(initialSnap.contextSnapshotsByKey.keys) : []
         )
         _snapshot = State(initialValue: initialSnap)
         _deckMode = State(initialValue: sessionStore.deckMode)
@@ -226,7 +229,9 @@ struct SessionTabView: View {
             availableListHeightPt: availableListHeightPt,
             usesLargeTypeForChildren: usesLargeTypeForChildren,
             activeSources: sessionStore.activeSources,
-            visualMode: visualMode
+            visualMode: visualMode,
+            contextKeys: visualMode == .pila ? Set(snap.contextSnapshotsByKey.keys) : [],
+            codexAvailable: codexHandlerAvailable && snap.enabledSources.contains(.codex)
         )
     }
 
@@ -506,7 +511,7 @@ struct SessionTabView: View {
                 filterStrip(projection: proj, mode: mode)
                 HairlineRule(showCrosshairs: true)
             case .pila:
-                Color.clear.frame(height: 8)
+                Color.clear.frame(height: PilaLiveGeometry.spacing)
                 if mode == .blackBox { pilaReplayHeader }
             }
 
@@ -758,6 +763,7 @@ struct SessionTabView: View {
                     openVerifiedDelegationReplay(fingerprint: fingerprint)
                 }
             },
+            onRevealDelegation: handleRadarDelegationSelect,
             onToggleDetail: { dispatchDeck(.toggleDetail($0, projection: cachedProjection)) },
             onToggleOrphanDetail: toggleOrphanDetail,
             onExpandMore: { dispatchDeck(.expandMore(parentKey: $0, projection: cachedProjection)) },
@@ -787,7 +793,8 @@ struct SessionTabView: View {
         )
         return PilaLiveDeckInput(
             pathInput: PilaLivePathInput(projection: projection, selectedRowKey: deck.selectedRowKey,
-                                         expandedParentKeys: deck.expandedMoreParents, liveTPS: liveTPS),
+                                         expandedParentKeys: deck.expandedMoreParents, liveTPS: liveTPS,
+                                         titlesByKey: snapshot.titlesByKey),
             snapshot: snapshot, filter: deck.filter, deckMode: activeDeckMode,
             expandedDetailKey: deck.expandedDetailKey, expandedOrphanKey: expandedOrphanKey,
             showSourceBadges: showSourceBadges, codexHandlerAvailable: codexHandlerAvailable,

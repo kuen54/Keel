@@ -131,7 +131,7 @@ private func pilaCircle(_ x: CGFloat, _ y: CGFloat, _ diameter: CGFloat) -> CGRe
 
 // MARK: - GPU breathing and static artwork
 
-private struct PilaMotionGate: DynamicProperty {
+struct PilaMotionGate: DynamicProperty {
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.telemetryPanelVisible) private var panelVisible
     @Environment(\.telemetryReduceMotion) private var reduceMotion
@@ -285,6 +285,9 @@ final class PilaGlowDotNSView: NSView {
         pulse.toValue = 0.52
         pulse.duration = 1.1
         pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        // Synchronize paired Path lights even if their views were attached separately.
+        let now = CACurrentMediaTime()
+        pulse.beginTime = gradient.convertTime(now - now.truncatingRemainder(dividingBy: 2 * pulse.duration), from: nil)
         pulse.autoreverses = true
         pulse.repeatCount = .infinity
         pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
@@ -384,17 +387,14 @@ struct PilaSlashTrack: View {
             let dx = size.height / tan(62 * CGFloat.pi / 180)
             let count = Int(size.width / 5)
             let inset = (size.width - CGFloat(count) * 5) / 2 + 2.5
+            let marker = showsMarker && count > 0 ? min(count - 1, max(0, Int(((boundary - inset) / 5).rounded()))) : nil
             for i in 0..<count {
                 let x = inset + CGFloat(i) * 5
                 var slash = Path()
                 slash.move(to: CGPoint(x: x - dx / 2, y: size.height))
                 slash.addLine(to: CGPoint(x: x + dx / 2, y: 0))
-                let color = x < boundary ? theme.pila.inkPrimary : theme.pila.decorativeInk
-                context.stroke(slash, with: .color(color), lineWidth: 0.9)
-            }
-            if showsMarker, size.width >= 2 {
-                let x = min(size.width - 1, max(1, boundary))
-                context.fill(Path(CGRect(x: x - 1, y: 0, width: 2, height: size.height)), with: .color(theme.pila.inkPrimary))
+                let color = i == marker || x < boundary ? theme.pila.inkPrimary : theme.pila.decorativeInk
+                context.stroke(slash, with: .color(color), lineWidth: i == marker ? 2 : 0.9)
             }
         }
         .frame(height: 7)
@@ -712,7 +712,7 @@ struct PilaHalftoneFieldView: View {
                 .overlay {
                     if case .live(let layout) = field,
                        let node = layout.visibleNodes.first(where: \.isPrimaryAccent) {
-                        PilaGlowDot(color: glow(node.statusTone), size: 12)
+                        PilaGlowDot(color: node.statusTone.glow(theme.pila), size: 12, breathing: node.statusTone.breathes)
                             .position(x: node.xNorm * size.width, y: node.yNorm * size.height)
                     }
                 }
@@ -741,16 +741,6 @@ struct PilaHalftoneFieldView: View {
                 }
                 .allowsHitTesting(!staticRender)
                 .onDisappear { if !staticRender { updateHover(nil) } }
-        }
-    }
-
-    private func glow(_ tone: PilaLiveStatusTone) -> Color {
-        switch tone {
-        case .error: return theme.pila.glowRose
-        case .waiting: return theme.pila.glowCoral
-        case .running: return theme.pila.glowBlue
-        case .done: return theme.pila.glowMint
-        case .idle: return .clear
         }
     }
 

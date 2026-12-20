@@ -230,7 +230,9 @@ public enum PilaBarcodeLayout {
             let lo = availableWidth * (Double(index) / count)
             let hi = availableWidth * (Double(index + 1) / count)
             let value = peak > 0 ? day.measured / peak : 0
-            let width = (availableWidth / count) * (0.26 + 0.58 * sqrt(value))
+            // Scale the entire width range together so wide year slots retain their rhythm.
+            let peakWidth = min(14, availableWidth / count * 0.84)
+            let width = peakWidth * ((0.26 + 0.58 * sqrt(value)) / 0.84)
             let alpha = day.isFuture ? 0.14 : day.isMissing ? 0.24 : 0.46 + 0.54 * value
             return PilaBarcodeBar(dayKey: day.dayKey, dayOfMonth: day.dayOfMonth,
                                   x: lo + (hi - lo - width) / 2, width: width, hitMinX: lo, hitMaxX: hi,
@@ -243,6 +245,56 @@ public enum PilaBarcodeLayout {
         guard x.isFinite else { return nil }
         if let last = bars.last, x == last.hitMaxX { return last }
         return bars.first { $0.hitMinX <= x && x < $0.hitMaxX }
+    }
+}
+
+// MARK: - Week inspection
+
+struct PilaTimeSelection: Equatable, Sendable {
+    let dayKey: String
+    var hour: Int?
+
+    func weekIndex(in weeks: [Date]) -> Int? {
+        weeks.firstIndex { TimeLogic.weekDayKeys(monday: $0).contains(dayKey) }
+    }
+
+    func inWeek(_ keys: [String]) -> Self? {
+        keys.contains(dayKey) ? self : nil
+    }
+
+    static func overlap(_ interval: ActiveInterval, hour: Int) -> Int {
+        guard (0..<24).contains(hour) else { return 0 }
+        return max(0, min(interval.endSec, (hour + 1) * 3600) - max(interval.startSec, hour * 3600))
+    }
+
+    static func interval(in intervals: [ActiveInterval], hour: Int? = nil) -> ActiveInterval? {
+        guard let hour else { return intervals.max { $0.durationSeconds < $1.durationSeconds } }
+        // Only positive intersections compete. Full duration breaks ties within the cell.
+        var best: ActiveInterval?
+        var maximum = 0
+        for interval in intervals {
+            let seconds = overlap(interval, hour: hour)
+            guard seconds > 0 else { continue }
+            if seconds > maximum || (seconds == maximum && interval.durationSeconds > (best?.durationSeconds ?? 0)) {
+                best = interval
+                maximum = seconds
+            }
+        }
+        return best
+    }
+
+    struct Readout: Equatable, Sendable {
+        let interval: ActiveInterval?
+        let seconds: Int
+        let isPeak: Bool
+        var duration: String { seconds == 0 ? "0m" : TimeLogic.formatDurationShort(seconds) }
+    }
+
+    func readout(intervals: [ActiveInterval], dayTotal: Int, weekLongest: Int, peakHour: Bool) -> Readout {
+        let interval = Self.interval(in: intervals, hour: hour)
+        let seconds = interval?.durationSeconds ?? (hour == nil ? dayTotal : 0)
+        let peak = interval != nil && seconds > 0 && (seconds == weekLongest || (hour != nil && peakHour))
+        return Readout(interval: interval, seconds: seconds, isPeak: peak)
     }
 }
 
@@ -321,6 +373,8 @@ public enum PilaLiveStatusTone: String, Hashable, Sendable {
         }
     }
 
+    var breathes: Bool { self == .running || self == .waiting }
+
     fileprivate var isActive: Bool { self == .error || self == .waiting || self == .running }
 
     fileprivate static func tone(_ item: DelegationItem) -> Self {
@@ -345,13 +399,20 @@ public struct PilaLivePathInput: Equatable, Sendable {
     public let selectedRowKey: LiveRowKey?
     public let expandedParentKeys: Set<SessionKey>
     public let liveTPS: LiveTPSSnapshot
+    public let titlesByKey: [SessionKey: String]
+
+    func title(for group: LiveRootGroupProjection) -> String {
+        CoreKit.nonEmpty(titlesByKey[group.id]) ?? CoreKit.nonEmpty(group.session.title) ?? group.workspaceLabel
+    }
 
     public init(projection: LiveProjection, selectedRowKey: LiveRowKey? = nil,
-                expandedParentKeys: Set<SessionKey> = [], liveTPS: LiveTPSSnapshot = .idle) {
+                expandedParentKeys: Set<SessionKey> = [], liveTPS: LiveTPSSnapshot = .idle,
+                titlesByKey: [SessionKey: String] = [:]) {
         self.projection = projection
         self.selectedRowKey = selectedRowKey
         self.expandedParentKeys = expandedParentKeys
         self.liveTPS = liveTPS
+        self.titlesByKey = titlesByKey
     }
 }
 
@@ -400,13 +461,14 @@ public struct PilaLivePathLayout: Hashable, Sendable {
             case .root(let key):
                 guard let group = p.rootGroupByKey[key] else { return nil }
                 return Candidate(key: row, identity: .root(sessionKey: key),
-                                 title: CoreKit.nonEmpty(group.session.title) ?? group.workspaceLabel,
+                                 title: input.title(for: group),
                                  tone: .tone(group))
             case .delegation(let key):
                 guard let item = p.delegationByKey[key], let parent = p.parentKeyByRowKey[row] else { return nil }
                 let id = PilaLiveNodeIdentity.delegation(delegationKey: key, parentSessionKey: parent,
                                                          childSessionKey: item.childSessionKey)
-                return Candidate(key: row, identity: id, title: item.title ?? item.liveActivity ?? key.jobId,
+                let title = item.childSessionKey.flatMap { CoreKit.nonEmpty(input.titlesByKey[$0]) }
+                return Candidate(key: row, identity: id, title: title ?? item.title ?? item.liveActivity ?? key.jobId,
                                  tone: .tone(item))
             case .more: return nil
             }

@@ -4,6 +4,67 @@ import Testing
 
 @Suite("Pila micrographics")
 struct PilaPrimitivesTests {
+    @Test("Week inspection never reports an unrelated interval for an empty hour")
+    func weekInspection() {
+        let day = "2026-12-08"
+        let peak = ActiveInterval(startSec: 13 * 3600 + 59 * 60, endSec: 18 * 3600 + 40 * 60)
+        let morning = ActiveInterval(startSec: 12 * 3600, endSec: 13 * 3600 + 20 * 60)
+        func inspect(_ hour: Int?) -> PilaTimeSelection.Readout {
+            PilaTimeSelection(dayKey: day, hour: hour).readout(intervals: [morning, peak], dayTotal: 21660,
+                weekLongest: peak.durationSeconds, peakHour: false)
+        }
+        for hour in [0, 11, 19, 23] {
+            let empty = inspect(hour)
+            #expect(empty.interval == nil)
+            #expect(empty.seconds == 0 && empty.duration == "0m")
+            #expect(!empty.isPeak)
+        }
+        #expect(inspect(13).interval == morning)
+        #expect(inspect(14).interval == peak)
+        #expect(inspect(nil).interval == peak && inspect(nil).isPeak)
+        let dayOnly = PilaTimeSelection(dayKey: day)
+        #expect(dayOnly.readout(intervals: [], dayTotal: 120, weekLongest: 0, peakHour: false).seconds == 120)
+        #expect(PilaTimeSelection(dayKey: day, hour: 1).readout(intervals: [], dayTotal: 120,
+            weekLongest: 0, peakHour: true).seconds == 0)
+    }
+
+    @Test("Month and year selection keeps a non-peak day until the week changes")
+    func weekForwarding() throws {
+        let monday = try #require(TimeLogic.date(fromDayKey: "2026-12-07"))
+        let week = TimeLogic.weekDayKeys(monday: monday)
+        let year = PilaYearHalftoneField.build(year: 2026, secondsByDay: [week[0]: 60, week[1]: 600], todayKey: week[6])
+        let cell = try #require(year.cells.first { $0.dayKey == week[0] })
+        let fromYear = try #require(year.hitTest(col: cell.col, row: cell.row))
+        let weeks = TimeLogic.weeksOfMonth(year: 2026, month: 12)
+        for key in ["2026-12-07", fromYear] {
+            let selection = PilaTimeSelection(dayKey: key)
+            let target = try #require(selection.weekIndex(in: weeks))
+            let destination = TimeLogic.weekDayKeys(monday: weeks[target])
+            #expect(destination == week)
+            #expect(selection.inWeek(destination)?.dayKey == "2026-12-07")
+            #expect(selection.inWeek(week)?.hour == nil)
+            #expect(selection.inWeek(TimeLogic.weekDayKeys(monday: weeks[target + 1])) == nil)
+        }
+    }
+
+    @Test("Year barcode caps visual width and preserves the full hit area")
+    func yearBarcode() {
+        let slots = (1...12).map { PilaCalendarBarInput(dayKey: AppDate.formatDayKey(year: 2026, month: $0, day: 1),
+                                                       dayOfMonth: $0, value: Double($0)) }
+        let bars = PilaBarcodeLayout.build(slots: slots, availableWidth: 368)
+        var edge = 0.0
+        for bar in bars {
+            #expect(bar.width > 0 && bar.width <= 14)
+            #expect(abs(bar.x + bar.width / 2 - (bar.hitMinX + bar.hitMaxX) / 2) < 1e-8)
+            #expect(bar.hitMinX == edge)
+            #expect(PilaBarcodeLayout.hitTest(x: edge, bars: bars) == bar)
+            #expect(PilaBarcodeLayout.hitTest(x: bar.hitMaxX.nextDown, bars: bars) == bar)
+            edge = bar.hitMaxX
+        }
+        #expect(edge == 368)
+    }
+
+
     @Test("Independent, centered dot bands clear paper on both axes")
     func ticket() throws {
         for axis in [PilaSeamAxis.horizontalSeam, .verticalSeam] {
@@ -172,7 +233,7 @@ struct PilaPrimitivesTests {
             let resolution = DelegationResolution(sessions: sessions, delegationsByParent: [parent: [child]])
             let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [roots[5].sessionKey],
                                                   filter: .all, activeSources: sources, visualMode: .pila)
-            return .build(input: .init(projection: projection, selectedRowKey: selection))
+            return .build(input: .init(projection: projection, selectedRowKey: selection, titlesByKey: [parent: "Snapshot title"]))
         }
         let layout = path(roots)
         #expect(layout == path(roots.reversed()))
@@ -180,6 +241,8 @@ struct PilaPrimitivesTests {
         #expect(layout.visibleNodes.map(\.statusTone) == [.error, .waiting, .running, .running, .running])
         #expect(layout.visibleNodes.map(\.indexLabel) == ["01", "02", "03", "04", "05"])
         #expect(layout.visibleNodes[2].rowKey == .root(parent))
+        #expect(layout.visibleNodes[2].title == "Snapshot title")
+        #expect(layout.visibleNodes[3].title == "same")
         #expect(layout.visibleNodes[3].rowKey == .root(roots[1].sessionKey))
         #expect(layout.primaryAccentTone == .error)
         let relay = path(roots, sources: [.codex])

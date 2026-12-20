@@ -1565,6 +1565,7 @@ public struct PlanSourceSummary: Identifiable, Equatable, Sendable {
 
 public enum PilaPlanConstants {
     public static let maxCollapsedWindows = 6
+    public static let maxExpandedWindowsBeforeScrolling = 8
 }
 
 public struct PlanDetailLayoutBucket: Hashable, Equatable, Sendable {
@@ -2193,8 +2194,7 @@ public enum PlanSummaryBuilder {
         if visualMode == .pila, summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows {
             extras |= 1 << 5
             if isOverflowExpanded { extras |= 1 << 6 }
-            // Distinguish overflow counts in a bounded five-bit bucket. The viewport
-            // itself stays at six rows even when the inner list is expanded.
+            // Keep overflow counts bounded even when the expanded list scrolls.
             extras |= min(31, summary.activeWindows.count - PilaPlanConstants.maxCollapsedWindows) << 7
         }
 

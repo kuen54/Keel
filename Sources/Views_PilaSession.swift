@@ -26,7 +26,7 @@ struct PilaLiveDeckView: View {
     var body: some View {
         let projection = input.projection
         let empty = projection.filteredLiveCount == 0 || projection.orderedRowKeys.isEmpty
-        VStack(spacing: 8) {
+        VStack(spacing: PilaLiveGeometry.spacing) {
             filterBar
             if empty {
                 let hint = projection.filteredLiveCount == 0
@@ -46,7 +46,7 @@ struct PilaLiveDeckView: View {
             }
             monoText(loc(!empty && projection.hasAnyDelegation ? "navKeyHintLive" : "navKeyHint"),
                      8, color: theme.pila.readableMetaInk)
-                .padding(.vertical, 4)
+                .frame(height: PilaLiveGeometry.hintHeight)
         }
         .padding(.horizontal, 12)
         .frame(width: 420)
@@ -74,7 +74,7 @@ struct PilaLiveDeckView: View {
             .background(theme.pila.cardCool, in: Capsule())
             .fixedSize()
         }
-        .frame(height: 26)
+        .frame(height: PilaLiveGeometry.metrics.filterStripPt - PilaLiveGeometry.spacing)
     }
 
     private func filter(_ kind: SessionStatusFilter, _ key: String, _ count: Int) -> some View {
@@ -99,9 +99,9 @@ struct PilaLiveDeckView: View {
                      color: theme.pila.readableMetaInk, tabular: true).fixedSize()
         }
         .padding(.horizontal, 4)
-        .frame(height: 18)
+        .frame(height: PilaLiveGeometry.metrics.sectionHeaderPt)
 
-        return VStack(spacing: 8) {
+        return VStack(spacing: PilaLiveGeometry.spacing) {
             if !isStaticRender, let cwd { header.help(cwd) } else { header }
             ForEach(groups) { group in
                 PilaSendingCard(input: input, group: group, attention: cwd == nil)
@@ -109,7 +109,7 @@ struct PilaLiveDeckView: View {
             ForEach(relays) { row in
                 PilaCard(tone: .warm) {
                     PilaRelayRow(input: input, item: row.item, viaSource: row.viaSource)
-                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .padding(.horizontal, 14).padding(.vertical, PilaLiveGeometry.relayInset)
                 }
             }
         }
@@ -242,7 +242,7 @@ private struct PilaReplayControl: View {
 
 // MARK: - Path
 
-private extension PilaLiveStatusTone {
+extension PilaLiveStatusTone {
     func glow(_ colors: PilaSurfaceTokens) -> Color {
         switch self {
         case .error: return colors.glowRose
@@ -253,9 +253,7 @@ private extension PilaLiveStatusTone {
         }
     }
 
-    var breathes: Bool { self == .running || self == .waiting }
-
-    var abbreviation: String {
+    fileprivate var abbreviation: String {
         switch self {
         case .error: return "ERR"
         case .waiting: return "WAIT"
@@ -316,7 +314,7 @@ private struct PilaPathTicket: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 11)
         }
-        .frame(height: 172)
+        .frame(height: PilaLiveGeometry.metrics.topDeckPt)
     }
 
     private func readout(_ tps: LiveTPSSnapshot) -> String {
@@ -346,16 +344,16 @@ private struct PilaPathTicket: View {
     }
 
     private func handlePathNodeTap(_ node: PilaLivePathNode) {
-        input.actions.onSelectRow(node.rowKey)
         switch node.identity {
         case .root(let key):
+            input.actions.onSelectRow(node.rowKey)
             input.actions.onActivateRoot(key)
-        case .delegation(let key, _, _):
+        case .delegation(let key, let parent, _):
             // Exited delegations can still be inspected and activated without a live child session.
-            if input.expandedDetailKey == key, let item = input.projection.delegationByKey[key] {
+            if node.isSelected, input.expandedDetailKey == key, let item = input.projection.delegationByKey[key] {
                 input.actions.onActivateDelegation(input.makeFingerprint(for: item))
             } else {
-                input.actions.onToggleDetail(key)
+                input.actions.onRevealDelegation(key, parent)
             }
         }
     }
@@ -376,45 +374,47 @@ private struct PilaSendingCard: View {
     private var own: OriginalParentState { group.originalParentState }
     private var context: SessionContextSnapshot? { input.snapshot.contextSnapshotsByKey[sk] }
     private var hasChildren: Bool { !group.visibleChildren.isEmpty || group.hiddenOrdinaryCount > 0 }
-    private var hasTags: Bool {
-        surfaceCode != nil || session.swarmWorkerCount > 0 || context != nil ||
-            group.canCollapseMore || group.orphanDelegation != nil
-    }
+    private var hasTags: Bool { PilaLiveGeometry.hasTags(group, hasContext: context != nil) }
 
     var body: some View {
         let orphan = input.expandedOrphanKey == sk ? group.orphanDelegation : nil
         if hasChildren || orphan != nil {
             let metrics = PilaBridgeTicketMetrics(axis: .horizontalSeam)
-            let children = group.visibleChildren.map { PilaRelayRow(input: input, item: $0) }
-            let detail = orphan.map { PilaContactDetails(input: input, item: $0, rowKey: rowKey) }
-            // The seam is centered in the gap. Budget the full two-line title, subtitle, and tag row.
-            let parentHeight: CGFloat = 24 + 58 + (hasTags ? 28 : 0)
-            let secondaryHeight: CGFloat = 16 + (detail?.height ?? 0)
-                + children.reduce(CGFloat.zero) { $0 + $1.height }
-                + (group.hiddenOrdinaryCount > 0 ? 32 : 0)
-            let totalHeight = parentHeight + metrics.seamGap + secondaryHeight
-            let splitFraction = (parentHeight + metrics.seamGap / 2) / totalHeight
-            PilaSplitTicketCard(metrics: metrics, splitFraction: splitFraction, tone: .warm) {
+            let secondaryHeight = PilaLiveGeometry.secondaryHeight(group, orphan: orphan,
+                expandedDetailKey: input.expandedDetailKey, codexAvailable: input.codexAvailable)
+            // Let SwiftUI measure the parent the same way as a single card, including wrapped titles.
+            VStack(spacing: metrics.seamGap) {
                 parent
-            } secondary: {
                 VStack(spacing: 0) {
-                    if let detail { detail }
-                    ForEach(children, id: \.item.key) { child in child }
+                    if let orphan { PilaContactDetails(input: input, item: orphan, rowKey: rowKey) }
+                    ForEach(group.visibleChildren, id: \.key) { child in
+                        PilaRelayRow(input: input, item: child)
+                    }
                     if group.hiddenOrdinaryCount > 0 { more }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 8)
+                .padding(.horizontal, 14).padding(.vertical, PilaLiveGeometry.secondaryInset)
+                .frame(height: secondaryHeight)
             }
-            .frame(height: totalHeight)
+            .background {
+                GeometryReader { proxy in
+                    let height = max(1, proxy.size.height)
+                    let split = height - secondaryHeight - metrics.seamGap / 2
+                    PilaSplitTicketCard(metrics: metrics, splitFraction: split / height, tone: .warm) {
+                        Color.clear
+                    } secondary: {
+                        Color.clear
+                    }
+                }
+                .allowsHitTesting(false)
+            }
         } else {
             PilaCard(tone: .warm) { parent }
         }
     }
 
     private var title: String {
-        if let title = input.snapshot.titlesByKey[sk], !title.isEmpty { return title }
-        if let title = session.title, !title.isEmpty { return title }
-        let base = SessionLogic.basename(session.cwd)
-        return base.isEmpty ? loc("sessionUntitled") : base
+        let title = input.pathInput.title(for: group)
+        return title.isEmpty ? loc("sessionUntitled") : title
     }
 
     private var subtitle: String {
@@ -473,7 +473,7 @@ private struct PilaSendingCard: View {
             input.actions.onSelectRow(rowKey)
             input.actions.onActivateRoot(sk)
         }
-        return VStack(spacing: 4) {
+        return VStack(spacing: PilaLiveGeometry.tagSpacing) {
             HStack(spacing: 6) {
                 HStack(spacing: 10) {
                     if let tone = matrixTone {
@@ -500,6 +500,8 @@ private struct PilaSendingCard: View {
                             if attention, !group.workspaceLabel.isEmpty {
                                 monoText(group.workspaceLabel, 8.5, color: theme.pila.readableMetaInk)
                                     .truncationMode(.middle).frame(maxWidth: 78, alignment: .leading)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                monoText("·", 8.5, color: theme.pila.readableMetaInk)
                             }
                             Text(subtitle).font(.system(size: 10)).foregroundStyle(theme.pila.inkSecondary)
                                 .truncationMode(.tail)
@@ -507,7 +509,7 @@ private struct PilaSendingCard: View {
                         .lineLimit(1)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: PilaLiveGeometry.contentHeight, alignment: .leading)
                 .modifier(tap)
                 PilaReplayControl(input: input, rowKey: rowKey, item: group.orphanDelegation)
             }
@@ -522,7 +524,7 @@ private struct PilaSendingCard: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .frame(height: 24)
+                    .frame(height: PilaLiveGeometry.tagHeight)
                     .modifier(tap)
                     if context?.needsCompactHint == true {
                         PilaCopyPill(input: input, rowKey: rowKey, action: .compact) {
@@ -546,7 +548,7 @@ private struct PilaSendingCard: View {
         }
         .padding(5)
         .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: input.expandedOrphanKey == sk))
-        .padding(.horizontal, 9).padding(.vertical, 7)
+        .padding(.horizontal, 9).padding(.vertical, PilaLiveGeometry.parentInset - 5)
         .id(rowKey)
     }
 
@@ -554,7 +556,7 @@ private struct PilaSendingCard: View {
         let key = LiveRowKey.more(parentKey: sk)
         let label = String(format: loc("delegationMoreExpandFmt"), group.hiddenOrdinaryCount)
         return monoText("⌄  \(label)", 8.5, weight: .medium, color: theme.pila.inkPrimary)
-            .frame(maxWidth: .infinity, minHeight: 32)
+            .frame(maxWidth: .infinity, minHeight: PilaLiveGeometry.metrics.moreRowPt)
             .background(PilaRowHighlight(input: input, rowKey: key))
             .modifier(PilaLiveTap(label: label, selected: input.pathInput.selectedRowKey == key, highlightsRow: true,
                                   onHover: { input.actions.onHoverRow($0 ? key : nil) }) {
@@ -578,20 +580,6 @@ private extension DelegationItem {
         if state == .done { return (loc("badgeDone"), nil) }
         return (loc("delegationStateRunning"), nil)
     }
-
-    var pilaCopyActions: [LiveCopyAction] {
-        var actions = [LiveCopyAction]()
-        if watchCommand != nil { actions.append(.watch) }
-        if steerCommand != nil { actions.append(.steer) }
-        switch actionCapability {
-        case .copyTakeover: actions.append(.takeover)
-        case .copyResume: actions.append(.resume)
-        case .copyHandoffOnly: actions.append(.handoffOnly)
-        case .awaitingThread where handoffOnlyCommand != nil: actions.append(.handoffOnly)
-        default: break
-        }
-        return actions
-    }
 }
 
 private struct PilaRelayRow: View {
@@ -606,8 +594,7 @@ private struct PilaRelayRow: View {
     private var detail: PilaContactDetails? {
         expanded ? PilaContactDetails(input: input, item: item, rowKey: rowKey) : nil
     }
-    private var rowHeight: CGFloat { item.round >= 100 ? 58 : 46 }
-    var height: CGFloat { rowHeight + (detail?.height ?? 0) }
+    private var rowHeight: CGFloat { PilaLiveGeometry.childHeight(item) }
 
     private var summary: String {
         if item.urgency == .error, let error = item.errorSummary { return error }
@@ -664,9 +651,9 @@ private struct PilaRelayRow: View {
             .frame(height: rowHeight - 4)
             .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: expanded))
             .frame(height: rowHeight)
-            .id(rowKey)
             if let detail { detail }
         }
+        .id(rowKey)
     }
 }
 
@@ -781,7 +768,7 @@ private struct PilaContactDetails: View {
     @Environment(\.agyTheme) private var theme
     @State private var previewAction: LiveCopyAction?
 
-    private var model: String { [item.model, item.effort].compactMap { $0 }.joined(separator: " · ") }
+    private var model: String { item.pilaModelLabel }
     private var canOpenCodex: Bool { input.codexAvailable && item.codexThreadURL != nil }
     private var copyActions: [LiveCopyAction] { item.pilaCopyActions }
     private var defaultCommand: String? {
@@ -791,18 +778,8 @@ private struct PilaContactDetails: View {
         return item.actionCapability.copyableCommand ?? item.handoffOnlyCommand ?? item.watchCommand
     }
 
-    private var separateCopyRow: Bool {
-        let navigationCount = 1 + (canOpenCodex ? 1 : 0) + (item.parentSessionKey == nil ? 0 : 1)
-        return navigationCount + copyActions.count > 4
-    }
-
-    // Shared with the owning ticket. Optional rows reserve space only when their data exists.
-    var height: CGFloat {
-        let fieldCount = 2 + (model.isEmpty ? 0 : 1) + (item.workDir == nil ? 0 : 1)
-        let commandHeight: CGFloat = defaultCommand == nil ? 0 : 28
-        let controlsHeight: CGFloat = separateCopyRow ? 52 : 24
-        return 32 + CGFloat(fieldCount) * 17 + commandHeight + 8 + controlsHeight + 6
-    }
+    private var separateCopyRow: Bool { item.pilaSeparateCopyRow(codexAvailable: input.codexAvailable) }
+    private var height: CGFloat { item.pilaDetailHeight(codexAvailable: input.codexAvailable) }
 
     var body: some View {
         let command = previewAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) } ?? defaultCommand

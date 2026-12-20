@@ -150,11 +150,13 @@ struct SubscriptionView: View {
         case .pila:
             PilaPlanSourceCard(input: PilaPlanSourceInput(
                 source: source, now: now, phase: phase, summary: summary,
+                isOverflowExpanded: store.expandedPlanSources.contains(source),
                 isAlternateCoolCard: !index.isMultiple(of: 2),
                 isAuthDisclosureExpanded: store.isPlanAuthDisclosureExpanded,
                 compact: compact, topologyDriver: topologyDriver,
                 actions: PilaPlanSourceActions(
                     onRetry: { store.refreshQuota(for: source, force: true) },
+                    onToggleOverflow: { store.togglePlanOverflow(for: source) },
                     onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() }
                 )
             ))
