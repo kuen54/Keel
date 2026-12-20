@@ -45,7 +45,7 @@ struct TelemetryStepper: View {
     }
 }
 
-private struct PilaChromeTabBar: View {
+struct PilaChromeTabBar: View {
     let items: [DisplayTab]
     @Binding var selection: DisplayTab
     @SessionChrome var sessionStore: SessionStore
@@ -148,7 +148,6 @@ struct PanelHeightKey: Hashable, Sendable {
             usesLargeTypeForChildren: usesLargeTypeForChildren,
             activeSources: activeSources,
             visualMode: visualMode,
-            contextKeys: visualMode == .pila ? Set(snapshot.contextSnapshotsByKey.keys) : [],
             pilaContentBudget: pilaContentBudget
         ).layoutSignature
     }

@@ -553,7 +553,7 @@ struct PilaFoundationTests {
         #expect(idleCurve("claude/all").isEmpty)
     }
 
-    @Test func pilaLiveBudgetFollowsVisibleTopology() {
+    @Test func pilaLiveBudgetIsIndependentOfVisibleTopology() {
         let solo = SessionInfo(pid: 1, sessionId: "solo", cwd: "/work", status: .busy)
         let swarm = SessionInfo(pid: 2, sessionId: "swarm", cwd: "/work", status: .idle, swarmWorkerCount: 2)
         func signature(_ filter: SessionStatusFilter) -> LiveLayoutSignature {
@@ -564,9 +564,10 @@ struct PilaFoundationTests {
         #expect(!all.hasAnyDelegation && all.hasPilaTopology)
         #expect(!running.hasPilaTopology)
         #expect(all.viewportHeightBucket == 0)
-        #expect(running.viewportHeightBucket == 1)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 152)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 120)
+        #expect(running.viewportHeightBucket == all.viewportHeightBucket)
+        #expect(running.pilaListHeightPt == 130)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 178)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 178)
     }
 
     @Test func topology() throws {

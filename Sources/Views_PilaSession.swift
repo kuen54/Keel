@@ -132,7 +132,7 @@ struct PilaLiveRenderedView: View, Equatable {
             }
             .padding(.horizontal, 13)
         }
-        .frame(height: 144)
+        .frame(height: PilaLiveGeometry.metrics.topDeckPt)
         .environment(\.layoutDirection, .leftToRight)
     }
 
@@ -602,7 +602,8 @@ private struct PilaSendingCard: View {
                             more.modifier(PilaBranchRail(continues: false))
                         }
                     }
-                    .padding(.leading, 20).padding(.trailing, 14).padding(.bottom, 6)
+                    .padding(.leading, 20).padding(.trailing, 14)
+                    .padding(.bottom, PilaLiveGeometry.branchBottomInset)
                 }
             }
             .environment(\.layoutDirection, .leftToRight)
@@ -731,7 +732,7 @@ private struct PilaSendingCard: View {
         .padding(5)
         .background(PilaRowHighlight(input: input, rowKey: rowKey, expanded: input.snapshot.expandedOrphanKey == sk))
         .padding(.horizontal, 9)
-        .frame(height: 62)
+        .frame(height: PilaLiveGeometry.metrics.parentRowPt)
         .id(rowKey)
     }
 

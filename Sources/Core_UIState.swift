@@ -132,7 +132,7 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
     }
 
     public static func bucketForAvailableListHeight(_ heightPt: Double?) -> Int {
-        guard let h = heightPt, h.isFinite, h > 0 else { return 2 }
+        guard let h = heightPt, h.isFinite, h >= 0 else { return 2 }
         if h < 360.0 { return 0 }
         if h < 520.0 { return 1 }
         return 2
@@ -270,8 +270,8 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
                         sectionHeaderPt: 34, parentRowPt: 42, compactChildRowPt: 32,
                         tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
         case .pila:
-            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: PilaLiveGeometry.topologyTopDeckPt, sectionHeaderPt: 18,
-                        parentRowPt: PilaLiveGeometry.contentHeight + 2 * PilaLiveGeometry.parentInset,
+            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: 144,
+                        sectionHeaderPt: 18, parentRowPt: 62,
                         compactChildRowPt: 34, tallChildRowPt: 38, moreRowPt: 28, detailDrawerPt: 96)
         }
     }
@@ -279,20 +279,15 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
 
 /// The strip includes its top inset. In the deck one gap separates the strip
 /// from the overview, and one precedes each section, card and navigation hint.
-/// Child rows share a single padded lower pane, including any open detail.
+/// The vertical seam does not change the overview height. Children and
+/// expanded details share the parent's card with one bottom inset.
 enum PilaLiveGeometry {
     static let metrics = LiveLayoutHeightMetrics.forVisualMode(.pila)
     static let spacing = 8.0, hintHeight = 18.0
-    static let contentHeight = 34.0, parentInset = 10.0
-    static func parentHeight(hasTags: Bool) -> Double {
-        metrics.parentRowPt + (hasTags ? 4 : 0)
-    }
-    static let secondaryInset = 8.0, relayInset = 6.0
+    static let branchBottomInset = 6.0, relayInset = 6.0
 
-    static let compactTopDeckPt = 86.0, topologyTopDeckPt = 118.0
-
-    static func topDeckHeight(hasTopology: Bool) -> Double {
-        hasTopology ? topologyTopDeckPt : compactTopDeckPt
+    static func topDeckHeight(hasTopology _: Bool) -> Double {
+        metrics.topDeckPt
     }
 
     static func chromeHeight(hasTopology: Bool) -> Double {
@@ -300,22 +295,16 @@ enum PilaLiveGeometry {
     }
 
     static func listHeight(budget: Double, hasTopology: Bool) -> Double {
-        max(120, budget - chromeHeight(hasTopology: hasTopology))
-    }
-
-    static func hasTags(_ group: LiveRootGroupProjection, hasContext: Bool) -> Bool {
-        let s = group.session
-        return SessionSurfaceBadge.from(entrypoint: s.entrypoint, surface: s.surface) != nil ||
-            s.swarmWorkerCount > 0 || hasContext || group.canCollapseMore || group.orphanDelegation != nil
+        max(0, budget - chromeHeight(hasTopology: hasTopology))
     }
 
     static func childHeight(_ item: DelegationItem) -> Double {
         item.round >= 100 ? metrics.tallChildRowPt : metrics.compactChildRowPt
     }
 
-    static func secondaryHeight(_ group: LiveRootGroupProjection, orphan: DelegationItem?,
-                                expandedDetailKey: DelegationKey?, codexAvailable: Bool) -> Double {
-        var height = 2 * secondaryInset
+    static func branchHeight(_ group: LiveRootGroupProjection, orphan: DelegationItem?,
+                             expandedDetailKey: DelegationKey?, codexAvailable: Bool) -> Double {
+        var height = branchBottomInset
         if let orphan { height += orphan.pilaDetailHeight(codexAvailable: codexAvailable) }
         for child in group.visibleChildren {
             height += childHeight(child)
@@ -455,7 +444,7 @@ public struct LiveProjection: Equatable, Sendable {
         usesLargeTypeForChildren: Bool = false,
         activeSources: Set<AgentSource> = Set(AgentSource.allCases),
         visualMode: TelemetryVisualMode = .instrument,
-        contextKeys: Set<SessionKey> = [],
+        contextKeys _: Set<SessionKey> = [], // Kept for callers. Metadata fits within the fixed root row.
         codexAvailable: Bool = false,
         pilaContentBudget: Double? = nil
     ) -> LiveProjection {
@@ -718,11 +707,10 @@ public struct LiveProjection: Equatable, Sendable {
             let gap = PilaLiveGeometry.spacing
             var height = Double(sectionCount) * (metrics.sectionHeaderPt + gap) + 2 * gap + PilaLiveGeometry.hintHeight
             for group in rootGroupByKey.values {
-                let tagged = PilaLiveGeometry.hasTags(group, hasContext: contextKeys.contains(group.id))
-                height += gap + PilaLiveGeometry.parentHeight(hasTags: tagged)
+                height += gap + metrics.parentRowPt
                 let orphan = expandedOrphanKey == group.id ? group.orphanDelegation : nil
                 if !group.visibleChildren.isEmpty || group.hiddenOrdinaryCount > 0 || orphan != nil {
-                    height += PilaBridgeTicketMetrics().seamGap + PilaLiveGeometry.secondaryHeight(
+                    height += PilaLiveGeometry.branchHeight(
                         group, orphan: orphan, expandedDetailKey: expandedDetailKey, codexAvailable: codexAvailable)
                 }
             }
@@ -748,8 +736,12 @@ public struct LiveProjection: Equatable, Sendable {
         let listHeight = visualMode == .pila ? pilaContentBudget.map {
             PilaLiveGeometry.listHeight(budget: $0, hasTopology: hasTopology)
         } ?? availableListHeightPt : availableListHeightPt
-        let available = listHeight.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-        let overflowThreshold = max(visualMode == .pila ? 120 : 160, available ?? Double(overflowEstimatedHeightPt))
+        // A short Pila viewport may fit less than a single 114pt pass-through row.
+        let available = listHeight.flatMap { height in
+            height.isFinite && (visualMode == .pila ? height >= 0 : height > 0) ? height : nil
+        }
+        let threshold = available ?? Double(overflowEstimatedHeightPt)
+        let overflowThreshold = visualMode == .pila ? threshold : max(160, threshold)
         let signature = LiveLayoutSignature(
             filter: filter,
             isEmpty: orderedRowKeys.isEmpty,
@@ -763,7 +755,7 @@ public struct LiveProjection: Equatable, Sendable {
             hasExpandedOrphanDetail: activeOrphanDetailVisible,
             hasExpandedMore: activeExpandedMore,
             isOverflow: estHeight >= overflowThreshold,
-            viewportHeightBucket: LiveLayoutSignature.bucketForAvailableListHeight(listHeight),
+            viewportHeightBucket: LiveLayoutSignature.bucketForAvailableListHeight(available),
             pilaListHeightPt: visualMode == .pila ? Int(estHeight) : 0,
             hasPilaTopology: hasTopology
         )

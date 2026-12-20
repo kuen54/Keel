@@ -705,19 +705,19 @@ struct DemoPopover: View {
                     monoText("KEEL", 10, weight: .semibold, color: theme.inkSecondary, tracking: 2.2)
                 }
             }
-            .frame(height: 20).padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
+            .frame(height: 20).padding(.horizontal, 14)
+            .padding(.top, store.visualMode == .pila ? 7 : 10)
+            .padding(.bottom, store.visualMode == .pila ? 7 : 8)
         }
     }
 
     private var panelBody: some View {
         VStack(spacing: 0) {
-            // Production tab strip resolves its style from the effective theme.
-            TelemetryTabBar(
-                items: visibleTabs,
-                selection: $store.selectedTab,
-                sessionStore: store.sessionStore,
-                loc: loc
-            )
+            if store.visualMode == .pila {
+                PilaChromeTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
+            } else {
+                TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
+            }
 
             // Live production SwiftUI content
             Group {
@@ -745,14 +745,18 @@ struct DemoPopover: View {
                         initialExpandedDetailKey: expandedDetail
                     )
                 case .subscription:
-                    SubscriptionView(store: store)
+                    if store.visualMode == .pila {
+                        PilaPlanDeckView(store: store)
+                    } else {
+                        SubscriptionView(store: store)
+                    }
                 }
             }
 
             UpdateBannerStrip(updateService: store.updateService)
 
             switch presentation.visualMode {
-            case .pila: Color.clear.frame(height: 6)
+            case .pila: Color.clear.frame(height: store.selectedTab == .subscription ? 0 : 6)
             case .classic, .instrument: HairlineRule(showCrosshairs: true)
             }
 
@@ -794,7 +798,7 @@ struct DemoPopover: View {
             }
             .frame(height: 22)
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.vertical, store.visualMode == .pila ? 4 : 7)
         }
     }
 
@@ -951,7 +955,13 @@ struct DemoNotch: View {
             .fixedSize()
             .padding(.bottom, 14)
             .background(shape.fill(.black))
-            .overlay(shape.stroke(.white.opacity(0.14), lineWidth: 1))
+            .overlay {
+                if store.visualMode == .pila {
+                    shape.stroke(PilaSurfaceTokens.notch.hairlineCool, lineWidth: 0.55)
+                } else {
+                    shape.stroke(.white.opacity(0.14), lineWidth: 1)
+                }
+            }
             .clipShape(shape)
             .overlay(alignment: .top) { camera }
     }
@@ -1028,7 +1038,9 @@ private func focusedReplay(progress: Double, single: Bool) -> ReplayStoreState {
 @MainActor
 private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer) throws {
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    let budget = notch ? PanelHeightBudget.notchMaxWindowHeight : PanelHeightBudget.menuBarMaxPanelHeight
+    // Pila exports must fit the menu bar cap even in the taller notch window.
+    let budget = min(PanelHeightBudget.menuBarMaxPanelHeight, PanelHeightBudget.notchMaxWindowHeight)
+    let contentBudget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: notch, notchClosedHeight: 32)
     var overflow = false
     func fixture(_ tab: DisplayTab, _ range: TimeRange = .week, fiveWorkspaces: Bool = false) -> UsageStore {
         makeStore(tab: tab, range: range, notch: notch, preset: .google, visualMode: .pila,
@@ -1051,7 +1063,7 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
             let projection = LiveProjection.build(
                 resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
                 filter: filter, expandedDetailKey: detail, activeSources: store.dataSources.activeSources,
-                visualMode: .pila, contextKeys: Set(snapshot.contextSnapshotsByKey.keys))
+                visualMode: .pila, pilaContentBudget: contentBudget)
             precondition(projection.layoutSignature.hasExpandedDetail == (detail != nil))
             let signature = projection.layoutSignature
             let topology = PilaTopologyStripLayout.build(projection: projection, titlesByKey: snapshot.titlesByKey)
@@ -1061,6 +1073,8 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
             func measure(_ preview: LiveSessionSnapshot) -> CGFloat {
                 let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
                                           showSourceBadges: store.dataSources.hasMultipleSources,
+                                          availableListHeightPt: PilaLiveGeometry.listHeight(
+                                              budget: contentBudget, hasTopology: signature.hasPilaTopology),
                                           previewSnapshot: preview, initialFilter: filter, initialExpandedDetailKey: detail)
                     .environment(\.localizer, loc)
                     .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
@@ -1068,34 +1082,37 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
                     .environment(\.displayScale, 2)
                 let renderer = ImageRenderer(content: deck)
                 renderer.scale = 2
-                let height = renderer.nsImage!.size.height
+                let measured = renderer.nsImage!.size
+                precondition(measured.width == AGYTheme.panelWidth, "Live width mismatch for \(name)")
+                let height = measured.height
                 precondition(abs(height - estimate) <= 0.5, "Live height mismatch \(height) vs \(estimate)")
                 return height
             }
             let baseline = measure(snapshot)
             print("Live measured \(baseline)pt, estimated \(estimate)pt")
-            if detail == nil {
-                let roots = projection.orderedRowKeys.compactMap { row -> SessionKey? in
-                    if case .root(let key) = row { return key }
-                    return nil
-                }
-                let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
-                precondition(roots.count == (signature.hasPilaTopology ? 3 : 1))
-                precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
-                for keys in (signature.hasPilaTopology ? [[roots[0]], roots, children] : [roots]) {
-                    var titles = snapshot.titlesByKey
-                    for key in keys { titles[key] = String(repeating: "Long session title with multiple words ", count: 8) }
-                    let preview = LiveSessionSnapshot(
-                        revision: snapshot.revision, scannedAt: snapshot.scannedAt, resolution: snapshot.resolution,
-                        labels: snapshot.labels, targetsByKey: snapshot.targetsByKey, titlesByKey: titles,
-                        instructionsByKey: snapshot.instructionsByKey, contextSnapshotsByKey: snapshot.contextSnapshotsByKey,
-                        doneUnseenKeys: snapshot.doneUnseenKeys, enabledSources: snapshot.enabledSources,
-                        sourceAuthEpoch: snapshot.sourceAuthEpoch)
-                    let height = measure(preview)
-                    precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
-                }
-                print("Live long titles (\(roots.count) parents, \(children.count) relays): 0px drift @2x")
+            let roots = projection.orderedRowKeys.compactMap { row -> SessionKey? in
+                if case .root(let key) = row { return key }
+                return nil
             }
+            let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
+            precondition(roots.count == (signature.hasPilaTopology && detail == nil ? 3 : 1))
+            precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
+            var titleCases = [roots]
+            if roots.count > 1 { titleCases.append([roots[0]]) }
+            if !children.isEmpty { titleCases += [children, roots + children] }
+            for keys in titleCases {
+                var titles = snapshot.titlesByKey
+                for key in keys { titles[key] = String(repeating: "Long session title with multiple words ", count: 8) }
+                let preview = LiveSessionSnapshot(
+                    revision: snapshot.revision, scannedAt: snapshot.scannedAt, resolution: snapshot.resolution,
+                    labels: snapshot.labels, targetsByKey: snapshot.targetsByKey, titlesByKey: titles,
+                    instructionsByKey: snapshot.instructionsByKey, contextSnapshotsByKey: snapshot.contextSnapshotsByKey,
+                    doneUnseenKeys: snapshot.doneUnseenKeys, enabledSources: snapshot.enabledSources,
+                    sourceAuthEpoch: snapshot.sourceAuthEpoch)
+                let height = measure(preview)
+                precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
+            }
+            print("Live long titles (\(roots.count) parents, \(children.count) relays): 0px drift @2x")
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
@@ -1111,13 +1128,13 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     capture("session-compact", compact)
     let multi = fixture(.subscription)
     multi.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity, .codex]))
-    let sections = multi.activePlanLayoutBucket.sections
+    let sections = PanelHeightKey.make(store: multi).planBucket!.sections
     precondition(sections.count == 2 && sections.allSatisfy { $0.layout.dialRows == 1 })
     precondition(sections.first?.layout.vernierRows == 2)
     capture("plan", multi)
     let single = fixture(.subscription)
     single.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity]))
-    let bucket = single.activePlanLayoutBucket.sections.first!.layout
+    let bucket = PanelHeightKey.make(store: single).planBucket!.sections.first!.layout
     precondition(bucket.dialRows == 2 && bucket.vernierRows == 0)
     capture("plan-single-source", single)
 
