@@ -177,6 +177,24 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
     let isOverflowExpanded, isSingleSource: Bool
     let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
     let topologyDriver: ActiveTopologyDriver
+    let urgentFocusWindowId: String?
+
+    init(context: PilaRenderContext, source: AgentSource, phase: QuotaPhase<OAuthUsage>,
+         summary: PlanSourceSummary, isOverflowExpanded: Bool, isSingleSource: Bool,
+         isAlternateCoolCard: Bool, isAuthDisclosureExpanded: Bool, compact: Bool,
+         topologyDriver: ActiveTopologyDriver, urgentFocusWindowId: String? = nil) {
+        self.context = context
+        self.source = source
+        self.phase = phase
+        self.summary = summary
+        self.isOverflowExpanded = isOverflowExpanded
+        self.isSingleSource = isSingleSource
+        self.isAlternateCoolCard = isAlternateCoolCard
+        self.isAuthDisclosureExpanded = isAuthDisclosureExpanded
+        self.compact = compact
+        self.topologyDriver = topologyDriver
+        self.urgentFocusWindowId = urgentFocusWindowId
+    }
 }
 
 // Keep each router alive for the shell's lifetime. Resolve actions on dispatch
