@@ -347,6 +347,11 @@ struct PilaTimeSelection: Equatable, Sendable {
 // MARK: - Monday-first year grid
 
 public struct PilaYearHalftoneCell: Hashable, Sendable {
+    func dotRadius(maxRadius: Double) -> Double {
+        guard seconds > 0 else { return 0.6 }
+        return 1 + max(0, maxRadius - 1) * sqrt(normalizedIntensity)
+    }
+
     public let col, row: Int
     public let dayKey: String?
     public let isInYear: Bool
@@ -767,6 +772,64 @@ public struct PilaRingDot: Hashable, Sendable {
     public let xNorm, yNorm, fillFraction: Double
 }
 
+extension PlanSourceSummary {
+    // Pair the Claude 5h and Sonnet dials in the two-dial layout only. Both
+    // risk detection and the panel height bucket must use this same partition.
+    func pilaDisplayOrder(single: Bool) -> Self {
+        guard source == .claudeCode, !single || activeWindows.count > 4,
+              activeWindows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d]
+        else { return self }
+        var windows = activeWindows
+        windows.swapAt(1, 2)
+        return Self(source: source, status: status, isRefreshing: isRefreshing, isOfflineCached: isOfflineCached,
+                    notice: notice, planTier: planTier, updatedAt: updatedAt, logUpdatedAt: logUpdatedAt,
+                    isSampleTimestampFallback: isSampleTimestampFallback,
+                    activeWindows: windows, expiredWindows: expiredWindows)
+    }
+}
+
+extension PlanWindowSummary {
+    var pilaRemaining: Int { remainingPercent ?? (100 - usedPercent) }
+    var pilaCritical: Bool { pilaRemaining <= 5 || usedPercent >= 100 || alertLevel == .critical }
+}
+
+extension PilaPlanWindows {
+    // Preserve the usual ETA ranking, then surface a hidden critical pool
+    // even when the projector has no usable ETA for it.
+    var presentationRisk: PlanWindowSummary? {
+        let visibleBands = max(0, PilaPlanConstants.maxCollapsedWindows - primary.count)
+        return riskBanner ?? secondary.dropFirst(visibleBands).first(where: \.pilaCritical)
+    }
+}
+
+struct PilaPlanFocus: Equatable, Sendable {
+    private let candidates: [PlanWindowSummary]
+
+    init(_ summaries: [PlanSourceSummary], single: Bool) {
+        candidates = summaries.filter { $0.status == .ready }.flatMap {
+            PilaPlanWindows($0.pilaDisplayOrder(single: single), isSingleSource: single).primary
+        }
+    }
+
+    // The live readout uses now + ETA. Keep source and dial order on ties.
+    func winner(at now: Date) -> PlanWindowSummary? {
+        var earliest = Date.distantFuture
+        var winner: PlanWindowSummary?
+        for window in candidates {
+            if let depletion = window.pilaDepletion(updatedAt: nil, now: now), depletion.time < earliest {
+                earliest = depletion.time
+                winner = window
+            }
+        }
+        return winner
+    }
+}
+
+extension QuotaPaceSnapshot {
+    var pilaRingPoint: Point2D { PilaDotRingDialLayout.markerPoint(expectedRemainingFraction) }
+    func pilaTickX(width: Double) -> Double { 2 + max(0, width - 4) * expectedRemainingFraction }
+}
+
 public struct PilaDotRingDialLayout: Hashable, Sendable {
     public static let dotCount = 40
     public static let startAngleDeg = 130.0
@@ -1054,6 +1117,20 @@ public struct PilaBilateralApertureLayout: Hashable, Sendable {
         return (midY - half, midY + half)
     }
 
+    func innerBlades(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
+        -> (top: Double, bottom: Double, thickness: Double)? {
+        guard let inner = innerShutterBounds(for: slot, midY: midY, maxHalfHeight: maxHalfHeight) else { return nil }
+        let bounds = openingBounds(for: slot, midY: midY, maxHalfHeight: maxHalfHeight)
+        let half = min(midY - bounds.topY, bounds.bottomY - midY)
+        guard half > 0 else { return nil }
+        // Scale both the inset and blade on days smaller than a full stroke.
+        let inset = min(0.35, half * 0.2)
+        let thickness = min(1.3, max(0.85, half * 0.5), half * 0.6)
+        let top = min(midY - thickness, max(bounds.topY + inset, inner.upperY - thickness))
+        let bottom = max(midY, min(bounds.bottomY - inset - thickness, inner.lowerY))
+        return (top, bottom, thickness)
+    }
+
     public func innerShutterBounds(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
         -> (upperY: Double, lowerY: Double)? {
         guard hasFocusedOverlay, slot.focusedOpeningFraction > 0 else { return nil }
@@ -1161,6 +1238,11 @@ public struct PilaLiveMistDot: Hashable, Sendable {
     public let chromaticOpacity, rampMix, mintSpillOpacity: Double
 }
 
+extension LiveTPSSnapshot {
+    // Use one presentation for the Pila readout, wave and compact wing.
+    var pilaPresentation: Self { isStale ? .idle : self }
+}
+
 public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
     public let samples, slopes: [Double]
     public let currentTPS, peakSampleTPS, mintSpillRadiusPt: Double
@@ -1175,9 +1257,10 @@ public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
         func rate(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
         let samples = snapshot.sparkline.suffix(min(20, max(1, capacity))).map(rate)
         let peak = samples.max() ?? 0
-        let current = rate(snapshot.currentTPS)
+        let stale = snapshot.isStale || isStale
+        let current = stale ? 0 : rate(snapshot.currentTPS)
         // A single positive observation is a bead at the right edge with a constant crest.
-        let active = !isStale && snapshot.isWorking && !snapshot.isPrefillThinking && current > 0 && peak > 0
+        let active = snapshot.isWorking && !snapshot.isPrefillThinking && current > 0 && peak > 0
         let count = min(20, max(1, frontierSampleCount))
         let start = max(0, samples.count - count)
         let spill = min(16, max(12, mintSpillRadiusPt))
@@ -1420,6 +1503,12 @@ public struct PilaLiveOverviewLayout: Hashable, Sendable {
 // MARK: - Civil time grids
 
 public struct PilaDayTimelineSegment: Hashable, Sendable {
+    func tapeMark(width: Double) -> (start: Double, end: Double, isTick: Bool) {
+        let start = startFraction * width
+        let end = endFraction * width
+        return (start, end, end - start < 1.5)
+    }
+
     public let startMinute, endMinute, startFraction, endFraction: Double
     public let interval: ActiveInterval
 }

@@ -704,6 +704,7 @@ public struct LiveTPSSnapshot: Equatable, Sendable {
     public let currentTPS: Double, peakTPS: Double, perSessionTPS: [String: Double], sparkline: [Double]
     public let isWorking: Bool, shouldShowInNotch: Bool, shouldShowInMenuBar: Bool, activeSubagentCount: Int
     public let activeGeneratingCount: Int, thinkingSessionCount: Int
+    public let isStale: Bool
     public var isPrefillThinking: Bool {
         isWorking && !shouldShowInNotch && (thinkingSessionCount > 0 || (activeGeneratingCount > 0 && currentTPS < LiveTPSTracker.notchHideThreshold))
     }
@@ -715,8 +716,10 @@ public struct LiveTPSSnapshot: Equatable, Sendable {
     public init(
         currentTPS: Double, peakTPS: Double, perSessionTPS: [String: Double], sparkline: [Double],
         isWorking: Bool, shouldShowInNotch: Bool? = nil, shouldShowInMenuBar: Bool? = nil,
-        activeSubagentCount: Int = 0, activeGeneratingCount: Int = 0, thinkingSessionCount: Int = 0
+        activeSubagentCount: Int = 0, activeGeneratingCount: Int = 0, thinkingSessionCount: Int = 0,
+        isStale: Bool = false
     ) {
+        self.isStale = isStale
         self.currentTPS = currentTPS; self.peakTPS = peakTPS; self.perSessionTPS = perSessionTPS; self.sparkline = sparkline; self.isWorking = isWorking
         self.shouldShowInNotch = shouldShowInNotch ?? (isWorking && currentTPS >= LiveTPSTracker.notchShowThreshold)
         self.shouldShowInMenuBar = shouldShowInMenuBar ?? (isWorking && currentTPS >= LiveTPSTracker.menuBarShowThreshold)
@@ -803,6 +806,7 @@ public struct LiveTPSTracker: Equatable, Sendable {
         }
         let hasGen = !generatingBySession.isEmpty, hasHint = !modelHintBySession.isEmpty, finiteNow = now.isFinite, winSec = windowSeconds
         var perSession: [String: Double] = [:]; perSession.reserveCapacity(busySessionIds.count)
+        var hasFreshOutput = false
         var currentTPS = 0.0, activeGenerating = 0, thinkingSessions = 0
 
         for sid in busySessionIds {
@@ -813,7 +817,7 @@ public struct LiveTPSTracker: Equatable, Sendable {
             let tps = Self.updateSessionEntry(
                 state: &sessionStates[sid, default: SessionState()], sortedSamples: valid,
                 generatingStep: genStep, modelHint: hasHint ? modelHintBySession[sid] : nil,
-                now: now, finiteNow: finiteNow, windowSeconds: winSec
+                now: now, finiteNow: finiteNow, windowSeconds: winSec, hasFreshOutput: &hasFreshOutput
             )
             perSession[sid] = tps; currentTPS += tps
             if let gen = genStep, !Self.isGeneratingStepHung(gen, now: now) {
@@ -843,23 +847,25 @@ public struct LiveTPSTracker: Equatable, Sendable {
         return LiveTPSSnapshot(
             currentTPS: currentTPS, peakTPS: peakTPS, perSessionTPS: perSession, sparkline: sparkline,
             isWorking: true, shouldShowInNotch: isShowingInNotch, shouldShowInMenuBar: isShowingInMenuBar,
-            activeSubagentCount: activeSubs, activeGeneratingCount: activeGenerating, thinkingSessionCount: thinkingSessions
+            activeSubagentCount: activeSubs, activeGeneratingCount: activeGenerating, thinkingSessionCount: thinkingSessions,
+            isStale: activeGenerating == 0 && !hasFreshOutput
         )
     }
 
     private static func updateSessionEntry(
         state: inout SessionState, sortedSamples: [OutputTokenSample], generatingStep: LiveGeneratingStep?,
-        modelHint: String?, now: Double, finiteNow: Bool, windowSeconds: Double
+        modelHint: String?, now: Double, finiteNow: Bool, windowSeconds: Double, hasFreshOutput: inout Bool
     ) -> Double {
         let dt = (finiteNow && state.lastUpdateAt != nil) ? max(0.0, now - state.lastUpdateAt!) : 0.0
         let tps = computeSessionTPS(state: &state, sortedSamples: sortedSamples, generatingStep: generatingStep,
-                                    modelHint: modelHint, now: now, dtSinceLastUpdate: dt, windowSeconds: windowSeconds)
+                                    modelHint: modelHint, now: now, dtSinceLastUpdate: dt, windowSeconds: windowSeconds,
+                                    hasFreshOutput: &hasFreshOutput)
         state.lastTPS = tps; if finiteNow { state.lastUpdateAt = now }; return tps
     }
 
     private static func computeSessionTPS(
         state: inout SessionState, sortedSamples: [OutputTokenSample], generatingStep: LiveGeneratingStep?,
-        modelHint: String?, now: Double, dtSinceLastUpdate: Double, windowSeconds: Double
+        modelHint: String?, now: Double, dtSinceLastUpdate: Double, windowSeconds: Double, hasFreshOutput: inout Bool
     ) -> Double {
         let prevTPS = state.lastTPS, prevStep = state.lastSeenStep, windowStart = now - windowSeconds, windowEnd = now + Self.futureSkewAllowance
 
@@ -901,6 +907,9 @@ public struct LiveTPSTracker: Equatable, Sendable {
         for idx in 0..<sortedSamples.count {
             let s = sortedSamples[idx]
             if s.timestamp <= windowEnd {
+                // Use the same age and clock-skew limits as the rate calculation.
+                // Hung streams return above, before their old baseline is considered.
+                if now - s.timestamp <= Self.singleSampleDecayThreshold { hasFreshOutput = true }
                 recPrev = recLast; recLast = idx; recCnt &+= 1
                 if s.timestamp >= windowStart {
                     if inWinFirst < 0 { inWinFirst = idx }

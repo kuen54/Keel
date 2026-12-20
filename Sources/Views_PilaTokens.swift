@@ -199,8 +199,8 @@ private struct PilaTokensMatrixCard: View {
                             PilaModelFocusObserver(focus) { target in
                                 if let row = layout.rows.first(where: { $0.id == target?.rowId }) {
                                     RoundedRectangle(cornerRadius: 6).fill(theme.pila.cardElevated)
-                                        .frame(width: metrics.width, height: metrics.rowHeight)
-                                        .offset(y: metrics.row(row.index).minY)
+                                        .frame(width: metrics.width + 12, height: metrics.rowHeight)
+                                        .offset(x: -6, y: metrics.row(row.index).minY)
                                 }
                             }
                             if visible && !staticRender {
@@ -368,18 +368,21 @@ private struct PilaMatrixWash: View {
     var body: some View {
         let target = channel.target
         Canvas { context, _ in
+            context.translateBy(x: 6, y: 0)
             var wash = Path()
             let corner = CGSize(width: 5, height: 5)
             switch target {
-            case .row(let index): wash.addRoundedRect(in: metrics.row(index), cornerSize: corner)
+            case .row(let index): wash.addRoundedRect(in: metrics.row(index).insetBy(dx: -6, dy: 0), cornerSize: corner)
             case .column(let index): wash.addRoundedRect(in: metrics.column(index), cornerSize: corner)
             case .cell(let row, let col):
-                wash.addRoundedRect(in: metrics.row(row), cornerSize: corner)
+                wash.addRoundedRect(in: metrics.row(row).insetBy(dx: -6, dy: 0), cornerSize: corner)
                 wash.addRoundedRect(in: metrics.column(col), cornerSize: corner)
             case nil: return
             }
             context.fill(wash, with: .color(theme.pila.inkPrimary.opacity(theme.isDark ? 0.08 : 0.055)))
         }
+        .frame(width: metrics.width + 12)
+        .offset(x: -6)
     }
 }
 
@@ -602,7 +605,7 @@ private struct PilaTokenReferences: View, Equatable {
                     let x = column.centerX * scale
                     pen.mark(column.state, x: x, y: baseline)
                     if column.state != .future && cliffDayKeys.contains(column.dayKey) {
-                        let center = x + (column.isToday ? 3.5 : 0)
+                        let center = x + (column.isToday ? 2 : 0)
                         let rect = CGRect(x: center - 1.25, y: baseline + 2.75, width: 2.5, height: 4.5)
                         ctx.setFillColor(pen.ink(theme.pila.risoCliffNotch))
                         ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
@@ -612,7 +615,8 @@ private struct PilaTokenReferences: View, Equatable {
                 let labels = layout.columns.filter {
                     $0.isToday || $0.dayKey == layout.peakColumn?.dayKey || $0.dayOfMonth == 1 || $0.dayOfMonth == layout.columns.count
                 }
-                pen.labels(labels, scale: scale, todayY: baseline + 5)
+                let todayCliff = labels.contains { $0.isToday && $0.state != .future && cliffDayKeys.contains($0.dayKey) }
+                pen.labels(labels, scale: scale, todayY: baseline + 5, todayOffset: todayCliff ? -2 : 0)
             }
         }
     }

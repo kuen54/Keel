@@ -948,7 +948,7 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
                     .contentShape(Capsule())
                     .background {
                         if selected {
-                            Capsule().fill(theme.pila.canvas)
+                            Capsule().fill(theme.isDark ? theme.pila.cardElevated : theme.pila.canvas)
                                 .matchedGeometryEffect(id: "pila.segment.pill", in: ns)
                         }
                     }
@@ -965,7 +965,7 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
             }
         }
         .padding(2)
-        .background(tone.fill(theme.pila), in: Capsule())
+        .background(theme.isDark && tone == .elevated ? theme.pila.cardWarm : tone.fill(theme.pila), in: Capsule())
         .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: selection)
         .allowsHitTesting(!staticRender)
     }
@@ -983,7 +983,7 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
 }
 
 private struct PilaArtworkKey: Hashable {
-    enum Kind: Hashable { case ring, daily, matrix, throughput, timeline, barcode, calendar, live }
+    enum Kind: Hashable { case ring, band, daily, matrix, throughput, timeline, barcode, calendar, live }
     let kind: Kind
     let digest: UInt64
     let theme: AGYTheme.CacheKey
@@ -1008,12 +1008,14 @@ struct PilaDotRingDialView: View {
     var isUrgentFocus: Bool?
     var showsExpectedPaceRing: Bool
     var showsNumeral: Bool
+    let focusOverlayOnly: Bool
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
     init(layout: PilaDotRingDialLayout, resetCountdown: String? = nil,
          isCritical: Bool = false, warnsEarly: Bool = false, diameter: CGFloat = 144,
-         isUrgentFocus: Bool? = nil, showsExpectedPaceRing: Bool = true, showsNumeral: Bool = true) {
+         isUrgentFocus: Bool? = nil, showsExpectedPaceRing: Bool = true, showsNumeral: Bool = true,
+         focusOverlayOnly: Bool = false) {
         self.layout = layout
         self.resetCountdown = resetCountdown
         self.isCritical = isCritical
@@ -1022,6 +1024,7 @@ struct PilaDotRingDialView: View {
         self.isUrgentFocus = isUrgentFocus
         self.showsExpectedPaceRing = showsExpectedPaceRing
         self.showsNumeral = showsNumeral
+        self.focusOverlayOnly = focusOverlayOnly
     }
 
     var body: some View {
@@ -1029,7 +1032,8 @@ struct PilaDotRingDialView: View {
         let showUrgentGlow = isUrgentFocus ?? (isCritical || warnsEarly || layout.earlyDepletionSeconds != nil)
         let percent = Int((layout.remainingFraction * 100).rounded())
         let flags = (showUrgentGlow ? 1 : 0) | (showsExpectedPaceRing ? 2 : 0) | (showsNumeral ? 4 : 0)
-        let key = PilaArtworkKey(kind: .ring, digest: layout.geometryDigest, theme: theme.cacheKey, variant: flags)
+        let key = PilaArtworkKey(kind: .ring, digest: layout.geometryDigest, theme: theme.cacheKey,
+                                 variant: flags | (focusOverlayOnly ? 8 : 0))
         ZStack {
             CachedCGTelemetryArtwork(key: key, width: diameter, height: diameter) { context, size in
                 drawFace(in: context, diameter: size.width, colors: colors, urgent: showUrgentGlow)
@@ -1083,7 +1087,9 @@ struct PilaDotRingDialView: View {
             context.strokeEllipse(in: pilaCircle(d * point.x, d * point.y, 5.5 * scale))
         }
         let fog = ink(colors.ringTrackFog)
-        for dot in layout.dots {
+        // The live focus overlay restores only the three dots touched by the halo.
+        let dots = focusOverlayOnly ? layout.dots.dropFirst(max(0, end - 1)).prefix(3) : layout.dots[...]
+        for dot in dots {
             let filled = dot.fillFraction > 0
             if urgent && end >= 0 && abs(end - dot.index) == 1 {
                 context.setFillColor(ink(colors.urgentNeighborInk(filled: filled)))
@@ -1139,33 +1145,38 @@ struct PilaProportionalDotScale: View, Equatable {
     }
 }
 
-struct PilaCeramicDotBandView: View {
+struct PilaCeramicDotBandView: View, Equatable {
     let fraction: Double
-    var expectedFraction: Double?
     var dotCount = 40
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.fraction == rhs.fraction && lhs.dotCount == rhs.dotCount
+    }
     @Environment(\.agyTheme) private var theme
+
+    private var artworkKey: PilaArtworkKey {
+        var digest = PilaGeometryDigest()
+        digest.combine(fraction)
+        digest.combine(dotCount)
+        return PilaArtworkKey(kind: .band, digest: digest.value, theme: theme.cacheKey)
+    }
 
     var body: some View {
         let colors = theme.pila
-        Canvas { context, size in
-            guard dotCount > 0 else { return }
-            let span = max(0, size.width - 4)
-            let step = span / CGFloat(max(1, dotCount - 1))
-            let amount = min(1, max(0, fraction)) * Double(dotCount)
-            let end = Int(ceil(amount)) - 1
-            for i in 0..<dotCount {
-                let f = min(1, max(0, amount - Double(i)))
-                let x = dotCount == 1 ? size.width / 2 : 2 + CGFloat(i) * step
-                let color = f > 0 ? colors.ceramicInk(index: i, endIndex: end) : colors.ringBandTrack
-                let d = f > 0 ? 2.7 * sqrt(f) : 2.5
-                context.fill(Path(ellipseIn: pilaCircle(x, size.height / 2, d)), with: .color(color))
-            }
-            if let expectedFraction, expectedFraction.isFinite {
-                let x = 2 + span * min(1, max(0, expectedFraction))
-                var tick = Path()
-                tick.move(to: CGPoint(x: x, y: 0))
-                tick.addLine(to: CGPoint(x: x, y: size.height))
-                context.stroke(tick, with: .color(colors.inkSecondary), lineWidth: 0.9)
+        GeometryReader { proxy in
+            CachedCGTelemetryArtwork(key: artworkKey, width: proxy.size.width, height: 8) { context, size in
+                guard dotCount > 0 else { return }
+                let step = max(0, size.width - 4) / CGFloat(max(1, dotCount - 1))
+                let amount = min(1, max(0, fraction)) * Double(dotCount)
+                let end = Int(ceil(amount)) - 1
+                for i in 0..<dotCount {
+                    let f = min(1, max(0, amount - Double(i)))
+                    let x = dotCount == 1 ? size.width / 2 : 2 + CGFloat(i) * step
+                    let color = f > 0 ? colors.ceramicInk(index: i, endIndex: end) : colors.ringBandTrack
+                    let d = f > 0 ? 2.7 * sqrt(f) : 2.5
+                    context.setFillColor(resolveCGColor(color, isDark: colors.isDark))
+                    context.fillEllipse(in: pilaCircle(x, size.height / 2, d))
+                }
             }
         }
         .frame(height: 8)

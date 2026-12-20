@@ -119,8 +119,9 @@ private struct PilaNotchCeramicWave: View, Equatable {
                 let x = 2 + (size.width - 4) * fraction
                 let crest = wave.isActive ? wave.normalizedCrest(atNormalizedX: fraction) : 0.5
                 let y = 2 + (size.height - 4) * (1 - crest)
-                let radius: CGFloat = index == end ? 1.75 : 0.95
-                let ink = index == end ? colors.opticalMint : colors.ceramicInk(index: index, endIndex: end - 1)
+                let latest = wave.isActive && index == end
+                let radius: CGFloat = latest ? 1.75 : 0.95
+                let ink = latest ? colors.opticalMint : colors.ceramicInk(index: index, endIndex: end - 1)
                 let rect = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
                 context.fill(Path(ellipseIn: rect), with: .color(ink))
             }
@@ -145,7 +146,7 @@ struct CompactNotchView: View {
     private var rightPresentation: NotchCompactWingPresentation {
         NotchLiveTelemetryWingResolver.resolvePresentation(
             activePresentation: vm.activePresentation,
-            liveTPS: sessionStore.liveTPS
+            liveTPS: store.visualMode == .pila ? sessionStore.liveTPS.pilaPresentation : sessionStore.liveTPS
         )
     }
 

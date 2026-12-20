@@ -275,3 +275,132 @@ struct PilaV36MistTests {
         #expect(tip.mintSpillOpacity == 0.96)
     }
 }
+
+@Suite("Pila v3.6 · live telemetry and drawing boundaries")
+struct PilaV36BoundaryTests {
+    @Test func hungStreamDoesNotPresentDecayingRate() {
+        var tracker = LiveTPSTracker()
+        let gen = LiveGeneratingStep(stepIndex: 2, startedAt: 100, streamStartedAt: 100,
+                                     streamedBytes: 720, lastObservedActivityAt: 200)
+        let baseline = OutputTokenSample(stepIndex: 1, timestamp: 90, outputTokens: 800, durationSeconds: 10)
+        let current = tracker.update(busySessionIds: ["a"], samplesBySession: ["a": [baseline]],
+                                     generatingBySession: ["a": gen], now: 700)
+        #expect(!current.isStale && current.currentTPS == 80)
+        #expect(PilaLiveHalftoneMistLayout.build(snapshot: current).isActive)
+        let hung = tracker.update(busySessionIds: ["a"], samplesBySession: ["a": [baseline]],
+                                  generatingBySession: ["a": gen], now: 702)
+        #expect(hung.isWorking && hung.isStale && abs(hung.currentTPS - 70.4) < 1e-9)
+        let mist = PilaLiveHalftoneMistLayout.build(snapshot: hung)
+        #expect(mist.isFlat && mist.currentTPS == 0 && mist.frontierBeads.isEmpty)
+        #expect(hung.pilaPresentation == .idle)
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: hung.pilaPresentation) == .fallbackValue)
+        let fresh = OutputTokenSample(stepIndex: 1, timestamp: 704, outputTokens: 100, durationSeconds: 2)
+        let mixed = tracker.update(busySessionIds: ["a", "b"], samplesBySession: ["b": [fresh]],
+                                   generatingBySession: ["a": gen], now: 704)
+        #expect(!mixed.isStale && mixed.pilaPresentation.shouldShowInNotch)
+        let quiet = tracker.update(busySessionIds: ["b"], samplesBySession: ["b": [fresh]], now: 717)
+        #expect(quiet.isStale && quiet.currentTPS > 0 && quiet.pilaPresentation == .idle)
+        let resumed = tracker.update(busySessionIds: ["a", "b"], samplesBySession: [:],
+            generatingBySession: ["a": gen, "b": .init(stepIndex: 3, startedAt: 716, streamedBytes: 360)], now: 718)
+        #expect(!resumed.isStale && resumed.activeGeneratingCount == 1)
+    }
+
+    @Test func exactTapeEdges() {
+        let spans = [(0, 1), (2, 62), (63, 123), (130, 600), (86340, 86400)]
+        let tape = PilaDayTimelineLayout.build(dayKey: "2026-12-16",
+            intervals: spans.map { .init(startSec: $0.0, endSec: $0.1) })
+        #expect(tape.segments.count == spans.count)
+        var lastEnd = -1.0
+        for (segment, span) in zip(tape.segments, spans) {
+            let mark = segment.tapeMark(width: 368)
+            #expect(mark.start == Double(span.0) / 86400 * 368)
+            #expect(mark.end == Double(span.1) / 86400 * 368)
+            #expect(mark.isTick == (span.1 - span.0 <= 60))
+            #expect(mark.start > lastEnd)
+            lastEnd = mark.end
+        }
+    }
+
+    @Test func yearDotsKeepPositiveDaysDistinct() {
+        let field = PilaYearHalftoneField.build(year: 2026,
+            secondsByDay: ["2026-01-01": 1, "2026-01-02": 60, "2026-01-03": 86400])
+        let cells = field.cells.filter(\.isInYear).sorted { $0.seconds < $1.seconds }
+        let radii = cells.map { $0.dotRadius(maxRadius: 2.3) }
+        #expect(radii == radii.sorted())
+        #expect(radii.last == 2.3)
+        #expect(zip(cells, radii).allSatisfy { $0.seconds > 0 ? $1 >= 1 : $1 <= 0.6 })
+    }
+
+    @Test func bladesStayInsideTinyOpenings() throws {
+        let days = [100.0, 1, 0.01, 0.00001].enumerated().map { index, value in
+            PilaCalendarBarInput(dayKey: "2026-12-0\(index + 1)", dayOfMonth: index + 1, value: value)
+        }
+        let chart = PilaBilateralApertureLayout.build(slots: days, availableWidth: 368,
+                                                       focusedValues: [100, 0.5, 0.01, 0.000001])
+        for day in chart.slots {
+            let edge = chart.openingBounds(for: day, midY: 36, maxHalfHeight: 28)
+            let blades = try #require(chart.innerBlades(for: day, midY: 36, maxHalfHeight: 28))
+            #expect(blades.thickness > 0 && blades.top > edge.topY)
+            #expect(blades.top + blades.thickness <= 36 && blades.bottom >= 36)
+            #expect(blades.bottom + blades.thickness < edge.bottomY)
+        }
+    }
+}
+
+@Suite("Pila v3.6 · Plan presentation")
+struct PilaV36PlanTests {
+    let now = Date(timeIntervalSince1970: 1_800_500_000)
+
+    func window(_ id: String, source: AgentSource = .codex, remaining: Int = 40,
+                eta: Double? = nil, age: Double = 0, reset: Double = 7200) -> PlanWindowSummary {
+        let sample = now.addingTimeInterval(-age)
+        let burn = eta.map {
+            QuotaBurnProjection(burnPctPerHour: 10, projectedExhaustionAt: sample.addingTimeInterval($0),
+                                secondsToExhaustion: $0, willExhaustBeforeReset: true)
+        }
+        return PlanWindowSummary(id: id, source: source, poolKind: source == .codex ? .codexScoped : .agyGemini5h,
+            poolId: id, slot: 0, trackKey: id, label: id, durationSeconds: 18000, durationTag: "5H",
+            isMain: false, observation: .observed, usedPercent: 100 - remaining, remainingPercent: remaining,
+            resetAt: now.addingTimeInterval(reset), sampledAt: sample, pace: nil, burnProjection: burn)
+    }
+
+    func summary(_ windows: [PlanWindowSummary]) -> PlanSourceSummary {
+        PlanSourceSummary(source: windows[0].source, status: .ready, isRefreshing: false, isOfflineCached: false,
+                          notice: .none, planTier: nil, updatedAt: windows[0].sampledAt,
+                          activeWindows: windows, expiredWindows: [])
+    }
+
+    @Test func focusFollowsLivePrimaryDials() {
+        let cached = window("cached", eta: 2000, age: 900)
+        let live = window("live", source: .antigravity, eta: 1800, reset: 1860)
+        let pools = summary([cached, window("second"), window("band", eta: 10),
+                             window("4"), window("5"), window("6"), window("hidden", eta: 1)])
+        let focus = PilaPlanFocus([pools, summary([live])], single: false)
+        #expect(focus.winner(at: now) == live)
+        #expect(focus.winner(at: now.addingTimeInterval(60)) == cached)
+        #expect(focus.winner(at: now.addingTimeInterval(5200)) == nil)
+        #expect(PilaPlanFocus([pools], single: true).winner(at: now) == cached)
+        let promoted = summary(Array(pools.activeWindows.prefix(4)))
+        #expect(PilaPlanFocus([promoted], single: true).winner(at: now)?.id == "band")
+    }
+
+    @Test func hiddenCriticalPoolHasNoETA() {
+        let safe = (1...6).map { window(String($0)) }
+        let hidden = window("hidden", remaining: 5)
+        #expect(hidden.burnProjection == nil)
+        #expect(PilaPlanWindows(summary(safe + [hidden]), isSingleSource: true).presentationRisk == hidden)
+        #expect(PilaPlanWindows(summary(safe + [window("safe")]), isSingleSource: false).presentationRisk == nil)
+    }
+
+    @Test func paceMarkersShareReadoutTime() throws {
+        let pool = window("pace")
+        let start = try #require(pool.pilaPace(at: now))
+        let next = try #require(pool.pilaPace(at: now.addingTimeInterval(1800)))
+        #expect(start.pilaRingPoint != next.pilaRingPoint)
+        #expect(abs(start.pilaTickX(width: 186) - next.pilaTickX(width: 186) - 18.2) < 1e-9)
+        #expect(next.paceDeltaPercent == start.paceDeltaPercent - 10)
+        #expect(next.pilaRingPoint == PilaDotRingDialLayout.markerPoint(next.expectedRemainingFraction))
+        #expect(pool.pilaPace(at: now.addingTimeInterval(7200)) == nil)
+    }
+}

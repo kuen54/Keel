@@ -26,28 +26,16 @@ struct PilaPlanDeckView: View {
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
     @Environment(\.telemetryStaticRender) private var isStaticRender
 
-    // Strict comparison retains source and window order for simultaneous estimates.
-    private func urgentFocus(in summaries: [PlanSourceSummary]) -> (source: AgentSource, windowId: String)? {
-        var winner: (source: AgentSource, windowId: String)?
-        var earliest = Date.distantFuture
-        for summary in summaries where summary.status == .ready && !summary.activeWindows.isEmpty {
-            guard case .ready = store.effectiveQuotaPhase(for: summary.source) else { continue }
-            for window in summary.activeWindows {
-                if let depletion = window.pilaDepletion(updatedAt: summary.updatedAt), depletion.time < earliest {
-                    earliest = depletion.time
-                    winner = (summary.source, window.id)
-                }
-            }
-        }
-        return winner
-    }
-
     var body: some View {
         let now = Date()
         let boundary = isPanelVisible && !isStaticRender ? store.nextPlanBoundary(at: now) : nil
         let summaries = store.dataSources.orderedActiveSources.map { store.planPresentationSummary(for: $0, now: now) }
-        let winner = urgentFocus(in: summaries)
         let single = summaries.count == 1
+        let ready = summaries.filter {
+            if case .ready = store.effectiveQuotaPhase(for: $0.source) { return true }
+            return false
+        }
+        let focus = PilaPlanFocus(ready, single: single)
         let context = PilaRenderContext(
             revision: store.quotaClockRevision, effectiveUsageSources: store.dataSources.effectiveUsageSources,
             usageFilter: store.dataSources.usageFilter, deviceScopeRevision: store.deviceScopeRevision,
@@ -60,12 +48,12 @@ struct PilaPlanDeckView: View {
                     isOverflowExpanded: store.expandedPlanSources.contains(source), isSingleSource: single,
                     isAlternateCoolCard: !index.isMultiple(of: 2),
                     isAuthDisclosureExpanded: source == .codex && store.isPlanAuthDisclosureExpanded,
-                    compact: !single, topologyDriver: store.activeTopologyDriver(for: source),
-                    urgentFocusWindowId: winner?.source == source ? winner?.windowId : nil)
-                PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store))
+                    compact: !single, topologyDriver: store.activeTopologyDriver(for: source))
+                PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store), focus: focus)
                     .equatable()
             }
         }
+        .environment(\.pilaPlanEpoch, now)
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 2)
@@ -81,28 +69,13 @@ struct PilaPlanDeckView: View {
     }
 }
 
-extension PlanSourceSummary {
-    // Pair the Claude 5h and Sonnet dials in the two-dial layout only. Both
-    // risk detection and the panel height bucket must use this same partition.
-    func pilaDisplayOrder(single: Bool) -> Self {
-        guard source == .claudeCode, !single || activeWindows.count > 4,
-              activeWindows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d]
-        else { return self }
-        var windows = activeWindows
-        windows.swapAt(1, 2)
-        return Self(source: source, status: status, isRefreshing: isRefreshing, isOfflineCached: isOfflineCached,
-                    notice: notice, planTier: planTier, updatedAt: updatedAt, logUpdatedAt: logUpdatedAt,
-                    isSampleTimestampFallback: isSampleTimestampFallback,
-                    activeWindows: windows, expiredWindows: expiredWindows)
-    }
-}
-
 struct PilaPlanSourceRenderedView: View, Equatable {
     let snapshot: PilaPlanSourceRenderSnapshot
     let router: PilaPlanSourceRouter
+    var focus = PilaPlanFocus([], single: false)
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.router === rhs.router && lhs.snapshot == rhs.snapshot
+        lhs.router === rhs.router && lhs.snapshot == rhs.snapshot && lhs.focus == rhs.focus
     }
 
     @Environment(\.localizer) private var loc
@@ -144,9 +117,10 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             if !windows.secondary.isEmpty || !ledger.isEmpty {
                 let rows = SecondaryRows(windows, expanded: snapshot.isOverflowExpanded)
                 let primaryHeight = Metrics.header + (showsAuth ? Metrics.auth : 0)
-                    + (windows.riskBanner == nil ? 0 : Metrics.risk)
+                    + (windows.presentationRisk == nil ? 0 : Metrics.risk)
                     + CGFloat((windows.primary.count + 1) / 2) * Metrics.dial
-                let secondaryHeight = rows.height + ledger.reduce(0) { $0 + $1.height } + 8
+                let divider = !rows.visible.isEmpty
+                let secondaryHeight = rows.height + ledger.reduce(0) { $0 + $1.height(divider: divider) } + 8
                 let gap = PilaBridgeTicketMetrics().seamGap
                 let height = primaryHeight + gap + secondaryHeight
                 PilaSplitTicketCard(splitFraction: (primaryHeight + gap / 2) / height, tone: cardTone) {
@@ -154,7 +128,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                 } secondary: {
                     VStack(spacing: 0) {
                         secondaryRows(rows)
-                        ledgerView(ledger)
+                        ledgerView(ledger, divider: divider)
                     }
                     .padding(.horizontal, 14)
                 }
@@ -183,13 +157,14 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         static let risk: CGFloat = 28
         static let dial: CGFloat = 146
         static let band: CGFloat = 34
+        static let bandWidth: CGFloat = 186
         static let overflow: CGFloat = 26
     }
 
     private func upperPane(_ windows: PilaPlanWindows) -> some View {
         VStack(spacing: 0) {
             header
-            if let risk = windows.riskBanner {
+            if let risk = windows.presentationRisk {
                 riskBanner(risk).frame(height: Metrics.risk)
             }
             dialRow(windows.primary.prefix(2))
@@ -441,27 +416,39 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     private func dial(_ window: PlanWindowSummary) -> some View {
         PilaPlanStaticDial(
             title: window.pilaTitle, remaining: window.pilaRemaining,
-            expectedRemainingFraction: window.staticPace?.expectedRemainingFraction,
-            isUrgentFocus: window.id == snapshot.urgentFocusWindowId,
             themeKey: snapshot.context.theme, language: snapshot.context.language
         )
         .equatable()
         .accessibilityHidden(true)
         .overlay {
             PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
-                dialReadout(window, now: now)
+                let winner = focus.winner(at: now)
+                dialReadout(window, now: now, urgent: winner?.id == window.id && winner?.source == snapshot.source)
             }
         }
         .modifier(burnHelp(window))
     }
 
-    private func dialReadout(_ window: PlanWindowSummary, now: Date) -> some View {
+    private func dialReadout(_ window: PlanWindowSummary, now: Date, urgent: Bool) -> some View {
         let pace = window.pilaPace(at: now)
         let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
         let reset = window.resetAt.map { formatQuotaResetDuration($0, now: now).uppercased() }
         let ink = depletion != nil || window.pilaCritical ? theme.pila.signalTextRed : theme.pila.inkSecondary
         return ZStack {
             Color.clear
+            if urgent {
+                PilaPlanStaticDialFace(remaining: window.pilaRemaining, focusOverlayOnly: true,
+                                       themeKey: snapshot.context.theme, language: snapshot.context.language)
+                    .equatable()
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            } else if let pace {
+                let point = pace.pilaRingPoint
+                Circle().stroke(theme.isDark ? theme.pila.opticalMint : theme.pila.signalTextMint, lineWidth: 1.6)
+                    .frame(width: 5.5, height: 5.5)
+                    .offset(x: 128 * (point.x - 0.5), y: 128 * (point.y - 0.5))
+                    .allowsHitTesting(false)
+            }
             if let reset {
                 monoText(String(format: loc("planResetShortFmt"), reset), 8.5, weight: .medium,
                          color: theme.pila.inkSecondary, tabular: true)
@@ -553,23 +540,14 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     private func secondaryRow(_ window: PlanWindowSummary) -> some View {
         let remaining = window.pilaRemaining
-        let pace = window.staticPace
         return VStack(spacing: 2) {
             bandHeading(window.pilaTitle, amount: "\(remaining)%")
-            HStack(spacing: 4) {
-                PilaCeramicDotBandView(fraction: Double(remaining) / 100.0, expectedFraction: pace?.expectedRemainingFraction)
-                    .frame(width: 186, height: 8)
-                Spacer(minLength: 0)
+            ZStack(alignment: .leading) {
+                PilaCeramicDotBandView(fraction: Double(remaining) / 100.0)
+                    .equatable()
+                    .frame(width: Metrics.bandWidth, height: 8)
                 PilaPlanClock(interval: window.resetAt == nil ? nil : 60) { now in
-                    let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
-                    let detail = depletion?.text(loc) ?? window.pilaPace(at: now)?.pilaText(loc)
-                    let reset = window.resetAt.map {
-                        String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased())
-                    }
-                    let subtitle = [detail, reset].compactMap { $0 }.joined(separator: " · ")
-                    let ink = depletion != nil || window.pilaExhausted ? theme.pila.signalTextRed : theme.pila.inkSecondary
-                    monoText(subtitle, 9, weight: .medium, color: ink, tabular: true)
-                        .lineLimit(1).minimumScaleFactor(0.8)
+                    bandReadout(window, now: now)
                 }
             }
         }
@@ -577,6 +555,34 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         .accessibilityElement(children: .combine)
         .accessibilityHint(window.pilaCoverage)
         .modifier(burnHelp(window))
+    }
+
+    private func bandReadout(_ window: PlanWindowSummary, now: Date) -> some View {
+        let pace = window.pilaPace(at: now)
+        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
+        let detail = depletion?.text(loc) ?? pace?.pilaText(loc)
+        let reset = window.resetAt.map {
+            String(format: loc("planResetShortFmt"), formatQuotaResetDuration($0, now: now).uppercased())
+        }
+        let ink = depletion != nil || window.pilaExhausted ? theme.pila.signalTextRed : theme.pila.inkSecondary
+        let suffix = reset.map { (detail == nil ? "" : " · ") + $0 } ?? ""
+        let resetText = Text(verbatim: suffix).foregroundColor(theme.pila.inkSecondary)
+        return HStack(spacing: 4) {
+            Color.clear.frame(width: Metrics.bandWidth, height: 8)
+                .overlay(alignment: .leading) {
+                    if let pace {
+                        Rectangle().fill(theme.pila.inkSecondary)
+                            .frame(width: 0.9, height: 8)
+                            .offset(x: pace.pilaTickX(width: Metrics.bandWidth) - 0.45)
+                            .accessibilityHidden(true)
+                    }
+                }
+            Spacer(minLength: 0)
+            Text("\(detail ?? "")\(resetText)")
+                .font(.mono(9, weight: .medium, tabular: true))
+                .foregroundStyle(ink)
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
     }
 
     // MARK: - Account ledger
@@ -591,9 +597,9 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         case limits([CodexLimitReason])
         case notice(QuotaRefreshNotice)
 
-        var height: CGFloat {
+        func height(divider: Bool) -> CGFloat {
             switch self {
-            case .credits: return 28
+            case .credits: return divider ? 28 : 23
             case .extraUsage: return 33
             case .expired, .limits: return 30
             case .notice: return 32
@@ -620,18 +626,20 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         return rows
     }
 
-    private func ledgerView(_ rows: [LedgerRow]) -> some View {
+    private func ledgerView(_ rows: [LedgerRow], divider: Bool = false) -> some View {
         ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-            ledgerEntry(row).frame(height: row.height)
+            ledgerEntry(row, divider: divider).frame(height: row.height(divider: divider))
         }
     }
 
     @ViewBuilder
-    private func ledgerEntry(_ row: LedgerRow) -> some View {
+    private func ledgerEntry(_ row: LedgerRow, divider: Bool) -> some View {
         switch row {
         case .credits(let quota):
             VStack(spacing: 0) {
-                Rectangle().fill(hairline).frame(height: 0.5).padding(.top, 4)
+                if divider {
+                    Rectangle().fill(hairline).frame(height: 0.5).padding(.top, 4)
+                }
                 credits(quota).frame(height: 23)
             }
         case .extraEnabled:
@@ -735,8 +743,8 @@ struct PilaPlanSourceRenderedView: View, Equatable {
             VStack(spacing: 2) {
                 bandHeading(title, amount: "\(formatCostTabular(used)) / \(formatCostTabular(limit))")
                 HStack {
-                    PilaCeramicDotBandView(fraction: used / limit, expectedFraction: nil)
-                        .frame(width: 186, height: 8)
+                    PilaCeramicDotBandView(fraction: used / limit)
+                        .frame(width: Metrics.bandWidth, height: 8)
                     Spacer()
                     monoText(spentLabel, 8.5, weight: .medium, color: theme.pila.readableMetaInk)
                 }
@@ -786,15 +794,13 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 private struct PilaPlanStaticDial: View, Equatable {
     let title: String
     let remaining: Int
-    let expectedRemainingFraction: Double?
-    let isUrgentFocus: Bool
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
         ZStack {
-            PilaPlanStaticDialFace(remaining: remaining, expectedRemainingFraction: expectedRemainingFraction,
-                                   isUrgentFocus: isUrgentFocus, themeKey: themeKey, language: language)
+            PilaPlanStaticDialFace(remaining: remaining, focusOverlayOnly: false,
+                                   themeKey: themeKey, language: language)
                 .equatable()
             PilaPlanDialHeader(title: title).offset(y: -69)
         }
@@ -804,16 +810,15 @@ private struct PilaPlanStaticDial: View, Equatable {
 
 private struct PilaPlanStaticDialFace: View, Equatable {
     let remaining: Int
-    let expectedRemainingFraction: Double?
-    let isUrgentFocus: Bool
+    let focusOverlayOnly: Bool
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
-        let layout = PilaDotRingDialLayout.build(remainingFraction: Double(remaining) / 100.0,
-                                                 expectedRemainingFraction: expectedRemainingFraction)
-        PilaDotRingDialView(layout: layout, diameter: 128, isUrgentFocus: isUrgentFocus,
-                            showsExpectedPaceRing: !isUrgentFocus)
+        let layout = PilaDotRingDialLayout.build(remainingFraction: Double(remaining) / 100.0)
+        PilaDotRingDialView(layout: layout, diameter: 128, isUrgentFocus: focusOverlayOnly,
+                            showsExpectedPaceRing: false, showsNumeral: !focusOverlayOnly,
+                            focusOverlayOnly: focusOverlayOnly)
     }
 }
 
@@ -827,7 +832,20 @@ private struct PilaPlanDialHeader: View {
     }
 }
 
+// One epoch aligns all leaf timelines, including the static export.
+private enum PilaPlanEpoch: EnvironmentKey {
+    static let defaultValue: Date? = nil
+}
+
+private extension EnvironmentValues {
+    var pilaPlanEpoch: Date? {
+        get { self[PilaPlanEpoch.self] }
+        set { self[PilaPlanEpoch.self] = newValue }
+    }
+}
+
 private struct PilaPlanClock<Label: View>: View {
+    @Environment(\.pilaPlanEpoch) private var epoch
     var interval: TimeInterval? = 60
     @ViewBuilder let label: (Date) -> Label
     @Environment(\.telemetryPanelVisible) private var visible
@@ -835,9 +853,9 @@ private struct PilaPlanClock<Label: View>: View {
 
     var body: some View {
         if visible && !exporting, let interval {
-            TimelineView(.periodic(from: .now, by: interval)) { clock in label(clock.date) }
+            TimelineView(.periodic(from: epoch ?? .now, by: interval)) { clock in label(clock.date) }
         } else {
-            label(Date())
+            label(epoch ?? Date())
         }
     }
 }
@@ -861,14 +879,6 @@ private extension QuotaPaceSnapshot {
 }
 
 private extension PlanWindowSummary {
-    // Keep the marker stable across disclosure and overflow changes. Only the
-    // clock's text needs a fresh evaluation every minute.
-    var staticPace: QuotaPaceSnapshot? { pace ?? pilaPace(at: Date()) }
-
-    var pilaRemaining: Int { remainingPercent ?? (100 - usedPercent) }
-
-    var pilaCritical: Bool { pilaRemaining == 0 || usedPercent >= 100 || alertLevel == .critical }
-
     var pilaTitle: String {
         let name: String
         switch poolKind {

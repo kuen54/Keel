@@ -156,7 +156,7 @@ struct PilaTimeRenderedView: View, Equatable {
 
     private var toolbar: some View {
         HStack(spacing: 4) {
-            PilaSegmentedTrack(options: TimeRange.allCases, selection: snapshot.timeRange, tone: .elevated,
+            PilaSegmentedTrack(options: TimeRange.allCases, selection: snapshot.timeRange, tone: .warm,
                                onSelect: { if interactive { router.actions.onSelectRange($0) } }) { range, selected in
                 monoText(range.label(loc).uppercased(), 9.5, weight: .medium,
                          color: selected ? theme.pila.inkPrimary : theme.pila.inkSecondary, tracking: 0.5)
@@ -401,25 +401,16 @@ private struct PilaMintPaperTapeView: View {
             }
 
             context.setFillColor(ink)
-            let segments = layout.segments
             let height: CGFloat = colors.isDark ? 12 : 6
-            for (index, segment) in segments.enumerated() {
-                let start = segment.startFraction * size.width
-                let end = segment.endFraction * size.width
-                var bounds = start...end
-                if end - start < 1.5 {
-                    // Share spare space with neighbors, reserving a half-point of each
-                    // idle gap. If two tiny events compete, separation takes priority.
-                    let previous = index > 0 ? segments[index - 1].endFraction * size.width : nil
-                    let next = index + 1 < segments.count ? segments[index + 1].startFraction * size.width : nil
-                    let left = previous.map { start - max(0, start - $0 - 0.5) / 2 } ?? 0
-                    let right = next.map { end + max(0, $0 - end - 0.5) / 2 } ?? size.width
-                    let width = min(1.5, right - left)
-                    let x = max(left, min(right - width, (start + end - width) / 2))
-                    bounds = x...(x + width)
+            for segment in layout.segments {
+                let mark = segment.tapeMark(width: size.width)
+                // Give brief bursts extra vertical ink only. Keep both time edges exact.
+                let h = mark.isTick ? min(size.height, height + 4) : height
+                let rect = CGRect(x: mark.start, y: (size.height - h) / 2, width: mark.end - mark.start, height: h)
+                if mark.isTick {
+                    context.addRect(rect)
+                    continue
                 }
-                let rect = CGRect(x: bounds.lowerBound, y: (size.height - height) / 2,
-                                  width: bounds.upperBound - bounds.lowerBound, height: height)
                 let radius = min(rect.width, rect.height) / 2
                 context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
             }
@@ -523,9 +514,9 @@ private struct TimeArtwork: View, Equatable {
 
         // Keep the same ink coverage for all positive values. Only area encodes duration.
         let coverage: CGFloat = colors.isDark ? 1 : 0.72
-        func dot(_ col: Int, _ row: Int, intensity: Double, activeInk: CGColor) {
+        func dot(_ col: Int, _ row: Int, intensity: Double, activeInk: CGColor, radius: Double? = nil) {
             let p = geometry.center(col, row)
-            let r = intensity > 0 ? geometry.radius * sqrt(intensity) : 0.9
+            let r = radius ?? (intensity > 0 ? geometry.radius * sqrt(intensity) : 0.9)
             context.setFillColor(intensity > 0 ? activeInk : sparse)
             context.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
         }
@@ -554,10 +545,11 @@ private struct TimeArtwork: View, Equatable {
             }
         case .year(let grid):
             let peak = grid.cells.first { $0.normalizedIntensity == 1 }?.dayKey
+            let gray = resolveCGColor(colors.yearActiveInk, isDark: theme.isDark)
             for cell in grid.cells where cell.isInYear {
-                let gray = colors.mistGray(density: cell.normalizedIntensity)
-                let active = cell.isToday || cell.dayKey == peak ? cobalt : gray.cgColor ?? resolveCGColor(gray, isDark: theme.isDark)
-                dot(cell.col, cell.row, intensity: cell.normalizedIntensity, activeInk: active)
+                let active = cell.isToday || cell.dayKey == peak ? cobalt : gray
+                dot(cell.col, cell.row, intensity: cell.normalizedIntensity, activeInk: active,
+                    radius: cell.dotRadius(maxRadius: geometry.radius))
             }
         }
     }

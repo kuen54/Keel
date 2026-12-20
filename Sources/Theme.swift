@@ -74,10 +74,10 @@ struct PilaSurfaceTokens: Equatable {
         canvas = isNotch ? Color(rgb: 0x000000) : color(0xFDFDFD, 0x090A0C)
         cardWarm = color(0xEEECE8, 0x181715)
         cardCool = color(0xE9ECEF, 0x16181C)
-        cardElevated = color(0xF6F5F2, 0x222327)
+        cardElevated = color(0xF6F5F2, 0x353840)
         inkPrimary = color(0x3A3B3E, 0xE4E5E7)
         inkSecondary = color(0x4E5054, 0xB2B5BC)
-        readableMetaInk = color(0x5C5F65, 0x9196A0)
+        readableMetaInk = color(0x5C5F65, 0xA0A5B0)
         decorativeInk = color(0x9A9DA0, 0x696D75)
         hairlineWarm = dark ? .white.opacity(0.10) : Color(rgb: 0xCAC9C4)
         hairlineCool = dark ? .white.opacity(0.10) : Color(rgb: 0xC6C9CC)
@@ -129,6 +129,7 @@ extension PilaSurfaceTokens {
 
     var apertureChannelFill: Color { Color(rgb: isNotch ? 0x090A0D : isDark ? 0x0F1115 : 0xFDFDFD) }
     var apertureChannelBorder: Color { isDark ? .white.opacity(0.14) : inkPrimary.opacity(0.13) }
+    var aperturePeak: Color { isDark ? opticalCoral : Color(rgb: 0xD45547) }
     var apertureShutterNormal: Color { Color(rgb: isDark ? 0x8E939D : 0x6A6C70) }
     var apertureAxisLine: Color { Color(rgb: isDark ? 0x333740 : 0xD4D3CE) }
     var apertureMeanDash: Color { Color(rgb: isDark ? 0x636874 : 0xA5A5A3) }
@@ -148,9 +149,11 @@ extension PilaSurfaceTokens {
     var risoInput: Color { Color(rgb: isDark ? 0x699BFF : 0x285CE4) }
     var risoOutput: Color { Color(rgb: isDark ? 0x969AF8 : 0x4549A3) }
     var risoCacheWrite: Color { Color(rgb: isDark ? 0xFF7B98 : 0xD64A6C) }
-    var risoCliffNotch: Color { opticalCoral }
+    var risoCliffNotch: Color { isDark ? opticalCoral : Color(rgb: 0xC4372E) }
     var timeNightIndigo: Color { ceramicIndigo }
     var timeDayCobalt: Color { ceramicCobalt }
+    // Positive days must stay legible on both the cool card and the inspection wash.
+    var yearActiveInk: Color { Color(rgb: isDark ? 0x9196A0 : 0x7D8187) }
     var yearMonthHighlight: Color { Color(rgb: isDark ? 0x212630 : 0xDFE5EC) }
 
     static func mixRGB(_ a: UInt32, _ b: UInt32, t: Double) -> Color {

@@ -382,7 +382,7 @@ struct PilaUsageHero<Detail: View>: View {
             }
         }
         .padding(1.5)
-        .background(theme.pila.hairlineWarm.opacity(theme.isDark ? 0.28 : 0.22), in: Capsule())
+        .background(theme.isDark ? theme.pila.canvas : theme.pila.hairlineWarm.opacity(0.22), in: Capsule())
         .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: snapshot.activeScope)
     }
 
@@ -543,6 +543,7 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
     var body: some View {
+        let topInset = series.isCost ? ApertureAxis.topInset : 0
         let scoped = layout.slots.filter { series.activeKeys.contains($0.dayKey) && $0.state != .future }
         let pinned = layout.slots.first { $0.dayOfMonth == snapshot.drillDownPhase.activeDay }
         VStack(spacing: 6) {
@@ -557,13 +558,13 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
                     if let first = scoped.first, let last = scoped.last {
                         RoundedRectangle(cornerRadius: 5)
                             .fill(theme.pila.inkPrimary.opacity(theme.isDark ? 0.08 : 0.055))
-                            .frame(width: (last.hitMaxX - first.hitMinX) * scale, height: 63)
+                            .frame(width: (last.hitMaxX - first.hitMinX) * scale, height: 63 + topInset)
                             .offset(x: first.hitMinX * scale)
                     }
                     if let pinned {
                         RoundedRectangle(cornerRadius: 4)
                             .strokeBorder(theme.pila.inkSecondary.opacity(0.55), lineWidth: 0.8)
-                            .frame(width: (pinned.hitMaxX - pinned.hitMinX) * scale, height: 63)
+                            .frame(width: (pinned.hitMaxX - pinned.hitMinX) * scale, height: 63 + topInset)
                             .offset(x: pinned.hitMinX * scale)
                     }
                     artwork()
@@ -573,7 +574,7 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
                             .frame(maxWidth: .infinity).offset(y: 12)
                     }
                     if visible && !staticRender {
-                        PilaDayInteraction(channel: hoverChannel, layout: layout, scale: scale, select: select)
+                        PilaDayInteraction(channel: hoverChannel, layout: layout, scale: scale, topInset: topInset, select: select)
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
@@ -592,7 +593,7 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
                     }
                 }
             }
-            .frame(height: 76)
+            .frame(height: 76 + topInset)
             .environment(\.layoutDirection, .leftToRight)
         }
     }
@@ -683,6 +684,7 @@ private struct PilaDayInteraction<Plot: PilaUsageCalendar>: View {
     @ObservedObject var channel: PilaChartHoverChannel<String>
     let layout: Plot
     let scale: CGFloat
+    let topInset: CGFloat
     let select: (Plot.Day) -> Void
     @Environment(\.agyTheme) private var theme
 
@@ -700,7 +702,7 @@ private struct PilaDayInteraction<Plot: PilaUsageCalendar>: View {
             var path = Path()
             for side in [-1.0, 1.0] {
                 for sign in [-1.0, 1.0] {
-                    let corner = CGPoint(x: x + side * half, y: 31.5 + sign * 31)
+                    let corner = CGPoint(x: x + side * half, y: 31.5 + topInset + sign * 31)
                     path.move(to: CGPoint(x: corner.x - side * 4.5, y: corner.y))
                     path.addLine(to: corner)
                     path.addLine(to: CGPoint(x: corner.x, y: corner.y - sign * 5))
@@ -757,20 +759,20 @@ struct PilaDayInk {
         }
     }
 
-    func labels<Day: PilaUsageDay>(_ days: [Day], scale: Double, todayY: Double) {
+    func labels<Day: PilaUsageDay>(_ days: [Day], scale: Double, todayY: Double, todayOffset: Double = 0, labelY: Double = 70) {
         var centers = [Double]()
         for prominent in [true, false] {
             for day in days where (day.isPeak || day.isToday) == prominent {
                 let x = day.centerX * scale
                 if day.isToday {
                     ctx.setFillColor(ink(colors.inkPrimary))
-                    ctx.fillEllipse(in: CGRect(x: x - 1.25, y: todayY - 1.25, width: 2.5, height: 2.5))
+                    ctx.fillEllipse(in: CGRect(x: x + todayOffset - 1.25, y: todayY - 1.25, width: 2.5, height: 2.5))
                 }
                 if !prominent && centers.contains(where: { abs($0 - x) < 14 }) { continue }
                 centers.append(x)
                 CachedCGTextLineStore.shared.draw(in: ctx, text: String(format: "%02d", day.dayOfMonth), size: 8,
                     weight: prominent ? .semibold : .medium, color: ink(prominent ? colors.inkPrimary : colors.readableMetaInk),
-                    at: CGPoint(x: x, y: 70), tabular: true)
+                    at: CGPoint(x: x, y: labelY), tabular: true)
             }
         }
     }
@@ -800,7 +802,8 @@ private struct PilaAperture: View {
 }
 
 private enum ApertureAxis {
-    static let midY = 31.0
+    static let topInset = 5.0
+    static let midY = 31.0 + topInset
     static let maxHalf = 28.0
 }
 
@@ -862,7 +865,7 @@ private struct PilaApertureArtwork: View, Equatable {
             ctx.stroke(channel, width: 0.85)
             ctx.setFillColor(paper)
             ctx.fill(channel)
-            ctx.setFillColor(slot.isPeak ? pen.ink(colors.opticalCoral) : slot.isToday ? pen.ink(colors.inkPrimary) : graphite)
+            ctx.setFillColor(slot.isPeak ? pen.ink(colors.aperturePeak) : slot.isToday ? pen.ink(colors.inkPrimary) : graphite)
             let radius = min(2, w / 2)
             for sign in [-1.0, 1.0] {
                 let y = sign < 0 ? bounds.topY : bounds.bottomY
@@ -876,7 +879,8 @@ private struct PilaApertureArtwork: View, Equatable {
                 ctx.fillPath()
             }
         }
-        pen.labels(layout.keyLabelIndices.map { layout.slots[$0] }, scale: scale, todayY: 61)
+        pen.labels(layout.keyLabelIndices.map { layout.slots[$0] }, scale: scale,
+                   todayY: 61 + ApertureAxis.topInset, labelY: 70 + ApertureAxis.topInset)
     }
 }
 
@@ -890,13 +894,10 @@ private struct PilaInnerShutters: View {
             let scale = size.width / layout.availableWidth
             var marks = Path()
             for slot in layout.slots where slot.state == .value {
-                guard let inner = layout.innerShutterBounds(for: slot, midY: midY, maxHalfHeight: maxHalf) else { continue }
-                let bounds = layout.openingBounds(for: slot, midY: midY, maxHalfHeight: maxHalf)
-                let width = max(1.6, slot.channelWidth * scale - 1.7)
-                let thickness = min(1.3, max(0.85, (bounds.bottomY - bounds.topY) * 0.25))
-                let top = min(midY - thickness, max(bounds.topY + 0.35, inner.upperY - thickness))
-                let bottom = max(midY, min(bounds.bottomY - 0.35 - thickness, inner.lowerY))
-                for y in [top, bottom] {
+                guard let blades = layout.innerBlades(for: slot, midY: midY, maxHalfHeight: maxHalf) else { continue }
+                let width = min(slot.channelWidth * scale, max(1.6, slot.channelWidth * scale - 1.7))
+                let thickness = blades.thickness
+                for y in [blades.top, blades.bottom] {
                     let rect = CGRect(x: slot.centerX * scale - width / 2, y: y, width: width, height: thickness)
                     marks.addRoundedRect(in: rect, cornerSize: CGSize(width: 0.45, height: 0.45))
                 }

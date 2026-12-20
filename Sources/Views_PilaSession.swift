@@ -1,5 +1,23 @@
 import SwiftUI
 
+// The shared render contract still carries a strip for compatibility.
+// Neither Live host renders it. Keep it out of projection work and equality.
+extension PilaTopologyStripLayout {
+    static let omitted = Self(tracks: [], attentionCount: 0, totalActiveRoots: 0, geometryDigest: 0)
+}
+
+extension PilaLiveRenderSnapshot {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.context == rhs.context && lhs.projection == rhs.projection &&
+        lhs.titlesByKey == rhs.titlesByKey && lhs.instructionsByKey == rhs.instructionsByKey &&
+        lhs.contextSnapshotsByKey == rhs.contextSnapshotsByKey && lhs.sourceAuthEpoch == rhs.sourceAuthEpoch &&
+        lhs.selectedRowKey == rhs.selectedRowKey && lhs.expandedParentKeys == rhs.expandedParentKeys &&
+        lhs.filter == rhs.filter && lhs.deckMode == rhs.deckMode &&
+        lhs.expandedDetailKey == rhs.expandedDetailKey && lhs.expandedOrphanKey == rhs.expandedOrphanKey &&
+        lhs.showSourceBadges == rhs.showSourceBadges && lhs.codexAvailable == rhs.codexAvailable
+    }
+}
+
 struct PilaSessionView: View {
     let input: PilaLiveDeckInput
 
@@ -29,7 +47,7 @@ struct PilaLiveDeckView: View {
             usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
         let snapshot = PilaLiveRenderSnapshot(
             context: context, projection: path.projection,
-            topology: PilaTopologyStripLayout.build(projection: path.projection, titlesByKey: path.titlesByKey),
+            topology: .omitted,
             titlesByKey: path.titlesByKey, instructionsByKey: live.instructionsByKey,
             contextSnapshotsByKey: live.contextSnapshotsByKey, sourceAuthEpoch: live.sourceAuthEpoch,
             selectedRowKey: path.selectedRowKey, expandedParentKeys: path.expandedParentKeys,
@@ -336,7 +354,7 @@ private struct PilaLiveHalftoneMistView: View {
     }
 
     var body: some View {
-        let layout = PilaLiveHalftoneMistLayout.build(snapshot: channel.snapshot, isStale: false)
+        let layout = PilaLiveHalftoneMistLayout.build(snapshot: channel.snapshot)
         GeometryReader { proxy in
             // The 58% split yields 224.18pt. Match the cache's rounded pixel width
             // so the bead rings are not resampled on presentation.
@@ -392,7 +410,7 @@ private struct PilaThroughputReadout: View {
     var body: some View {
         let colors = theme.pila
         let scope = loc(channel.isFilteredScope ? "pilaScopedTPSLabel" : "pilaGlobalTPSLabel")
-        let rate = formattedRate(channel.snapshot)
+        let rate = formattedRate(channel.snapshot.pilaPresentation)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 monoText(loc.language == .en ? "THROUGHPUT" : "TPS", 8.5, weight: .medium,
@@ -468,6 +486,7 @@ private struct PilaPrimarySessionPreview: View {
         if let row = projection.attentionPassthroughRows.first { return relay(row) }
         for section in projection.workspaceSections {
             if let group = section.groups.first(where: \.hasRunningSession) { return root(group) }
+            if let row = section.passthroughRows.first(where: { $0.item.isRunningOrStalled }) { return relay(row) }
         }
         for section in projection.workspaceSections {
             if let group = section.groups.first { return root(group) }
@@ -827,7 +846,13 @@ private struct PilaRelayRow: View {
                 } else {
                     monoText(tag.text.uppercased(), 8, color: theme.pila.readableMetaInk).fixedSize()
                 }
-                Text("\(display.title)\(secondary)").font(.system(size: 11, weight: .medium))
+                ViewThatFits(in: .horizontal) {
+                    if !suffix.isEmpty {
+                        Text("\(display.title)\(secondary)").fixedSize()
+                    }
+                    Text(verbatim: display.title)
+                }
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.pila.inkPrimary)
                     .lineLimit(1).truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)

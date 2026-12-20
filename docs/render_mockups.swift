@@ -432,7 +432,7 @@ private func unobservedCodexQuota(_ nowTs: Date) -> OAuthUsage {
     )
 }
 
-private func externalQuotas(_ nowTs: Date) -> (codex: OAuthUsage, claude: OAuthUsage) {
+private func externalQuotas(_ nowTs: Date, includeAccountWeek: Bool = true) -> (codex: OAuthUsage, claude: OAuthUsage) {
     let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
         rateLimits: [
             "codex": CodexRateLimitEntry(
@@ -455,7 +455,7 @@ private func externalQuotas(_ nowTs: Date) -> (codex: OAuthUsage, claude: OAuthU
     )
     let claudePlanSnap = PlanQuotaSnapshot(
         fiveHour: PlanQuotaWindowInput(label: "Claude · 5h", utilization: 58, resetsAt: nowTs.addingTimeInterval(1.7 * 3600), durationSeconds: QuotaPaceLogic.fiveHourWindowSeconds, durationTag: "5H"),
-        sevenDay: PlanQuotaWindowInput(label: "Claude · 7d", utilization: 41, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
+        sevenDay: includeAccountWeek ? PlanQuotaWindowInput(label: "Claude · 7d", utilization: 41, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D") : nil,
         sevenDaySonnet: PlanQuotaWindowInput(label: "Sonnet · 7d", utilization: 29, resetsAt: nowTs.addingTimeInterval(96 * 3600), durationSeconds: QuotaPaceLogic.sevenDayWindowSeconds, durationTag: "7D"),
         planTier: "Claude Max",
         accountEmail: "demo@anthropic.demo",
@@ -463,7 +463,7 @@ private func externalQuotas(_ nowTs: Date) -> (codex: OAuthUsage, claude: OAuthU
     )
     let claudeQuota = OAuthUsage(
         five_hour: OAuthUsageWindow(utilization: 58, resets_at: resetIn(1.7), label: "Claude · 5h"),
-        seven_day: OAuthUsageWindow(utilization: 41, resets_at: resetIn(96), label: "Claude · Weekly"),
+        seven_day: includeAccountWeek ? OAuthUsageWindow(utilization: 41, resets_at: resetIn(96), label: "Claude · Weekly") : OAuthUsageWindow(utilization: 0),
         extra_usage: OAuthExtraUsage(is_enabled: true, used_credits: 4850, monthly_limit: 20000),
         seven_day_sonnet: OAuthUsageWindow(utilization: 29, resets_at: resetIn(96), label: "Sonnet · Weekly"),
         limits: nil,
@@ -562,13 +562,13 @@ func makeStore(
         )
     }
     let quotaPrev = OAuthUsage(
-        five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - 18), resets_at: resetIn(2.4), label: "Gemini Models"),
+        five_hour: OAuthUsageWindow(utilization: max(0, geminiUsed - (visualMode == .pila ? 3 : 18)), resets_at: resetIn(2.4), label: "Gemini Models"),
         seven_day: OAuthUsageWindow(utilization: max(0, claudeUsed - 4), resets_at: resetIn(3.8), label: "Claude & GPT · 5h"),
         extra_usage: nil,
         seven_day_sonnet: nil,
         limits: OAuthLimitList(items: [
-            scopedCap("gemini_weekly", "Gemini · Weekly", used: 38, resetHours: 120),
-            scopedCap("claude_partner_weekly", "Claude & GPT · Weekly", used: 11, resetHours: 144),
+            scopedCap("gemini_weekly", "Gemini · Weekly", used: visualMode == .pila ? 41 : 38, resetHours: 120),
+            scopedCap("claude_partner_weekly", "Claude & GPT · Weekly", used: visualMode == .pila ? 12 : 11, resetHours: 144),
         ]),
         accountEmail: "demo@google-one.demo",
         planTier: "Google AI Ultra",
@@ -663,6 +663,7 @@ struct DemoPopover: View {
     private var header: some View {
         let multiple = store.dataSources.enabledSources.count >= 2
         if notch {
+            let minimum = compactDate ? TelemetryStepper.compactWidth : 96
             HStack(spacing: 0) {
                 HStack(spacing: 5) {
                     if multiple {
@@ -684,8 +685,8 @@ struct DemoPopover: View {
                 // so the source strip never shifts underneath the camera.
                 ZStack(alignment: .trailing) { headerAccessory }
                     .frame(height: 20, alignment: .trailing).clipped()
-                    .frame(width: max(96, earWidth), alignment: .trailing)
-                    .scaleEffect(min(1, earWidth / 96), anchor: .trailing)
+                    .frame(width: max(minimum, earWidth), alignment: .trailing)
+                    .scaleEffect(min(1, earWidth / minimum), anchor: .trailing)
                     .frame(width: earWidth, alignment: .trailing)
             }
             .frame(height: 32)
@@ -802,6 +803,10 @@ struct DemoPopover: View {
         }
     }
 
+    private var compactDate: Bool {
+        notch && TelemetryStepper.compactDate(tab: store.selectedTab, mode: store.visualMode, earWidth: earWidth)
+    }
+
     @ViewBuilder
     private var headerAccessory: some View {
         switch store.selectedTab {
@@ -811,7 +816,7 @@ struct DemoPopover: View {
                 canDecrement: true,
                 canIncrement: false,
                 onDecrement: {},
-                onIncrement: {}
+                onIncrement: {}, compact: compactDate
             )
         case .time:
             TelemetryStepper(
@@ -819,7 +824,7 @@ struct DemoPopover: View {
                 canDecrement: true,
                 canIncrement: false,
                 onDecrement: {},
-                onIncrement: {}
+                onIncrement: {}, compact: compactDate
             )
         case .session:
             let sessions = store.sessionStore
@@ -827,8 +832,16 @@ struct DemoPopover: View {
             monoText(String(format: loc("liveTagFmt"), count), 9.5, weight: .semibold, color: theme.inkSecondary)
         case .subscription:
             if let source = store.dataSources.singleActiveSource {
-                let tier = store.planSourceSummary(for: source).planTier
-                if let badge = formatPlanTierBadge(tier) {
+                let tier = store.planPresentationSummary(for: source).planTier
+                if store.visualMode == .pila {
+                    if let badge = PlanSummaryBuilder.compactTierLabel(tier) {
+                        HStack(spacing: 4) {
+                            AgentSourceIcon(source: source, size: 9, color: theme.pila.inkSecondary)
+                            PilaOvalBadge(text: badge)
+                        }
+                        .frame(maxWidth: 96, alignment: .trailing)
+                    }
+                } else if let badge = formatPlanTierBadge(tier) {
                     let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
                         AgentSourceIcon(source: source, size: 8, color: badgeColor)
@@ -1131,12 +1144,27 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     let sections = PanelHeightKey.make(store: multi).planBucket!.sections
     precondition(sections.count == 2 && sections.allSatisfy { $0.layout.dialRows == 1 })
     precondition(sections.first?.layout.vernierRows == 2)
+    let evaluation = Date()
+    let summaries = multi.dataSources.orderedActiveSources.map { multi.planPresentationSummary(for: $0, now: evaluation) }
+    let early = summaries.flatMap(\.activeWindows).filter { $0.pilaDepletion(updatedAt: nil, now: evaluation) != nil }
+    precondition(early.map(\.poolKind) == [.agyPartner5h] && early.first?.remainingPercent == 36)
+    precondition(PilaPlanFocus(summaries, single: false).winner(at: evaluation) == early.first)
     capture("plan", multi)
     let single = fixture(.subscription)
     single.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity]))
     let bucket = PanelHeightKey.make(store: single).planBucket!.sections.first!.layout
     precondition(bucket.dialRows == 2 && bucket.vernierRows == 0)
     capture("plan-single-source", single)
+
+    let claude = fixture(.subscription)
+    let stamp = Date()
+    let account = externalQuotas(stamp, includeAccountWeek: false).claude
+    claude.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]),
+                                 quotas: [.claudeCode: .ready(snapshot: account, source: .live, updatedAt: stamp, notice: .none)])
+    let ready = claude.planPresentationSummary(for: .claudeCode, now: stamp)
+    precondition(ready.status == .ready && ready.activeWindows.map(\.poolKind) == [.claudeAccount5h, .claudeSonnet7d])
+    precondition(account.extra_usage?.is_enabled == true)
+    capture("plan-claude", claude)
 
     let loading = fixture(.cost)
     loading.currentMonthLoadPhase = .loading(cached: nil)

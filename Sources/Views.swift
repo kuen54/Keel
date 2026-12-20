@@ -6,6 +6,13 @@ import AppKit
 struct TelemetryStepper: View {
     let label: String, canDecrement: Bool, canIncrement: Bool
     let onDecrement: () -> Void, onIncrement: () -> Void
+    var compact = false
+
+    static func compactDate(tab: DisplayTab, mode: TelemetryVisualMode, earWidth: CGFloat) -> Bool {
+        mode == .pila && earWidth < 96 && (tab == .cost || tab == .tokens || tab == .time)
+    }
+
+    static let compactWidth: CGFloat = 70
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -14,9 +21,9 @@ struct TelemetryStepper: View {
     @State private var hoverRight = false
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: compact ? 0 : 2) {
             chevron("chevron.left", enabled: canDecrement, hovering: $hoverLeft, label: loc("stepperPrevious"), action: onDecrement)
-            monoText(label, 10.5, weight: .semibold, color: theme.inkPrimary).padding(.horizontal, 2).fixedSize()
+            monoText(label, 10.5, weight: .semibold, color: theme.inkPrimary).padding(.horizontal, compact ? 0 : 2).fixedSize()
             chevron("chevron.right", enabled: canIncrement, hovering: $hoverRight, label: loc("stepperNext"), action: onIncrement)
         }
     }
@@ -25,7 +32,7 @@ struct TelemetryStepper: View {
         let hoverInk = theme.visualMode == .pila ? theme.pila.inkPrimary : theme.accent
         return Image(systemName: name).font(.system(size: 8.5, weight: .bold))
             .foregroundColor(enabled ? (hovering.wrappedValue ? hoverInk : theme.inkSecondary) : theme.inkMuted)
-            .frame(width: 18, height: 18)
+            .frame(width: compact ? 12 : 18, height: 18)
             .background {
                 if hovering.wrappedValue && enabled {
                     switch theme.visualMode {
@@ -183,10 +190,15 @@ struct PanelHeightKey: Hashable, Sendable {
             let single = store.dataSources.activeSources.count == 1
             return PlanFlatLayoutBucket(selection: store.dataSources) { source in
                 let summary = store.planPresentationSummary(for: source, now: now).pilaDisplayOrder(single: single)
-                return PlanSummaryBuilder.detailLayoutBucket(
+                let bucket = PlanSummaryBuilder.detailLayoutBucket(
                     for: summary, snapshot: store.effectiveQuotaPhase(for: source).snapshot?.asPlanQuotaSnapshot(),
                     visualMode: .pila, isOverflowExpanded: store.expandedPlanSources.contains(source),
                     isSingleSource: single)
+                guard summary.status == .ready,
+                      summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows,
+                      PilaPlanWindows(summary, isSingleSource: single).presentationRisk != nil else { return bucket }
+                return PlanDetailLayoutBucket(detailPhase: bucket.detailPhase, dialRows: bucket.dialRows,
+                                              vernierRows: bucket.vernierRows, extrasMask: bucket.extrasMask | (1 << 12))
             }
         }()
 
@@ -658,6 +670,10 @@ struct PopoverView: View {
         return max(0, (Self.notchWidth - (notchCameraWidth + 12)) * 0.5 - Self.notchHeaderInset)
     }
 
+    private var compactDate: Bool {
+        isNotch && TelemetryStepper.compactDate(tab: tabTransition.activeId, mode: store.visualMode, earWidth: earWidth)
+    }
+
     private var headerAccessory: some View {
         ZStack(alignment: .trailing) {
             contextHeaderAccessory.id(headerAccessoryTransitionId)
@@ -670,6 +686,7 @@ struct PopoverView: View {
     private var header: some View {
         if isNotch {
             let width = earWidth
+            let minimum = compactDate ? TelemetryStepper.compactWidth : 96
             HStack(spacing: 0) {
                 NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= Self.notchWordmarkMinWidth)
                     .fixedSize()
@@ -681,8 +698,8 @@ struct PopoverView: View {
                     Spacer(minLength: 8)
                 }
                 headerAccessory
-                    .frame(width: max(96, width), alignment: .trailing)
-                    .scaleEffect(min(1, width / 96), anchor: .trailing)
+                    .frame(width: max(minimum, width), alignment: .trailing)
+                    .scaleEffect(min(1, width / minimum), anchor: .trailing)
                     .frame(width: width, alignment: .trailing)
             }
             .frame(height: max(28, notchVM?.closedNotchSize.height ?? 32))
@@ -718,7 +735,8 @@ struct PopoverView: View {
             if store.timeRange == .year {
                 TelemetryStepper(label: String(store.viewingTimeYear), canDecrement: true,
                                  canIncrement: store.viewingTimeYear < store.currentCalendarYear,
-                                 onDecrement: { store.navigateTimeYear(offset: -1) }, onIncrement: { store.navigateTimeYear(offset: 1) })
+                                 onDecrement: { store.navigateTimeYear(offset: -1) }, onIncrement: { store.navigateTimeYear(offset: 1) },
+                                 compact: compactDate)
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
@@ -745,7 +763,8 @@ struct PopoverView: View {
 
     private var monthStepper: some View {
         TelemetryStepper(label: store.viewingMonthCompactLabel, canDecrement: true, canIncrement: !store.isCurrentMonth,
-                         onDecrement: { store.navigateMonth(offset: -1) }, onIncrement: { store.navigateMonth(offset: 1) })
+                         onDecrement: { store.navigateMonth(offset: -1) }, onIncrement: { store.navigateMonth(offset: 1) },
+                         compact: compactDate)
     }
 
     private var footer: some View {

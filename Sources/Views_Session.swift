@@ -779,7 +779,7 @@ struct SessionTabView: View {
             usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
         let render = PilaLiveRenderSnapshot(
             context: context, projection: projection,
-            topology: lifetime.topology(for: projection, titles: snapshot.titlesByKey),
+            topology: .omitted,
             titlesByKey: snapshot.titlesByKey, instructionsByKey: snapshot.instructionsByKey,
             contextSnapshotsByKey: snapshot.contextSnapshotsByKey, sourceAuthEpoch: snapshot.sourceAuthEpoch,
             selectedRowKey: deck.selectedRowKey, expandedParentKeys: deck.expandedMoreParents,
@@ -1253,7 +1253,6 @@ struct SessionTabView: View {
 @MainActor private final class PilaLiveLifetime: ObservableObject {
     let channel = PilaLiveTPSChannel()
     private var router: PilaLiveRouter?
-    private var cached: (LiveProjection, [SessionKey: String], PilaTopologyStripLayout)?
 
     func bind(_ actions: PilaLiveDeckActions) -> PilaLiveRouter {
         if let router {
@@ -1263,13 +1262,6 @@ struct SessionTabView: View {
         let route = PilaLiveRouter(actions: actions)
         router = route
         return route
-    }
-
-    func topology(for projection: LiveProjection, titles: [SessionKey: String]) -> PilaTopologyStripLayout {
-        if let cached, cached.0 == projection, cached.1 == titles { return cached.2 }
-        let result = PilaTopologyStripLayout.build(projection: projection, titlesByKey: titles)
-        cached = (projection, titles, result)
-        return result
     }
 }
 
