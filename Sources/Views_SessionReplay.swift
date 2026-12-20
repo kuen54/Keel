@@ -1283,6 +1283,19 @@ private struct ReplayRadarInteractiveLayer: View {
 
 private struct ReplayWaterfallSection: View {
     private let rowSpacing: CGFloat = 4
+    @Namespace private var pilaViewport
+
+    private struct PilaRowsSpanKey: PreferenceKey {
+        struct Span: Equatable {
+            let minX, width: CGFloat
+        }
+
+        static var defaultValue: Span? { nil }
+        static func reduce(value: inout Span?, nextValue: () -> Span?) {
+            value = nextValue() ?? value
+        }
+    }
+
     let tl: ReplayTimeline
     let progress: Double
     let snapshot: ReplayPlayheadSnapshot
@@ -1368,7 +1381,18 @@ private struct ReplayWaterfallSection: View {
 
         let viewport = Group {
             if tl.tracks.count > 5 && !isStaticRender {
-                ScrollView(.vertical, showsIndicators: true) { rows }.frame(maxHeight: 116)
+                ScrollView(.vertical, showsIndicators: true) {
+                    rows.background {
+                        if theme.usesPilaReplay {
+                            GeometryReader { geometry in
+                                let frame = geometry.frame(in: .named(pilaViewport))
+                                Color.clear.preference(key: PilaRowsSpanKey.self,
+                                                       value: .init(minX: frame.minX, width: frame.width))
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 116)
             } else {
                 rows
             }
@@ -1428,10 +1452,17 @@ private struct ReplayWaterfallSection: View {
                 .frame(height: canFoldEpisodes ? 14 : 12)
             }
             if theme.usesPilaReplay {
-                VStack(spacing: 0) {
-                    pilaCursor(.cap).frame(height: 5)
-                    viewport
-                }
+                // Legacy scrollers reserve horizontal space. Only the overlay consumes
+                // the rows' span, so it cannot resize the viewport or feed back into layout.
+                viewport
+                    .padding(.top, 5)
+                    .overlayPreferenceValue(PilaRowsSpanKey.self) { span in
+                        pilaCursor(.cap)
+                            .frame(width: span?.width, height: 5)
+                            .offset(x: span?.minX ?? 0)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                    .coordinateSpace(name: pilaViewport)
             } else {
                 viewport
             }
