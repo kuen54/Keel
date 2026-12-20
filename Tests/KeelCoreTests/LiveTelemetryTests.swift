@@ -732,6 +732,22 @@ struct LiveTelemetryTests {
         #expect(afterExpiry.isStale)
     }
 
+    @Test(arguments: [150, 1500])
+    func singleSampleWithoutDurationRejectsLateStep(outputTokens: Int) {
+        var tracker = LiveTPSTracker()
+        let first = OutputTokenSample(stepIndex: 5, timestamp: 1999, outputTokens: 1000, durationSeconds: nil)
+        let initial = tracker.update(busySessionIds: ["sub"], samplesBySession: ["sub": [first]], now: 2010)
+        #expect(!initial.isStale && initial.pilaPresentation.shouldShowInNotch)
+
+        let late = OutputTokenSample(stepIndex: 6, timestamp: 2000, outputTokens: outputTokens, durationSeconds: nil)
+        let snapshot = tracker.update(busySessionIds: ["sub"], samplesBySession: ["sub": [late]], now: 2016)
+        #expect(snapshot.currentTPS > 0)
+        #expect(snapshot.isStale)
+        #expect(snapshot.pilaPresentation == .idle)
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: snapshot.pilaPresentation) == .fallbackValue)
+    }
+
     @Test func singleSampleWithoutDurationRefreshesOnlyOnProgress() {
         var tracker = LiveTPSTracker()
         func tick(_ tokens: Int, _ now: Double) -> LiveTPSSnapshot {

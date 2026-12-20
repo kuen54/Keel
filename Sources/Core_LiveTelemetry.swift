@@ -1025,7 +1025,8 @@ public struct LiveTPSTracker: Equatable, Sendable {
                 if age > Self.singleSampleDecayThreshold { rate *= pow(Self.decayPerSecond, (age - Self.singleSampleDecayThreshold) * 0.5) }
                 let cl = clampTPS(rate)
                 if inWinCnt == 1, age > Self.singleSampleDecayThreshold,
-                   prevStep?.hasProgress(to: sample) == true, cl >= Self.decayFloor {
+                   let prevStep, prevStep.stepIndex == sample.stepIndex,
+                   sample.outputTokens > prevStep.outputTokens, cl >= Self.decayFloor {
                     hasFreshOutput = true
                 }
                 state.lastSeenStep = SeenStepSignature(stepIndex: sample.stepIndex, outputTokens: sample.outputTokens)
