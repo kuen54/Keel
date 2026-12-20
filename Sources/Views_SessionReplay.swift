@@ -1282,6 +1282,7 @@ private struct ReplayRadarInteractiveLayer: View {
 // MARK: - Isolated 04.2 Replay Waterfall Section
 
 private struct ReplayWaterfallSection: View {
+    private let rowSpacing: CGFloat = 4
     let tl: ReplayTimeline
     let progress: Double
     let snapshot: ReplayPlayheadSnapshot
@@ -1348,7 +1349,7 @@ private struct ReplayWaterfallSection: View {
             && ((inspectedAnatomy?.hasTelemetry == true)
                 || (inspectedSpan.map { $0.ttftSec > 0 || $0.decodeSec > 0 || $0.thinkingTokens > 0 || $0.toolName != nil || $0.isError } ?? false))
 
-        let rows = VStack(spacing: 4) {
+        let rows = VStack(spacing: rowSpacing) {
             ForEach(tl.tracks, id: \.id) { track in
                 waterfallRow(
                     track: track,
@@ -1362,9 +1363,16 @@ private struct ReplayWaterfallSection: View {
                 )
             }
         }
-        // Keep the moving cursor separate from cached tracks. Opaque Pila pills mask it.
-        .background { if theme.usesPilaReplay { waterfallCursor } }
+        .background { if theme.usesPilaReplay && tl.tracks.count > 1 { pilaCursor(.gaps) } }
         .overlay { if !theme.usesPilaReplay { waterfallCursor } }
+
+        let viewport = Group {
+            if tl.tracks.count > 5 && !isStaticRender {
+                ScrollView(.vertical, showsIndicators: true) { rows }.frame(maxHeight: 116)
+            } else {
+                rows
+            }
+        }
 
         VStack(alignment: .leading, spacing: 6) {
             switch theme.visualMode {
@@ -1419,7 +1427,14 @@ private struct ReplayWaterfallSection: View {
                 }
                 .frame(height: canFoldEpisodes ? 14 : 12)
             }
-            if tl.tracks.count > 5 && !isStaticRender { ScrollView(.vertical, showsIndicators: true) { rows }.frame(maxHeight: 116) } else { rows }
+            if theme.usesPilaReplay {
+                VStack(spacing: 0) {
+                    pilaCursor(.cap).frame(height: 5)
+                    viewport
+                }
+            } else {
+                viewport
+            }
             HStack(spacing: 6) {
                 Spacer().frame(width: labelColW)
                 HStack(spacing: 0) {
@@ -1439,13 +1454,43 @@ private struct ReplayWaterfallSection: View {
         .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
+    private enum PilaCursorPart { case cap, row, gaps }
+
+    // All three layers use the track column. The cap stays outside the scroll view.
+    private func pilaCursor(_ part: PilaCursorPart) -> some View {
+        HStack(spacing: 6) {
+            Color.clear.frame(width: labelColW)
+            Canvas { ctx, size in
+                guard size.width > 4, size.height > 0 else { return }
+                let x = min(max(1, CGFloat(progress) * size.width), size.width - 1)
+                let ink = theme.pila.inkPrimary
+                switch part {
+                case .cap:
+                    ctx.fillTriangle(CGPoint(x: x - 3, y: 0), CGPoint(x: x + 3, y: 0),
+                                     CGPoint(x: x, y: size.height), color: ink)
+                case .row:
+                    ctx.strokeLine(CGPoint(x: x, y: 0), CGPoint(x: x, y: size.height), color: ink, lineWidth: 1.25)
+                case .gaps:
+                    // Equal-height rows already draw the entire stem inside their bounds.
+                    let pitch = (size.height + rowSpacing) / CGFloat(tl.tracks.count)
+                    for index in 1..<tl.tracks.count {
+                        let y = CGFloat(index) * pitch
+                        ctx.strokeLine(CGPoint(x: x, y: y - rowSpacing), CGPoint(x: x, y: y), color: ink, lineWidth: 1.25)
+                    }
+                }
+            }
+            Color.clear.frame(width: costColW)
+        }
+        .allowsHitTesting(false)
+    }
+
     private var waterfallCursor: some View {
         HStack(spacing: 6) {
             Color.clear.frame(width: labelColW)
             Canvas { ctx, sz in
                 guard sz.width > 4, sz.height > 4 else { return }
                 let px = min(max(1, CGFloat(progress) * sz.width), sz.width - 1)
-                let ink = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.accent
+                let ink = theme.accent
                 ctx.strokeLine(CGPoint(x: px, y: 1), CGPoint(x: px, y: sz.height - 1), color: ink, lineWidth: 1.25)
                 ctx.fillTriangle(CGPoint(x: px - 2.6, y: 1), CGPoint(x: px + 2.6, y: 1), CGPoint(x: px, y: 4), color: ink)
             }
@@ -1745,8 +1790,11 @@ private struct ReplayWaterfallSection: View {
         .background {
             switch theme.visualMode {
             case .pila:
-                if isFocusedTarget || hov {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.pila.cardElevated)
+                ZStack {
+                    if isFocusedTarget || hov {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.pila.cardElevated)
+                    }
+                    pilaCursor(.row)
                 }
             case .classic, .instrument:
                 if isFocusedTarget {
@@ -2036,6 +2084,8 @@ private enum PilaReplayBand {
     func draw(in context: inout GraphicsContext, rect: CGRect, tokens: PilaSurfaceTokens, synthetic: Bool = false) {
         let path = Path(roundedRect: rect, cornerRadius: min(rect.width / 2, rect.height / 2, 4))
         let ink = fill(tokens)
+        // Keep the lighter synthetic treatment opaque to the playhead.
+        if synthetic { context.fill(path, with: .color(tokens.cardWarm)) }
         context.fill(path, with: .color(synthetic ? ink.opacity(0.35) : ink))
         guard self == .retry || self == .wait else { return }
         var hatch = Path()

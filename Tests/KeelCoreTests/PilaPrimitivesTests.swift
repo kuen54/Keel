@@ -28,6 +28,27 @@ struct PilaPrimitivesTests {
             weekLongest: 0, peakHour: true).seconds == 0)
     }
 
+    @Test("Week pins disappear before scope synchronization and cannot return after a round trip")
+    func weekPinScope() {
+        func scope(_ filter: UsageSourceFilter = .all, mask: Int = 7, revision: UInt64 = 0,
+                   mode: TelemetryVisualMode = .pila) -> PilaTimeScope {
+            .init(interaction: .init(usageFilter: filter, effectiveSourcesMask: mask, deviceScopeRevision: revision),
+                  visualMode: mode)
+        }
+        let original = scope()
+        let pin = PilaTimeSelection(dayKey: "2026-12-08", hour: 13)
+        for changed in [scope(.codex), scope(mask: 3), scope(revision: 1), scope(mode: .classic), scope(mode: .instrument)] {
+            var inspection = PilaTimeInspection(scope: original, target: pin)
+            #expect(inspection.selection(in: original, week: [pin.dayKey]) == pin)
+            #expect(inspection.selection(in: changed, week: [pin.dayKey]) == nil)
+            #expect(inspection.target == pin)
+            inspection.syncScope(changed)
+            #expect(inspection.target == nil)
+            inspection.syncScope(original)
+            #expect(inspection.selection(in: original, week: [pin.dayKey]) == nil)
+        }
+    }
+
     @Test("Month and year selection keeps a non-peak day until the week changes")
     func weekForwarding() throws {
         let monday = try #require(TimeLogic.date(fromDayKey: "2026-12-07"))
@@ -36,14 +57,22 @@ struct PilaPrimitivesTests {
         let cell = try #require(year.cells.first { $0.dayKey == week[0] })
         let fromYear = try #require(year.hitTest(col: cell.col, row: cell.row))
         let weeks = TimeLogic.weeksOfMonth(year: 2026, month: 12)
+        let scope = PilaTimeScope(interaction: .init(usageFilter: .all, effectiveSourcesMask: 7, deviceScopeRevision: 3),
+                                  visualMode: .pila)
         for key in ["2026-12-07", fromYear] {
             let selection = PilaTimeSelection(dayKey: key)
             let target = try #require(selection.weekIndex(in: weeks))
             let destination = TimeLogic.weekDayKeys(monday: weeks[target])
             #expect(destination == week)
-            #expect(selection.inWeek(destination)?.dayKey == "2026-12-07")
-            #expect(selection.inWeek(week)?.hour == nil)
-            #expect(selection.inWeek(TimeLogic.weekDayKeys(monday: weeks[target + 1])) == nil)
+            var inspection = PilaTimeInspection(scope: scope)
+            inspection.setTarget(selection)
+            inspection.syncScope(scope)
+            #expect(inspection.selection(in: scope, week: []) == nil)
+            #expect(inspection.selection(in: scope, week: destination) == selection)
+            let nextWeek = TimeLogic.weekDayKeys(monday: weeks[target + 1])
+            #expect(inspection.selection(in: scope, week: nextWeek) == nil)
+            inspection.reset()
+            #expect(inspection.selection(in: scope, week: destination) == nil)
         }
     }
 
@@ -214,6 +243,39 @@ struct PilaPrimitivesTests {
             #expect(field.hitTest(col: columns, row: 0) == nil)
             #expect(field.hitTest(col: 0, row: -1) == nil)
         }
+    }
+
+    @Test("Path and relay share a title and display each distinct detail once")
+    func delegationDisplay() throws {
+        let root = SessionInfo(pid: 1, sessionId: "parent", cwd: "/repo", status: .busy)
+        let child = SessionKey(source: .codex, rawId: "child")
+        func check(snapshot: String? = nil, title: String? = nil, activity: String? = nil, job: String = "job",
+                   error: String? = nil, tool: String? = nil, phase: String? = nil,
+                   expectedTitle: String, detail: String? = nil) throws {
+            let item = DelegationItem(key: .init(childSource: .codex, jobId: job, round: 100),
+                parentSessionKey: root.sessionKey, childSessionKey: child, childSource: .codex, round: 100,
+                state: .running, kind: .syntheticActive, urgency: .none, waitingToolName: tool, title: title,
+                liveActivity: activity, errorSummary: error, phase: phase)
+            let resolution = DelegationResolution(sessions: [root], delegationsByParent: [root.sessionKey: [item]])
+            let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                                                  filter: .all, visualMode: .pila)
+            let input = PilaLivePathInput(projection: projection, titlesByKey: snapshot.map { [child: $0] } ?? [:])
+            let path = PilaLivePathLayout.build(input: input)
+            let node = try #require(path.visibleNodes.first { $0.rowKey == .delegation(item.key) })
+            let row = input.delegationDisplay(for: item)
+            #expect(node.title == row.title)
+            #expect(row.title == expectedTitle)
+            #expect(row.detail == detail)
+        }
+        try check(snapshot: " Snapshot ", title: "Radar review", activity: "Edit the radar layout",
+                  expectedTitle: "Snapshot", detail: "Edit the radar layout")
+        try check(snapshot: " ", title: "Radar review", activity: "Edit the radar layout",
+                  expectedTitle: "Radar review", detail: "Edit the radar layout")
+        try check(title: "Radar review", activity: " Radar review ", expectedTitle: "Radar review")
+        try check(activity: "Edit", expectedTitle: "Edit")
+        try check(error: "Error", tool: "Tool", expectedTitle: "job", detail: "Error · Tool")
+        try check(activity: "EDIT", phase: "editing_files", expectedTitle: "EDIT")
+        try check(job: "", phase: "thinking", expectedTitle: AgentSource.codex.displayName, detail: "THINK")
     }
 
     @Test("Path keeps qualified identities, selected overflow, relay pass-through and a single accent")

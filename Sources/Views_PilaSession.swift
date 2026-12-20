@@ -302,7 +302,8 @@ private struct PilaPathTicket: View {
                 .padding(.top, 2)
                 theme.pila.hairlineCool.frame(height: 0.75).padding(.vertical, 6)
                 Spacer(minLength: 0)
-                ForEach(pathLayout.visibleNodes, id: \.rowKey) { node in
+                // Reserve LiveRowKey scroll targets for the list below Path.
+                ForEach(pathLayout.visibleNodes, id: \.identity) { node in
                     indexRow(node)
                 }
                 if pathLayout.overflowCount > 0 {
@@ -382,7 +383,6 @@ private struct PilaSendingCard: View {
             let metrics = PilaBridgeTicketMetrics(axis: .horizontalSeam)
             let secondaryHeight = PilaLiveGeometry.secondaryHeight(group, orphan: orphan,
                 expandedDetailKey: input.expandedDetailKey, codexAvailable: input.codexAvailable)
-            // Let SwiftUI measure the parent the same way as a single card, including wrapped titles.
             VStack(spacing: metrics.seamGap) {
                 parent
                 VStack(spacing: 0) {
@@ -467,8 +467,9 @@ private struct PilaSendingCard: View {
     private var parent: some View {
         let selected = input.pathInput.selectedRowKey == rowKey || input.expandedOrphanKey == sk
         let tag = status
+        let help = [title, own.waitingToolName ?? own.faultReason].compactMap { $0 }.joined(separator: "\n")
         let tap = PilaLiveTap(label: "\(session.source.displayName) \(title) \(tag.text) \(subtitle)",
-                              help: own.waitingToolName ?? own.faultReason ?? title, selected: selected, highlightsRow: true,
+                              help: help, selected: selected, highlightsRow: true,
                               onHover: { input.actions.onHoverRow($0 ? rowKey : nil) }) {
             input.actions.onSelectRow(rowKey)
             input.actions.onActivateRoot(sk)
@@ -488,7 +489,7 @@ private struct PilaSendingCard: View {
                             }
                             Text(title).font(.system(size: 13.5, weight: .medium)).tracking(-0.2)
                                 .foregroundStyle(theme.pila.inkPrimary)
-                                .lineLimit(2).truncationMode(.tail)
+                                .lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 0)
                             if let alert = tag.alert {
                                 PilaOvalBadge(text: tag.text, alert: alert).fixedSize()
@@ -509,7 +510,8 @@ private struct PilaSendingCard: View {
                         .lineLimit(1)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: PilaLiveGeometry.contentHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: PilaLiveGeometry.contentHeight)
                 .modifier(tap)
                 PilaReplayControl(input: input, rowKey: rowKey, item: group.orphanDelegation)
             }
@@ -596,21 +598,14 @@ private struct PilaRelayRow: View {
     }
     private var rowHeight: CGFloat { PilaLiveGeometry.childHeight(item) }
 
-    private var summary: String {
-        if item.urgency == .error, let error = item.errorSummary { return error }
-        let activity = item.liveActivity ?? item.title ?? item.childSource.displayName
-        let tool = item.waitingToolName.map { LiveWaitingToolGate.abbreviateToolName($0) }
-        if let cue = item.phaseCue ?? tool { return "\(cue) · \(activity)" }
-        if item.state.needsParentInput && item.liveActivity == nil && item.title == nil {
-            return String(format: loc("delegationWaitingParentFmt"), item.round)
-        }
-        return activity
-    }
-
     var body: some View {
         let selected = input.pathInput.selectedRowKey == rowKey || expanded
         let tag = item.pilaStatus(loc)
         let via = viaSource.map { String(format: loc("pilaViaFormat"), $0.shortLabel) }
+        let display = input.pathInput.delegationDisplay(for: item)
+        let suffix = display.detail.map { " · \($0)" } ?? ""
+        let summary = display.title + suffix
+        let secondary = Text(verbatim: suffix).foregroundColor(theme.pila.inkSecondary)
         let label = String(format: loc("delegationDetailExpandA11yFmt"), item.round, summary)
         VStack(spacing: 0) {
             HStack(spacing: 5) {
@@ -628,9 +623,9 @@ private struct PilaRelayRow: View {
                             }
                         }
                         .lineLimit(1)
-                        Text(summary).font(.system(size: 10, weight: .medium))
+                        Text("\(display.title)\(secondary)").font(.system(size: 10, weight: .medium))
                             .foregroundStyle(theme.pila.inkPrimary)
-                            .lineLimit(item.round >= 100 ? 2 : 1).truncationMode(.middle)
+                            .lineLimit(1).truncationMode(.tail)
                     }
                     Spacer(minLength: 0)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")

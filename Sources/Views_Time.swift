@@ -12,10 +12,13 @@ private struct TimeStripHeightKey: PreferenceKey {
     }
 }
 
-private struct TimeInteractionScope: Hashable {
-    let usageFilter: UsageSourceFilter
-    let effectiveSourcesMask: Int
-    let deviceScopeRevision: UInt64
+private extension UsageStore {
+    var pilaTimeScope: PilaTimeScope {
+        let interaction = TimeInteractionScope(usageFilter: dataSources.usageFilter,
+                                               effectiveSourcesMask: dataSources.effectiveUsageSourcesMask,
+                                               deviceScopeRevision: deviceScopeRevision)
+        return PilaTimeScope(interaction: interaction, visualMode: visualMode)
+    }
 }
 
 private struct TimeToolbar: View {
@@ -77,11 +80,12 @@ struct TimeTabView: View {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var rangeTransition: TabTransitionState<TimeRange>
-    @State private var pilaSelection: PilaTimeSelection?
+    @State private var pilaSelection: PilaTimeInspection
     @State private var stripHeight: CGFloat = 28
 
     init(store: UsageStore) {
         self.store = store
+        _pilaSelection = State(initialValue: PilaTimeInspection(scope: store.pilaTimeScope))
         _rangeTransition = State(initialValue: TabTransitionState(initial: store.timeRange))
     }
 
@@ -108,13 +112,15 @@ struct TimeTabView: View {
             }
             .frame(maxWidth: .infinity, alignment: .top).clipped().animation(anim, value: rangeTransition)
         }
+        .onChange(of: interactionScope) { _ in pilaSelection.syncScope(store.pilaTimeScope) }
+        .onChange(of: store.visualMode) { _ in pilaSelection.syncScope(store.pilaTimeScope) }
         .onChange(of: store.resolvedWeekMonday) { monday in
-            if let selection = pilaSelection {
-                pilaSelection = selection.inWeek(monday.map(TimeLogic.weekDayKeys) ?? [])
+            if let selection = pilaSelection.target {
+                pilaSelection.setTarget(selection.inWeek(monday.map(TimeLogic.weekDayKeys) ?? []))
             }
         }
         .onChange(of: store.timeRange) { nextRange in
-            if nextRange != .week { pilaSelection = nil }
+            if nextRange != .week { pilaSelection.reset() }
             var next = rangeTransition
             next.transition(to: nextRange, in: TimeRange.allCases)
             rangeTransition = next
@@ -128,13 +134,10 @@ struct TimeTabView: View {
         }
     }
 
+    private var interactionScope: TimeInteractionScope { store.pilaTimeScope.interaction }
+
     @ViewBuilder
     private func rangeContent(for range: TimeRange) -> some View {
-        let interactionScope = TimeInteractionScope(
-            usageFilter: store.dataSources.usageFilter,
-            effectiveSourcesMask: store.dataSources.effectiveUsageSourcesMask,
-            deviceScopeRevision: store.deviceScopeRevision
-        )
         switch store.visualMode {
         case .pila:
             let input = pilaInput(for: range)
@@ -201,6 +204,7 @@ struct TimeTabView: View {
     }
 
     private func pilaInput(for range: TimeRange) -> PilaTimeInput {
+        let scope = store.pilaTimeScope
         let todayKey = store.currentCalendarIdentity().localDayKey
         let year = range == .year ? store.viewingTimeYear : store.viewingYear
         let month = store.viewingMonth
@@ -234,7 +238,7 @@ struct TimeTabView: View {
         return PilaTimeInput(
             timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
             timeData: data, yearData: yearData,
-            selection: pilaSelection?.inWeek(week?.dayKeys ?? []), weekChartData: week,
+            selection: pilaSelection.selection(in: scope, week: week?.dayKeys ?? []), weekChartData: week,
             canDecrementRange: canDecrement, canIncrementRange: canIncrement,
             isLoading: loading, loadFailed: failed, effectiveUsageSources: store.dataSources.effectiveUsageSources,
             actions: PilaTimeActions(
@@ -245,7 +249,10 @@ struct TimeTabView: View {
                     if range == .year { store.loadYearTime(year, force: true) }
                     else { store.refresh(force: true) }
                 },
-                onSelectDay: { selectDay($0, in: range) }
+                onSelectDay: { selection in
+                    guard scope == store.pilaTimeScope else { return }
+                    selectDay(selection, in: range)
+                }
             )
         )
     }
@@ -253,7 +260,7 @@ struct TimeTabView: View {
     private func step(_ range: TimeRange, by offset: Int) {
         switch range {
         case .week:
-            pilaSelection = nil
+            pilaSelection.reset()
             store.navigateTimeWeek(offset: offset)
         case .month: store.navigateMonth(offset: offset)
         case .year: store.navigateTimeYear(offset: offset)
@@ -264,7 +271,7 @@ struct TimeTabView: View {
         let key = selection.dayKey
         guard !isStaticRender, range == store.timeRange, let day = AppDate.parseDayKeyComponents(key) else { return }
         if range == .week {
-            pilaSelection = selection
+            pilaSelection.setTarget(selection)
             CraftEngine.shared.perform(.chronometerPin, enabled: hapticsEnabled)
             return
         }
@@ -276,7 +283,7 @@ struct TimeTabView: View {
         guard store.viewingYear == day.year, store.viewingMonth == day.month else { return }
         let current = store.resolvedWeekMonday.flatMap { TimeLogic.weekIndex(of: $0, in: weeks) } ?? 0
         store.navigateTimeWeek(offset: target - current)
-        pilaSelection = selection
+        pilaSelection.setTarget(selection)
         store.timeRange = .week
     }
 

@@ -250,6 +250,27 @@ public enum PilaBarcodeLayout {
 
 // MARK: - Week inspection
 
+struct TimeInteractionScope: Hashable, Sendable {
+    let usageFilter: UsageSourceFilter
+    let effectiveSourcesMask: Int
+    let deviceScopeRevision: UInt64
+}
+
+struct PilaTimeScope: Equatable, Sendable {
+    let interaction: TimeInteractionScope
+    let visualMode: TelemetryVisualMode
+}
+
+typealias PilaTimeInspection = ChartInspectionState<PilaTimeScope, PilaTimeSelection>
+
+extension ChartInspectionState where Scope == PilaTimeScope, Target == PilaTimeSelection {
+    // SwiftUI evaluates the new body before delivering scope changes.
+    func selection(in current: PilaTimeScope, week: [String]) -> PilaTimeSelection? {
+        guard current == scope, current.visualMode == .pila else { return nil }
+        return target?.inWeek(week)
+    }
+}
+
 struct PilaTimeSelection: Equatable, Sendable {
     let dayKey: String
     var hour: Int?
@@ -405,6 +426,21 @@ public struct PilaLivePathInput: Equatable, Sendable {
         CoreKit.nonEmpty(titlesByKey[group.id]) ?? CoreKit.nonEmpty(group.session.title) ?? group.workspaceLabel
     }
 
+    func delegationTitle(for item: DelegationItem) -> String {
+        let snapshotTitle = item.childSessionKey.flatMap { CoreKit.nonEmpty(titlesByKey[$0]) }
+        return snapshotTitle ?? item.title ?? item.liveActivity ?? CoreKit.nonEmpty(item.key.jobId) ?? item.childSource.displayName
+    }
+
+    func delegationDisplay(for item: DelegationItem) -> (title: String, detail: String?) {
+        let title = delegationTitle(for: item)
+        var parts = [String]()
+        for case let part? in [item.errorSummary, item.phaseCue, item.waitingToolName, item.liveActivity]
+            where part != title && !parts.contains(part) {
+            parts.append(part)
+        }
+        return (title, parts.isEmpty ? nil : parts.joined(separator: " · "))
+    }
+
     public init(projection: LiveProjection, selectedRowKey: LiveRowKey? = nil,
                 expandedParentKeys: Set<SessionKey> = [], liveTPS: LiveTPSSnapshot = .idle,
                 titlesByKey: [SessionKey: String] = [:]) {
@@ -467,8 +503,7 @@ public struct PilaLivePathLayout: Hashable, Sendable {
                 guard let item = p.delegationByKey[key], let parent = p.parentKeyByRowKey[row] else { return nil }
                 let id = PilaLiveNodeIdentity.delegation(delegationKey: key, parentSessionKey: parent,
                                                          childSessionKey: item.childSessionKey)
-                let title = item.childSessionKey.flatMap { CoreKit.nonEmpty(input.titlesByKey[$0]) }
-                return Candidate(key: row, identity: id, title: title ?? item.title ?? item.liveActivity ?? key.jobId,
+                return Candidate(key: row, identity: id, title: input.delegationTitle(for: item),
                                  tone: .tone(item))
             case .more: return nil
             }

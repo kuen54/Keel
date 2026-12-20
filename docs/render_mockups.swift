@@ -266,7 +266,7 @@ private func makeDemoScan(epoch: UInt64, singleRelay: Bool) -> SessionScan {
 }
 
 @MainActor
-func populateSessions(_ s: UsageStore, scrubOverVerify: Bool = false) {
+func populateSessions(_ s: UsageStore) {
     let sessions = s.sessionStore
     // SessionStore has no public preview setter for its atomic snapshot. Feed the
     // synthetic scan through the existing monitor callback without starting it.
@@ -361,7 +361,7 @@ func populateSessions(_ s: UsageStore, scrubOverVerify: Bool = false) {
             id: "w-verifier", name: "e2e-verifier", roleLabel: "VERIFY", kind: .swarmWorker,
             parentTrackId: "a1aa0001-0000-0000-0000-000000000001", depth: 1, modelClass: .claude,
             segments: [
-                ReplaySegment(id: "w2::0", kind: .verify, startSec: scrubOverVerify ? 90 : 165, endSec: scrubOverVerify ? 253 : 325, stepCount: 15, estimatedCostUSD: 4.80, thinkingTokens: 8_600, ttftSec: 52, decodeSec: 72, toolName: "run_command"),
+                ReplaySegment(id: "w2::0", kind: .verify, startSec: 165, endSec: 325, stepCount: 15, estimatedCostUSD: 4.80, thinkingTokens: 8_600, ttftSec: 52, decodeSec: 72, toolName: "run_command"),
             ],
             totalTokens: 1_120_000, outputTokens: 25_000, estimatedCostUSD: 4.80, retryCount: 0, retryWasteUSD: 0, anatomy: verifyAnatomy
         ),
@@ -389,12 +389,6 @@ func populateSessions(_ s: UsageStore, scrubOverVerify: Bool = false) {
         totalRetryLoops: 1,
         anatomy: missionAnatomy
     )
-    if scrubOverVerify {
-        // Initial playback seeks to the first retry midpoint. Align VERIFY on a different track.
-        let verify = tracks.last!.segments.first!
-        let cursor = ReplayPlaybackState.suggestedInitialProgress(for: replayTL) * replayTL.totalDurationSec
-        precondition(verify.kind == .verify && abs(cursor - (verify.startSec + verify.endSec) / 2) < 0.001)
-    }
     let missionSum = ReplayMissionSummary(
         id: replayTL.id, title: replayTL.title, workspaceLabel: replayTL.workspaceLabel,
         topology: .swarm, startedAt: now.timeIntervalSince1970 - 330, lastActiveAt: now.timeIntervalSince1970,
@@ -488,8 +482,7 @@ func makeStore(
     geminiUsed: Double = 22,
     claudeUsed: Double = 64,
     codexWorkspace: String = "Yab",
-    fiveWorkspaces: Bool = false,
-    scrubOverVerify: Bool = false
+    fiveWorkspaces: Bool = false
 ) -> UsageStore {
     let s = UsageStore(nowProvider: { demoDate }, enabledExternalSourcesOverride: [],
                        syncEnabledOverride: false, skipInitialSystemProbes: true)
@@ -598,7 +591,7 @@ func makeStore(
     s.recordLiveQuotaBurnSamples(quotaPrev, at: nowTs.addingTimeInterval(-15 * 60))
     s.recordLiveQuotaBurnSamples(quota, at: nowTs)
     precondition(demoSources.allSatisfy { s.effectiveQuotaPhase(for: $0).snapshot != nil })
-    populateSessions(s, scrubOverVerify: scrubOverVerify)
+    populateSessions(s)
     return s
 }
 
@@ -993,6 +986,34 @@ func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 
     return img.size
 }
 
+// Align all pill centers at 52%. The single focused track is empty at 40%,
+// while the three-track version keeps the same bars highlighted at both positions.
+private func focusedReplay(progress: Double, single: Bool) -> ReplayStoreState {
+    let kinds: [ReplaySegmentKind] = single ? [.verify] : [.verify, .humanWait, .retryLoop]
+    let tracks = kinds.enumerated().map { index, kind in
+        let id = ["verifier", "approval", "worker"][index]
+        let segment = ReplaySegment(id: id + "-step", kind: kind, startSec: single ? 41 : 20,
+                                    endSec: single ? 63 : 84, stepCount: 1, estimatedCostUSD: 1)
+        return ReplayTrack(id: id, name: id, roleLabel: id.uppercased(), kind: index == 0 ? .root : .swarmWorker,
+                           parentTrackId: index == 0 ? nil : "verifier", depth: min(index, 1), modelClass: .carbon,
+                           segments: [segment], totalTokens: 1000, outputTokens: 500, estimatedCostUSD: 1,
+                           retryCount: kind == .retryLoop ? 1 : 0, retryWasteUSD: kind == .retryLoop ? 1 : 0)
+    }
+    let timeline = ReplayTimeline(id: "verifier", title: "Focused verification", workspaceLabel: "Keel",
+        topology: single ? .solo : .swarm, dateLabel: "2026-12-02", totalDurationSec: 100, tracks: tracks,
+        beams: [], totalCostUSD: Double(tracks.count), totalTokens: 1000 * tracks.count,
+        retryWasteUSD: single ? 0 : 1, retryWastePercent: single ? 0 : 33, humanWaitSec: single ? 0 : 64,
+        humanWaitPercent: single ? 0 : 64, totalRetryLoops: single ? 0 : 1)
+    let summary = ReplayMissionSummary(id: timeline.id, title: timeline.title, workspaceLabel: timeline.workspaceLabel,
+        topology: timeline.topology, startedAt: demoDate.timeIntervalSince1970 - 100,
+        lastActiveAt: demoDate.timeIntervalSince1970, durationSec: 100, trackCount: tracks.count,
+        stepCount: tracks.count, isLive: false)
+    let focus = ReplayDelegationFocusResolution(delegationKey: .init(childSource: .codex, jobId: "verify", round: 1),
+        trackId: tracks[0].id, beamId: "focus", timestampSec: progress * timeline.totalDurationSec, progress: progress)
+    return ReplayStoreState(indexPhase: .loaded([summary], loadedAt: demoDate), timelinePhase: .loaded(timeline),
+                            selectedMissionId: timeline.id, resolvedDelegationFocus: focus)
+}
+
 @MainActor
 private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer) throws {
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -1020,16 +1041,44 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
                 filter: filter, expandedDetailKey: detail, activeSources: store.dataSources.activeSources,
                 visualMode: .pila, contextKeys: Set(snapshot.contextSnapshotsByKey.keys))
             precondition(projection.layoutSignature.hasExpandedDetail == (detail != nil))
-            let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
-                                      showSourceBadges: store.dataSources.hasMultipleSources,
-                                      previewSnapshot: snapshot, initialFilter: filter, initialExpandedDetailKey: detail)
-                .environment(\.localizer, loc)
-                .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
-                .environment(\.telemetryStaticRender, true)
-            let measured = ImageRenderer(content: deck).nsImage!.size.height
             let estimate = PilaLiveGeometry.metrics.chromePt + Double(projection.layoutSignature.pilaListHeightPt)
-            print("Live measured \(measured)pt, estimated \(estimate)pt")
-            precondition(abs(measured - estimate) <= 1, "Live height mismatch \(measured) vs \(estimate)")
+            func measure(_ preview: LiveSessionSnapshot) -> CGFloat {
+                let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
+                                          showSourceBadges: store.dataSources.hasMultipleSources,
+                                          previewSnapshot: preview, initialFilter: filter, initialExpandedDetailKey: detail)
+                    .environment(\.localizer, loc)
+                    .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
+                    .environment(\.telemetryStaticRender, true)
+                    .environment(\.displayScale, 2)
+                let renderer = ImageRenderer(content: deck)
+                renderer.scale = 2
+                let height = renderer.nsImage!.size.height
+                precondition(abs(height - estimate) <= 0.5, "Live height mismatch \(height) vs \(estimate)")
+                return height
+            }
+            let baseline = measure(snapshot)
+            print("Live measured \(baseline)pt, estimated \(estimate)pt")
+            if detail == nil {
+                let roots = projection.orderedRowKeys.compactMap { row -> SessionKey? in
+                    if case .root(let key) = row { return key }
+                    return nil
+                }
+                let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
+                precondition(roots.count == 3 && children.count == 1)
+                for keys in [[roots[0]], roots, children] {
+                    var titles = snapshot.titlesByKey
+                    for key in keys { titles[key] = String(repeating: "Long session title with multiple words ", count: 8) }
+                    let preview = LiveSessionSnapshot(
+                        revision: snapshot.revision, scannedAt: snapshot.scannedAt, resolution: snapshot.resolution,
+                        labels: snapshot.labels, targetsByKey: snapshot.targetsByKey, titlesByKey: titles,
+                        instructionsByKey: snapshot.instructionsByKey, contextSnapshotsByKey: snapshot.contextSnapshotsByKey,
+                        doneUnseenKeys: snapshot.doneUnseenKeys, enabledSources: snapshot.enabledSources,
+                        sourceAuthEpoch: snapshot.sourceAuthEpoch)
+                    let height = measure(preview)
+                    precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
+                }
+                print("Live 1/3 long parent titles and long relay title: 0px drift @2x")
+            }
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
@@ -1081,9 +1130,15 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
         .first { $0.key.jobId == "ui-radar-fix" }!
     capture("session-detail-expanded", detail, detail: relay.key)
 
-    let scrub = makeStore(tab: .session, notch: notch, visualMode: .pila, scrubOverVerify: true)
+    let scrub = fixture(.session)
     scrub.sessionStore.deckMode = .blackBox
-    capture("replay-scrub-over-label", scrub)
+    for (suffix, progress, single) in [("focused-empty", 0.40, true), ("over-label", 0.52, true),
+                                       ("focused-bar", 0.60, true), ("multi-bar", 0.40, false),
+                                       ("multi-label", 0.52, false)] {
+        scrub.sessionStore.replayState = focusedReplay(progress: progress, single: single)
+        precondition(scrub.sessionStore.activeReplayDelegationFocus?.progress == progress)
+        capture("replay-scrub-" + suffix, scrub)
+    }
     if notch {
         let tokens = fixture(.tokens)
         for width in [60, 95, 96, 112] {
