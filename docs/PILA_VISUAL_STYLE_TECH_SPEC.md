@@ -1,372 +1,127 @@
-# Pila Visual Style — Technical Architecture & Implementation Spec (v2.1)
+# Pila Visual Style — Technical Architecture, 120Hz Performance & Implementation Spec (v3.0)
 
-> **状态**：v2.1 终稿（经 `gpt-6.3-astra (high)` 两轮只读架构审查，已清零全部 P0 & P1 问题）
-> **关联设计文档**：[PILA_DESIGN_SYSTEM.md](./PILA_DESIGN_SYSTEM.md)
+> **状态**：v3.0 重塑方案（基于 `9608c83` 源码实证审计与 `gpt-6.3-astra (high)` 深度共识，待用户确认后启动开发）
+> **关联设计文档**：[PILA_DESIGN_SYSTEM.md](./PILA_DESIGN_SYSTEM.md) (v3.0)
 > **架构基线**：Keel v1.0（macOS 13+，SwiftUI + CoreGraphics + Core Animation，Two-Target Build：`build.sh` + `Package.swift`）
 
 ---
 
-## 1. 根因级架构设计原则
+## 1. 架构目标：把 Pila 的 120Hz 性能与信息密度做到与 `Instrument` 同级
 
-针对初稿中暴露的三类结构性问题，本技术方案确立三条单一真相源原则：
+v2.1 已经打通了三态 `TelemetryVisualMode`、全链路主题锁、`EffectiveVisualPresentation`、`AGYTheme` 7 预设同色同键、WCAG ≥ 4.5:1、以及四语本地化（全部保留不回退）。
 
-1. **单一展示能力真相源（`EffectiveVisualPresentation`）**：
-   主题锁、有效色板、触觉开关、快捷键提示、纸噪点开关、窗口圆角与 Specimen 导出配置，全部由 `TelemetryVisualMode` + `persistedThemePreset` + `colorScheme` + `isNotch` 唯一派生——**所有写入闸门、菜单、渲染、缓存键与导出入口只消费该模型，严禁各自 `if visualMode == .instrument` 零散判断**。
-2. **共享业务外壳与投影层（只替换渲染层，不复制私有逻辑）**：
-   `Cost / Tokens / Time / Live / Plan` 的数据聚合、多源占比守恒、时钟 `now`、429 冷却、隐私披露、`LiveProjection`、跳转回调与状态机（`CostDrillDownMachine`、`SessionDeckMachine`、`ChartInspectionState`）全部留在现有公共外壳中；Phase 0 先冻结共享展示 DTO 与回调签名，Pila 视图作为纯渲染组件接入。
-3. **三层解耦与可分阶段独立验证**：
-   `Sources/Core_PilaPrimitives.swift` 严格遵循 `AGENTS.md` Core 纯度规则（仅 `import Foundation`、`Double`、`Equatable`、`Sendable`）；Phase 0 产出可独立编译并通过 `swift test` + `test_model_parity.py` 的骨架与本地化键，消除并行 Track 间的隐式耦合。
+v3.0 聚焦两大硬升级：
+1. **可视化与交互内化重构**：升级 `Core_PilaPrimitives` 与 5 个 `Views_Pila*.swift` 视图，落地 Plan 280° 点环大数字主表、Live 真实 TPS 概览 + 瘦身原生拓扑、Cost 变高圆头柱 + 模型内透、Tokens `6×4` 圆点面积矩阵、Time 去重 + 24h 真实胶囊带 + Year 去假白线。
+2. **源码级 120Hz 性能重构（根治 A–G 七大瓶颈）**：实现**静态底图层 / 瞬时交互层 / 低频快照层**彻底三层分离，在 Release 配置下对标 `9608c83` 的 `Instrument`，严守 120Hz 单帧 `8.33ms` 预算。
 
 ---
 
-## 2. Core 模型与单一展示配置（`Sources/Core_Telemetry.swift`）
+## 2. 七大性能根因治理架构（基于 `9608c83` 源码实证）
 
-### 2.1 `TelemetryVisualMode` 三态能力契约
-
-```swift
-public enum TelemetryVisualMode: String, CaseIterable, Codable, Sendable {
-    case instrument, pila, classic
-
-    /// Locks Studio Theme Preset selection (single gate for UsageStore, both menus, and ⌘T).
-    public var locksThemePreset: Bool { self == .pila }
-
-    /// Enables hardware tactile haptics (Instrument & Pila both receive tactile detents).
-    public var supportsTactileHaptics: Bool { self == .instrument || self == .pila }
-
-    /// Archival paper grain applies only to Classic & Instrument.
-    public var usesArchivalGrain: Bool { self != .pila }
-
-    /// Deterministic cycle order for ⌘I: instrument -> pila -> classic -> instrument.
-    public var next: TelemetryVisualMode {
-        let all = Self.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
-    }
-
-    /// Backwards-compatible alias forwarding to `next`.
-    public var toggled: TelemetryVisualMode { next }
-}
-
-/// Single source of truth for effective theme/chrome resolution.
-public struct EffectiveVisualPresentation: Equatable, Hashable, Sendable {
-    public let visualMode: TelemetryVisualMode
-    public let persistedPreset: TelemetryThemePreset
-    public let effectivePreset: TelemetryThemePreset
-    public let isDark: Bool
-    public let isNotch: Bool
-
-    public init(
-        visualMode: TelemetryVisualMode,
-        persistedPreset: TelemetryThemePreset,
-        isDark: Bool,
-        isNotch: Bool
-    ) {
-        self.visualMode = visualMode
-        self.persistedPreset = persistedPreset
-        // Under Pila, effective preset is canonicalized so all 7 entry paths are byte-for-byte identical.
-        self.effectivePreset = visualMode.locksThemePreset ? .monolith : persistedPreset
-        self.isDark = isNotch || isDark
-        self.isNotch = isNotch
-    }
-
-    public var showsThemeShortcutHint: Bool { !visualMode.locksThemePreset }
-    public var usesArchivalGrain: Bool { visualMode.usesArchivalGrain }
-    public var popoverCornerRadius: Double { visualMode == .pila ? 18.0 : 12.0 }
-    /// Canonical specimen colophon tag so all 7 entry presets export identical Pila artifacts.
-    public var specimenColophonStyleTag: String {
-        visualMode == .pila ? "PILA" : effectivePreset.rawValue.uppercased()
-    }
-}
-```
-
-### 2.2 主题锁定的全链路唯一闸门（修补 P0 #11 & #14）
-
-1. **`Sources/UsageStore.swift`（唯一写入闸门）**：
-   - `setThemePreset(_ preset: TelemetryThemePreset)` 与 `cycleThemePreset()` 入口第一行校验：
-     ```swift
-     guard !visualMode.locksThemePreset else { return }
-     ```
-   - `loadPreferences()` 启动初始化读取 `UserDefaults` 时直接赋值给 `themePreset`（绕过写入闸门），确保无论启动时 `visualMode` 是否为 `.pila`，持久化偏好 `themePreset` 都能完整加载并在切回 `.instrument` / `.classic` 时无损恢复。
-   - 新增 `cycleVisualMode()`（转发 `setVisualMode(visualMode.next)`），`toggleVisualMode()` 保留为别名转发 `cycleVisualMode()`。
-2. **双菜单同步锁定**：
-   - **Popover `Appearance` 菜单**（`Sources/Views_Menus.swift:188-192`）：当 `store.visualMode.locksThemePreset` 为 `true` 时，保留 `Theme` 项但置灰（`isEnabled = false`，移除交互），紧随其下插入不可点说明 `loc("themeLockedByPilaNote")`；**移除 `keyFor: { $0 == .instrument ? "i" : "" }`**（不再把 `⌘I` 错误绑定到 `.instrument`），改为在 `Visual style` 下显示当前选中项，将 `⌘I` 留给全局循环器（或标注为下一个循环项）。
-   - **MenuBar 右键菜单**（`Sources/AppDelegate.swift:618-620`）：完全复用同一锁定逻辑——`store.visualMode.locksThemePreset` 为 `true` 时置灰 `Theme` 子菜单并显示 `loc("themeLockedByPilaNote")`，彻底堵死右键绕过通道。
-3. **快捷键严格守约**（`Sources/Views.swift:698-700`）：
-   - `⌘T`：若 `store.visualMode.locksThemePreset == true`，**直接消费事件并静默返回 `true`**（零偏好修改、零音效、零触觉反馈，防止给用户“按键生效了”的错觉）。
-   - `⌘I`：调用 `store.cycleVisualMode()` 按 `Instrument → Pila → Classic` 循环。
-4. **触觉全面统一到 `supportsTactileHaptics`**：
-   - 更新 `Sources/Views.swift:262, 340-347, 398`、`Sources/Views_Menus.swift:205-209`、`Sources/SpecimenExporter.swift:400` 全部从 `visualMode == .instrument` 改为 `visualMode.supportsTactileHaptics`；
-   - 更新 4 语 `craftHapticsInstrumentNote` 文案说明“适用于 Instrument 与 Pila 风格”；
-   - 明确保留全局非风格专属触觉（如顶栏最后 1 源限位反馈）不受影响。
+| 优先级 | 现状源码实证瓶颈（`9608c83`） | v3.0 根治方案 |
+|---|---|---|
+| **A · Time 连续扫图（最高体感影响）** | `Views_PilaTime.swift:305–332, 372–415, 521–562` 把小时/日 hover 直接写回 `WeekPage`/`MonthPage` 触发子树重评；`YearChart:616–648` 每次切格重建 `PilaCalendarField(year:)` 做全年 `compactMap` 并 `cells.first` 线性扫描 | 1. 悬停状态彻底移入轻隔离 `PilaChartHoverChannel`（类似 `DirectHeaderBadgeChannel`），仅局部刷新焦点环与单行读数，**父级页卡片 body 0 重评**；<br>2. Year 直接复用 `Core_PilaPrimitives` 预计算 `O(1)` `(col, row) → Cell` 坐标索引；Week (`7×24`) 与 Month (`6×7`) 同样提供 `O(1)` 网格命中 + 同格早退 |
+| **B · Black Box 60Hz 播放热路径** | `Views_SessionReplay.swift:207–224, 511–542` 顶层 60Hz `Timer` 每帧扫区间与 beam（Pila 无雷达仍在算 beam！）；`1330–1382, 1734–1746` 跨源检测每行扫 tracks 最坏 $O(N^2)$ + 多层游标重算 | 1. 预索引事件边界并缓存轨道元数据/筛选结果；<br>2. Pila 回放跳过无用雷达 beam 几何计算（仅保留 Smart Skip 所需的时间边界索引）；<br>3. 合成单一轻量游标层（保持 LTR/RTL 滚动条对齐与不遮 pill 字），仅越过事件边界才更新语义读数 |
+| **C · Live TPS 串扰整页列表** | `Views_Session.swift:1251–1264` 每次 `liveTPS` 变化都重建整个 `PilaLiveDeckInput` 与全部 13 回调，导致 `Views_PilaSession` 全列表与 Path 重排，而实际读 TPS 的仅右上 4 行 | 1. `PilaLiveDeckInput` 移除 `liveTPS`，结构投影只在结构/筛选/展开变更时更新；<br>2. 顶部 `PilaLiveThroughputStrip` 独立订阅轻量 `SessionStore.$liveTPS`（与 `Views_InstrumentSession.swift:328–347` 同架构），**仅 TPS 变化时会话列表 body 0 重评** |
+| **D · 缺 `.equatable()` 防火墙与重复投影** | `Views_Cards.swift:281–305` 派发 Pila 无 `.equatable()`；大快照与闭包混在同一 Input；`Views_Time:206–244` ↔ `Views_PilaTime:34–52` 年数据秒数来回转空时段对象 | 1. 将大 Input 拆分为 **纯值可比较的 `RenderSnapshot`（含版本/范围/日期/源/设备/主题/语言）+ 稳定路由对象 `Router`**（绝不写忽略闭包的危险 `==`，杜绝过期操作目标/epoch！）；<br>2. 五页主内容与静态图表子视图全面加上合法 `.equatable()` 防火墙；<br>3. `TimeTabView` 直接把年总秒数与预构建 `PilaYearField` 传入，消除来回转换及 `:25–28` 可见性 `id` 销毁重建 |
+| **E · 重型 CacheKey 与主线程同步冷绘** | `Views_PilaPrimitives.swift:546–558, 681–711` 的 `Artwork` 键打包完整 31/365 元素数组；Live 键混入标题/选中等非底图状态引发高频 miss，单次 miss 同步算 ~6720 次 `exp` + 1344 次圆填充 | 1. **静动态彻底分离**：底图键只含 `(pixelSize, scale, theme.cacheKey, O(1) FNV-1a geometryDigest)`，动态选中/文字/光斑全部放独立薄层；<br>2. 删除无意义的 6720 次 `exp` 预设高斯点阵，Live 概览改为轻量 20 柱缓存底图 + 单颗末柱光斑 |
+| **F · Plan 批量斜线与摘要重复构造** | `Views_PilaPrimitives.swift:354–399` 每条斜线单独 `Path` + `stroke`（9 窗口约 650 次独立 stroke）；`0%` 时 `showsMarker` 仍可能点亮首线；`UsageStore:1290–1329` 在页/脚/高度多次生成配额摘要 | 1. 合并为已用/未用 **2 个批量 `CGPath`** 并缓存进 `CachedCGTelemetryArtwork`；修复 `0%` 边界不误亮首线；<br>2. 280° 40 点开口点环（`PilaDotRingDialView`）纯静态底环走 `CachedCGTelemetryArtwork`；<br>3. 倒计时读数与静态表盘拆离，60s/15s `TimelineView` 仅刷新读数小标签 |
+| **G · 票根合成与 `NSViewRepresentable` diff** | `PilaSplitTicketCard` 嵌套 `GeometryReader` + 同色仍建 `LinearGradient` + 异形 `clipShape` + 未缓存点列 `Canvas`；`PilaGlowDotNSView.updateNSView` 未做 diff 反复重写渐变与几何 | 1. 仅在真正需要主附并读处保留双联卡，且背景纸面 + 打孔点列合并为单次缓存绘制，静态内容不做多余双重裁切；<br>2. `PilaGlowDotNSView.configure` 严格比较 `(cgColor, radial, bounds, scale)` 变化才写 `CAGradientLayer`，避免冗余图层提交；滚动出视口/隐藏/遮挡立即停帧 |
 
 ---
 
-## 3. `AGYTheme` 有效色板隔离与全入口同步（修补 P0 #5, #12, #13, #14）
+## 3. 纯 Core v3 算法与高度契约（`Sources/Core_PilaPrimitives.swift`, `Core_QuotaState.swift`, `Core_UIState.swift`）
 
-### 3.1 彻底杜绝 `self.preset` 泄漏（修补 P0 #12）
+严格保持 `import Foundation`、`Double`、`Equatable`、`Sendable`，全量单测覆盖：
 
-- **保持 `TelemetryThemePreset.allCases.count == 7` 零改动**（100% 保护 `TelemetryTests` 与 `test_agent_source_style.py`）。
-- `AGYTheme` 构造器升级（保持默认参数向后兼容旧测试调用）：
-  ```swift
-  init(
-      preset: TelemetryThemePreset = .monolith,
-      visualMode: TelemetryVisualMode = .instrument,
-      colorScheme: ColorScheme,
-      isNotch: Bool = false
-  )
-  ```
-- 内部立即构造 `presentation = EffectiveVisualPresentation(visualMode: visualMode, persistedPreset: preset, isDark: colorScheme == .dark, isNotch: isNotch)`，**`self.preset` 存储 `presentation.effectivePreset`**（而不是原始 `persistedPreset`）！
-- **所有派生方法严格只读有效配置**：
-  - 当 `visualMode == .pila` 时：`isMultiColorSpectrum = false`；`modelColor`、`bucketColor`、`bucketPattern`、`heatmapColor`、`sourceAccent`、`replayHarnessAccent`、`tokenChannelColor` 全部由 Pila 有效色板推导（保留 `singleSourcePrimary` 单源晋升能力），**保证从 7 套任意 Studio Theme 切入 Pila 后，色值、纹理、热图与 `CacheKey` 逐字节完全一致**。
-- **`CacheKey` 升级**：
-  ```swift
-  struct CacheKey: Hashable {
-      let effectivePreset: TelemetryThemePreset
-      let visualMode: TelemetryVisualMode
-      let isDark: Bool
-      let isNotch: Bool
-      let singleSourcePrimary: ExternalModelBucket?
-  }
-  ```
-  - 结合 `GPUChartEngine`（`Sources/GPUChartEngine.swift:12-19, 1338-1363`），所有光栅缓存键继续包含 `(canvasSize, displayScale, theme.cacheKey, effectiveSourcesMask, dataHash, geometrySignature)`，不混淆主题键与完整图形键。
+### 3.1 `Core_PilaPrimitives.swift` 新增/修订算法
+1. **`PilaDotRingDialLayout`（Plan 280° 40 点开口点环）**：
+   - 常量：`dotCount = 40`、`startAngleDeg = 130`、`sweepAngleDeg = 280`（开口正对底部 `50°` 放重置时间），每点精确代表 `2.5%`；
+   - 输入：`remainingFraction: Double`（`0...1`）、`expectedRemainingFraction: Double?`（来自 `Core_Telemetry.swift:38–46`）；
+   - 输出：`[PilaRingDot]`（`index`, `xNorm`, `yNorm`, `fillFraction` ∈ `[0, 1]`：确保 `0%` 全 `0`、`100%` 全 `1`，尾点精确表达 `2.5%` 内余数）、`expectedMarkerPoint: Point2D?`（外侧空心时间基准点坐标）、`paceDelta: Double?`（真实余量与应剩之差）及提前耗尽时长计算（仅可信 ETA 存在时产出）。
+2. **`PilaDailyColumnLayout`（Cost / Tokens 共用零线变高圆头柱 & 12 月变高柱）**：
+   - 复用 `PilaCalendarBarInput`（含 `dayKey`, `dayOfMonth`, `value`, `isMissing`, `isFuture`, `isToday`）与可选 `focusedValues: [Double]?`（用于模型聚焦时在同一固定纵轴内透出该模型每日贡献！）；
+   - 输出等宽、**线性映射高度**的 `[PilaDailyColumn]`（`x`, `width`, `heightFraction`, `focusedHeightFraction`, `hitMinX`, `hitMaxX`, `state: .value | .zero | .missing | .future`, `isPeak`, `isToday`）、`activeAverageFraction`（活跃日均值线）、`peakColumn`、`geometryDigest: UInt64`（O(1) 缓存键）及 `O(1)` 区间命中 `hitTest(x:)`。
+3. **`PilaTokenMatrixLayout`（Tokens `6 × 4` 模型 × 通道圆点面积矩阵）**：
+   - 输入：复用 `Core_Instruments.swift:418–455, 475–528` 的独立 Token 排序模型（Top-5 + `Other`）与真实 `link.value`（绝不使用含最小几何展宽的视觉 span）；
+   - 输出 `6` 行 × `4` 列（`cacheRead`, `input`, `output`, `cacheWrite`）共 `24` 个 `PilaMatrixCell`：统一全局最大单元基准，`radiusNorm = sqrt(value / maxCellValue)`（**圆点面积严格正比于绝对 Token 量**），极小正值标记 `isTinyNonZero = true`（空心细标），零值标记 `isZero = true`；同步输出每行总量、每列总量与占比、`geometryDigest: UInt64`。
+4. **`PilaLiveOverviewLayout`（Live 真实吞吐短柱 + 轻量委派轨）**：
+   - 取代旧 `PilaLivePathLayout`（移除固定螺旋坐标与强连白线！）；
+   - 输入：`LiveProjection`（仅用于真实根组/委派结构与 `attentionCount`）、独立的 `LiveTPSSnapshot` 仅送往吞吐短柱组件；
+   - 输出：
+     - `PilaThroughputBarsLayout`：将 `sparkline`（最多 20 样本）映射为等距圆头短柱高度 + 末柱唯一活动柔光索引 + `scopeLabel`（全局 vs 筛选口径透明标注）；
+     - `PilaTopologyStripLayout`：仅为真实含委派/Swarm 的根组输出横向短轨与分支节点（独立会话无连线；仅 1 独立会话时 `shouldShowTopology = false` 自动收起）。
+5. **`PilaTimeGridLayout`（Time Week/Month/Year O(1) 索引 & 24h 真实胶囊带）**：
+   - Week：预计算 `7 × 24` 网格，每个小时格严格分离 **`hourActiveMinutes: Int`** 与 **`containingInterval: ActiveInterval?`**（杜绝一小时格误报 4.7h 峰值）；新增 `PilaDayTimelineLayout` 按 `ActiveInterval` 精确起止生成 `[0, 1440]` 24h 胶囊段；
+   - Month：预计算 `6 × 7` O(1) 索引 + 每周右侧真实 `weekTotalSeconds`；
+   - Year：保留 `53/54 × 7`（`yearGridStartMonday`）O(1) 坐标表，**移除 `peakPath` 折线连接**，仅保留每月峰值日坐标用于细环标记，外加 `12` 个月线性变高柱（点击月柱直接进入该月，不再硬跳某峰值周）。
 
-### 3.2 `PilaSurfaceTokens`（WCAG 校验通过的完整色板结构）
-
-```swift
-struct PilaSurfaceTokens: Equatable {
-    // Surfaces
-    let canvas, cardWarm, cardCool, cardElevated: Color
-    // 4-tier inks + decorative
-    let inkPrimary, inkSecondary, readableMetaInk, decorativeInk: Color
-    // Lines & dots
-    let hairlineWarm, hairlineCool, perforationWarm, perforationCool: Color
-    // Micrographics
-    let halftoneDense, halftoneSparse, pathStroke, barcodeFill: Color
-    // Soft LED glow cores (for PilaGlowDot radial gradients only)
-    let glowBlue, glowIndigo, glowMint, glowCoral, glowRose: Color
-    // Readable signal text (>= 4.5:1 against both cardWarm & cardCool)
-    let signalTextBlue, signalTextMint, signalTextAmber, signalTextRed: Color
-    // High-contrast alert pills (Notch & Live badges, >= 4.5:1 guaranteed)
-    let errorPillBg, errorPillFg: Color
-    let waitingPillBg, waitingPillFg: Color
-    let donePillBg, donePillFg: Color
-}
-```
-- 对 `AGYTheme` 既有公共字段在 `visualMode == .pila` 时**严格按“文字消费”与“实心徽标消费”分离映射**（彻底消除文字套用浅黄/暗红徽标底导致的对比度退化）：
-  - `inkMuted` → `pila.readableMetaInk`（保证所有未重写公共小字 ≥ 5.4:1）
-  - **`signalRed` / `signalAmber` / `signalGreen` → `pila.signalTextRed` / `pila.signalTextAmber` / `pila.signalTextMint`**（保证 `Views.swift:790, 861` 浅底警告字、`NotchView.swift:254` 纯黑底红字读数与 `MenuBarContentView` 文本全部 ≥ 5.0:1）
-  - **新增实心徽标独立配对接口** `alertPillStyle(for kind: AlertPillKind) -> (bg: Color, fg: Color)`：在 Pila 下返回 `errorPillBg/Fg` (`#C22D48 / #FFFFFF`, `5.58:1`)、`waitingPillBg/Fg` (`#F5A623 / #181715`, `8.84:1`)、`donePillBg/Fg` (`#28B894 / #141517`, `7.29:1`)；`NotchView.swift:157-169, 212-227` 与 Live 实心徽标统一消费该配对接口，绝不硬编码白字配低对比底色。
-
-### 3.3 全入口 `visualMode` 同步清单（修补 P0 #13 & #14）
-
-| 入口文件 | 具体同步改动 |
-|---|---|
-| `Sources/Views.swift` | `PopoverView.theme` 传入 `visualMode: store.visualMode`；背景层按 `presentation.usesArchivalGrain` 隐藏 `ArchivalGrainOverlay()`；Footer 快捷键按 `presentation.showsThemeShortcutHint` 隐藏 `⌘T` |
-| `Sources/AppDelegate.swift` (`MenuBarPanelRootView`, `:687-699`) | 改为基于 `EffectiveVisualPresentation` 裁切圆角（`18pt` in Pila / `12pt` otherwise）与描边（Pila 下调轻至 `white 0.10 / black 0.08`） |
-| `Sources/AppDelegate.swift` (`MenuBarModel` & `MenuBarContentView`, `:186, 705-745`) | `MenuBarModel` 新增 `@Published var visualMode: TelemetryVisualMode = .instrument`，在 `AppDelegate` 启动与 `store.$visualMode` 变更时同步；`MenuBarContentView` 构造 `AGYTheme(preset: model.preset, visualMode: model.visualMode, colorScheme: colorScheme)`，并在 Pila 分支下：**空闲态 Keel Logo 使用 `theme.inkPrimary`（仅 `status.anyBusy` 时切 `theme.pila.glowBlue`）**，等待/报错文本统一使用 `theme.signalAmber` / `theme.signalRed`（即 `signalText*`，移除 `.agyStatusWaiting` 硬编码） |
-| `Sources/NotchView.swift` (`:119, 157-169, 212-227, 254`) | `darkTheme` 传入 `visualMode: store.visualMode`；实心告警 Wing 改用 `darkTheme.alertPillStyle(for:)`，纯黑底错误读数继续走 `darkTheme.signalRed`（Pila 下为 `#FF8A9D`，对比度 `9.2:1`） |
-| `Sources/SpecimenExporter.swift` & `Sources/Views_Specimen.swift` (`:427, 637`) | `activePresentation` 与 `SpecimenCardSnapshot` 新增 `visualMode: TelemetryVisualMode`；预览窗口与导出渲染消费统一 `EffectiveVisualPresentation`：`:427` 按 `presentation.usesArchivalGrain` 跳过 `ArchivalGrainOverlay()`，`:637` 改打印 `presentation.specimenColophonStyleTag`（Pila 下恒为 `PILA`，确保 7 种入口导出逐像素一致且外观切换同步保真） |
+### 3.2 高度预算与布局桶同步（`Core_QuotaState.swift`, `Core_UIState.swift`）
+- **`PlanSummaryBuilder.detailLayoutBucket`（`.pila`）**：
+  - 单源且窗口 `<= 4`：`dialRows = (count + 1) / 2`（2 列主表行），`vernierRows = 0`；
+  - 多源或窗口 `> 4`：`dialRows = min(1, count > 0 ? 1 : 0)`（每源固定最多 1 行 = 2 个主表盘），其余窗口落入 `vernierRows = min(4, max(0, count - 2))`（紧凑副表）+ `extrasMask` bit 5/6 溢出与展开标记，彻底避免 6/8/9/21 窗口桶碰撞。
+- **`PilaLiveGeometry`（`Core_UIState.swift`）**：
+  - 瘦身对齐新卡片真实高度：`topDeckPt = 118`（仅吞吐概览时 `86pt`，含真实委派轨时 `118pt`）、常态父行 `54pt`（带标签 `58pt`）、子行 `34pt`、去掉每行 `38pt` 十字阵与子行 `40pt` 哑铃占位，单屏信息量大幅提升且预测与实测 `0px` 误差。
 
 ---
 
-## 4. 纯 Core 几何与投影引擎（`Sources/Core_PilaPrimitives.swift`）
+## 4. 动效引擎与零后台开销契约（`Sources/Views_PilaPrimitives.swift`）
 
-仅 `import Foundation`，全部 `Double` / `Equatable` / `Sendable`，纳入 `Package.swift` `sources:` 并 100% 单元测试：
-
-### 4.1 模切双联纸桥几何（`PilaBridgeTicketGeometry` — 修补 P0 #1）
-- 取代错误的外缘小半圆模型，定义精确的双块纸面 + 中央实纸桥模型：
-  ```swift
-  public enum PilaSeamAxis: String, Equatable, Hashable, Sendable { case horizontalSeam, verticalSeam }
-
-  public struct PilaBridgeTicketMetrics: Equatable, Hashable, Sendable {
-      public let axis: PilaSeamAxis
-      public let outerCornerRadius: Double   // 13.0
-      public let seamGap: Double             // 11.0
-      public let bridgeLength: Double        // 20.0
-      public let bridgeFilletRadius: Double  // 5.5
-      public let dotDiameter: Double         // 1.4
-      public let dotBridgeClearance: Double  // 10.0 (guarantees zero dots over solid paper bridge)
-      public let dotOuterMargin: Double      // 14.0 (outer edge margin)
-      public let targetSlotCoverage: Double  // 0.71 (matches 02_sending reference ~71% per-side coverage)
-  }
-  ```
-- 提供纯函数 `PilaBridgeTicketGeometry.dotCenters(inWidth:height:splitOffset:metrics:)` 按单侧可用槽长与 `targetSlotCoverage` 动态推导每侧点数与均匀步距，返回左右（或上下）**两段独立点列坐标**，并证明：(1) 任意点心落在实纸桥之外、卡片边界之内；(2) 单侧点列覆盖率落在 `[0.65, 0.78]` 区间内。
-
-### 4.2 `9×9` 双层点阵与 `5×7` 离散印章字模（修补 P0 #2）
-- `PilaDotGlyphKind`: `.at`, `.braces`, `.cube`, `.prompt`, `.signal`, `.hourglass`, `.directory`, `.flag`, `.sparkle`, `.power`；
-- `PilaDotGlyphCatalog.grid(for:)` 返回 `9×9` 二维布尔前景矩阵（所有 81 格均有底点坐标，前景点叠加于其上），验证 `cube` 覆盖第 0..8 全 9 行；
-- `PilaDotStampFont.glyphPoints(for text: String)` 提供 `5×7` 离散点阵字模（支持 `0-9`, `%`, `A-Z`, `-`, `.`, 空格，其中 `0` 中心 `(2, 3)` 固定点亮），返回归一化坐标与总宽高。
-
-### 4.3 完整日历槽条形码布局（`PilaBarcodeLayout` — 修补 P0 #8）
-- 输入不再是裸 `[Double]`，而是复用 `Views_DailyChart` 语义的完整日历槽：
-  ```swift
-  public struct PilaCalendarBarInput: Equatable, Hashable, Sendable {
-      public let dayKey: String       // canonical "yyyy-MM-dd"
-      public let dayOfMonth: Int      // 1...31
-      public let value: Double        // >= 0
-      public let isMissing: Bool
-      public let isFuture: Bool
-      public let isToday: Bool
-  }
-
-  public struct PilaBarcodeBar: Equatable, Hashable, Sendable {
-      public let dayKey: String
-      public let dayOfMonth: Int
-      public let x: Double            // visual capsule minX
-      public let width: Double        // visual capsule width
-      public let hitMinX: Double      // contiguous hit interval [hitMinX, hitMaxX)
-      public let hitMaxX: Double
-      public let normalizedValue: Double
-      public let alpha: Double
-      public let isMissing: Bool
-      public let isFuture: Bool
-      public let isToday: Bool
-      public let isPeak: Bool
-  }
-  ```
-- 提供纯函数 `PilaBarcodeLayout.build(slots:availableWidth:)` 与 `PilaBarcodeLayout.hitTest(x:bars:)`:
-  - 保证所有槽按日历顺序全量保留（缺失日与零值/未来日严格区分，稀疏月 1 日与 31 日绝不塌缩成相邻柱）；
-  - 保证 `hitMinX / hitMaxX` 覆盖整条轨道且与视觉柱心严格对齐，点击缝隙平滑吸附至最近有效日柱；
-  - 保证全零、全等、单峰、28/29/30/31 天均满足 `last.x + last.width <= availableWidth` 且无 `NaN`。
-
-### 4.4 Halftone 场：连续空间场 vs 离散日历场分离（修补 P0 #3, #7, #9）
-1. **Year 离散 Halftone 场（`PilaYearHalftoneField`）**：
-   - 直接调用 `TimeLogic.yearGridStartMonday(year:)` 与 `TimeLogic.gridPosition(dayKey:startMonday:)`，动态产出 **`53` 或 `54` 列 × `7` 行**（精确覆盖 2026 年 53 列、2012 年 54 列，年外补位格标记 `isInYear = false` 不渲染、不命中）；
-   - 峰值路径 `peakPathDayKeys: [String]` 严格绑定真实 `dayKey`，悬停/点击通过 `(col, row) → dayKey` 零漂移映射。
-2. **Live 连续 Path 布局（`PilaLivePathLayout`）**：
-   - 完整页面只读输入结构体 `PilaLivePathInput`（绝不仅传裸 `LiveProjection`）：
-     ```swift
-     public struct PilaLivePathInput: Equatable, Sendable {
-         public let projection: LiveProjection
-         public let selectedRowKey: LiveRowKey?
-         public let expandedParentKeys: Set<SessionKey>
-         public let liveTPS: LiveTPSSnapshot
-     }
-
-     public enum PilaLiveNodeIdentity: Equatable, Hashable, Sendable {
-         case root(sessionKey: SessionKey)
-         case delegation(delegationKey: DelegationKey, parentSessionKey: SessionKey, childSessionKey: SessionKey?)
-     }
-
-     public struct PilaLivePathNode: Equatable, Hashable, Sendable {
-         public let rowKey: LiveRowKey
-         public let identity: PilaLiveNodeIdentity
-         public let title: String
-         public let statusTone: PilaLiveStatusTone
-         public let xNorm: Double       // clamped in [0.12, 0.88]
-         public let yNorm: Double       // clamped in [0.14, 0.86]
-         public let isPrimaryAccent: Bool // at most ONE node across the entire card
-     }
-     ```
-   - 稳定确定性排序（Needs Attention → Running → Done → Idle，同级按 `rowKey` 确定性序）；
-   - 右联最多展示 `5` 条可见索引；超出时输出 `overflowCount`（`+N MORE`），且当 `input.selectedRowKey` 落在第 6+ 位时，强制置换末位以保证选中项在 Path 卡内恒可见；
-   - `identity` 显式允许 `childSessionKey == nil` 的合法委派（匹配 `Core_UIState.swift:382-387, 539-552`），点击路由无损回派 `onSelectRoot` / `onSelectDelegation`；
-   - 左联全出血背景 Halftone 网格（满铺 `[0, 1] × [0, 1]`）由可见节点的高斯密度叠加生成，与节点交互边距完全解耦。
-
-### 4.5 Contact Physics Metaball 双切弧解算器（`PilaMetaballGeometry` — 精确原画比例）
-- 依据 `02_sending` 实测（圆心 `(362,713)/(438,682)`、间距 `82px`、半径 `22.5px`、白孔直径 `6px`）定义参数：`r1`、`r2`（近等径 `1.0 : 0.95`）、**圆心距 `distance = 3.65 × R`**、**半颈宽系数 `halfNeckRatio = 0.36`**、**内白孔半径系数 `holeRatio = 0.13`**；
-- 返回两段外圆弧 + 两段平滑三次贝塞尔连接桥 + 两孔圆心，对重叠/过远边界安全降级，保证有限值输出。
-
-### 4.6 分风格高度预算与 Plan 窗口无上限分桶（修补 P0 #5 & P1 #5）
-- **`Core_QuotaState.swift` — `PlanSummaryBuilder.detailLayoutBucket`**：
-  - `PilaPlanSourceCard` 默认展示最多 `PilaPlanConstants.maxCollapsedWindows = 6` 条窗口，超出时呈现折叠/展开控件（`+N MORE`），展开后以限高内滚动或完整行展示；
-  - 对应 `detailLayoutBucket`：
-    ```swift
-    case .pila:
-        dialRows = 0
-        // Mirrors exact collapsed visible row count (0...6); overflow flag encoded in extrasMask bit 5
-        // so 6 vs 8 vs 9 vs 21 windows never collide in PanelHeightMemory without unbounded height growth.
-        vernierRows = min(PilaPlanConstants.maxCollapsedWindows, summary.activeWindows.count)
-    ```
-    并在 `extrasMask` bit 5 标记 `hasOverflowWindows = summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows`（同时支持展开态传入 `isOverflowExpanded` 切独立桶），彻底解决 8 / 9 / 21 窗口（`MultiSourceStateTests.swift:1174-1192`）高度桶碰撞问题。
-- **`Core_UIState.swift` — 分风格 Live 高度估算参数**：
-  - 保留 `.instrument` 与 `.classic` 原有 `30pt` filterStrip 预算与 `42pt` 父行估算**零变动**；
-  - 为 `.pila` 新增独立高度配置结构体 `LiveLayoutHeightMetrics.forVisualMode(.pila)`：
-    - `filterStripPt = 34.0`、`topDeckPt = 172.0`（对应 `396 × 172pt` 左右双联 Path 卡，忠实接近原画 `762:348` 比例）；
-    - 父行预估 `68.0pt`（兼容 38pt 8 十字阵 + 上下 `12pt` 内距 + `8pt` 卡片槽距），子接力行 `46.0pt`，确保 `PanelHeightState` 在小屏、横幅、展开子任务与切换风格时无截断、无跳变。
+- **`PilaMotion` 常量表**（全量受 `PilaMotionGate` 保护，静态渲染 / Reduce Motion 强制确定终态）：
+  - `microContact`: `.spring(response: 0.287, dampingFraction: 0.62)`（精确对应 `SPRING 480, ZETA 0.62`——**仅用于** 1–2pt 按压回弹、焦点环吸附、真实委派建立的短暂 Metaball 拉颈）；
+  - `surfaceMove`: `.spring(response: 0.20, dampingFraction: 0.90)`（TabBar 共享滑动选中底片、周期/范围/过滤弹簧滑块、钻取抽屉展开，零过度晃动且支持反向打断）；
+  - `dataSettle`: `.easeOut(duration: 0.16)`（同口径新快照到达时柱高/点环/矩阵面积单调收敛，绝不超调；数值更新 `.contentTransition(.numericText())` 定宽 `140ms`）；
+- **共享滑动底片组件 `PilaSegmentedTrack`**（基于 `@Namespace` + `matchedGeometryEffect`）：
+  - 统一复用于 `PilaTabBar`（补回旧 TabBar 已有、v2 Pila 丢失的共享底片动效！）、Cost/Tokens `TODAY/WEEK/MONTH`、Time `WEEK/MONTH/YEAR`、Live `ALL/RUN/WAIT/DONE` 与 `LIVE/BLACK BOX`。
+- **单焦点持续动效与零后台 CPU**：
+  - 全页最多 1 个活跃 GPU `PilaGlowDot` 呼吸；
+  - 仅在交互连续跟随时按需唤醒 `GPUChartEngine` 驱动，空闲 `120ms` 自动停帧；隐藏、遮挡、离屏、拆卸零回调。
 
 ---
 
-## 5. 共享业务外壳、不退回状态与 120Hz 动效生命周期
-
-### 5.1 按完整页面容器冻结只读输入与回调（解决 P0 #3, #4, #6）
-
-Phase 0 在进入并行开发前，**按完整页面容器**冻结只读输入 DTO 与回调签名（且仅做最小 `private → internal` 声明开放，零行为变更）：
-1. **Cost / Tokens**（`Views_Cards.swift`）：共享 `UsageSourceSplitSummary`（`:436-472` 缺源门槛）、`selectedPeriodScope` 绑定（确保 Tokens 与 Cost 一致支持当前月 `TODAY/WEEK/MONTH` 与历史月锁定 `MONTH`）、模型聚合函数（`Views_InstrumentCost.swift:410-416` + `Core_Instruments.swift:416-423`）、全部 5 个 Workspace 列表与 Git 核验边界（`:1273-1301`）；`Views_InstrumentCost.swift:1573-1599` 抽屉接线统一归 Phase 2。
-2. **Time**（`Views_Time.swift`）：在 Phase 0 将 `:390-419` 的周投影构建函数及其返回行类型同时提为 `internal`，使 Track B 可直接调用零复制；保留 `:200, 217-239` 加载/失效/重试外壳并统一路由至 Pila 状态/骨架卡。
-3. **Live & Replay**（`Views_Session.swift` & `Views_SessionReplay.swift`）：
-   - Phase 0 在 `Views_Session.swift` 冻结 `PilaLiveDeckInput`（打包 `PilaLivePathInput` + 过滤/跳转/展开/复制/回放回调）；
-   - 空态（`Views_Session.swift:491-508`）按风格跳过通栏十字线与 `Plate IV` 落款；
-   - `Views_SessionReplay.swift`（`:270-297, 345-372`）纳入 Phase 2 集成，提供 Pila 卡片外壳与时间轴样式。
-4. **Plan**（`Views_Plan.swift`）：
-   - **Pila 分派提前至 `sourceSection` 顶层**（取得共享时钟 `now`、`phase`、`summary` 后立即分派至 `PilaPlanSourceCard`，不再藏在 `:265 / :378 / :478` 的 `.ready` 内部）；
-   - Phase 0 冻结 `PilaPlanSourceInput`（打包 `source`, `now`, `phase`, `summary`, `isAlternateCoolCard`, `actions`），使 `PilaPlanSourceCard` 完整接管 AGY / Codex / Claude Code 的所有相态（`.ready`、`.unobserved`、`.loading`、`.failed`、`.noAccount`、`.staleExpired`、429 冷却、离线与 Codex 隐私披露），彻底消灭旧源标题与分支绕过。
-5. **全状态组件**（`Views_Common.swift`）：
-   - 同时为 `TelemetryStateBox`（`:1232-1255, 1283-1296`）和 **`TelemetrySkeleton`**（`:1219-1245`）新增 Pila 形态分支，使 Cost / Tokens / Time / Live / Plan 的空态、骨架加载态与失败态 100% 统一。
-
-### 5.2 120Hz GPU 动效生命周期（修补 P1 #8）
-- `PilaGlowDot` 呼吸动画**直接复用 `Core_UIState.TelemetryAnimationGate`（`:1430-1433`）与 `AgentGlyphMotionView`（`:88-89, 190-211, 270-277`）的 `NSViewRepresentable + CALayer` 生命周期**：
-  - 响应 `viewWillMove(toWindow:)`、`viewDidMoveToWindow()`、`viewDidHide()`、`viewDidUnhide()`、`telemetryPanelVisible`、`telemetryReduceMotion`、`accessibilityReduceMotion` 与 `telemetryStaticRender`；
-  - 任何不可见/减动效/静态渲染状态下立即 `removeAllAnimations()`，保证后台 0% GPU/CPU 唤醒；
-  - 静态点阵/Halftone/Barcode 图层缓存于 `TelemetryArtworkCache`（Bounded LRU），悬停高亮为独立薄覆层，确保 ProMotion 120Hz 扫过零掉帧。
-
----
-
-## 6. 并行实施 DAG 规划（含可独立编译的 Phase 0 门禁）
-
-为防止 `Tests/test_model_parity.py`（精确校验 `Package.swift` 文件集）与本地化键在并行期间报错，调整 DAG 权属如下：
+## 5. 并行实施 DAG（确认本规范后再启动，全编码 `gpt-6.3-astra high`）
 
 ```mermaid
 flowchart LR
-    P0["Phase 0: Core Contracts, EffectivePresentation, Theme, Primitives, Shared DTOs & Compile Skeletons"]
-    TA["Track A: Cost & Tokens (Views_PilaCost / Tokens + DrillDown Pila branch)"]
-    TB["Track B: Time Halftone (Views_PilaTime)"]
-    TC["Track C: Live Path & Sending (Views_PilaSession)"]
-    TD["Track D: Plan Credentials (Views_PilaPlan)"]
-    INT["Phase 2: Chrome, Menus, AppDelegate, Notch, Specimen, Replay, Mockups & Full QA"]
+    P0["Phase 0: Core v3 Algorithms, RenderSnapshot/Router Contracts, Cached Primitives, Motion & Unit Tests"]
+    TA["Track A (--worktree): Cost & Tokens (Daily Columns + 6x4 Dot Matrix)"]
+    TB["Track B (--worktree): Time (Week O(1) + 24h Band + Year No-Line + 12m Jump)"]
+    TC["Track C (--worktree): Live & Replay (TPS Isolation + Lean Cards + Replay Perf)"]
+    TD["Track D (--worktree): Plan (280deg 40-Dot Dials + Time Ref + Secondary Arcs)"]
+    P2["Phase 2: TabBar Sliding Pill, Chrome/State Polish, Mockups & 120Hz Perf Benchmark"]
 
     P0 --> TA
     P0 --> TB
     P0 --> TC
     P0 --> TD
-    TA --> INT
-    TB --> INT
-    TC --> INT
-    TD --> INT
+    TA --> P2
+    TB --> P2
+    TC --> P2
+    TD --> P2
 ```
 
-| 阶段 / Track | Allowed Files（严格互不重叠，每阶段独立可编译、全绿） | 交付契约 |
+| 阶段 / Track | Allowed Files（互不重叠） | 核心交付 |
 |---|---|---|
-| **Phase 0**（基座，串行） | `Core_Telemetry.swift`, `Core_QuotaState.swift`, `Core_UIState.swift`, `Core_PilaPrimitives.swift`, `Theme.swift`, `Models.swift`, `Localization.swift`, `Views_PilaPrimitives.swift`, `Package.swift`, **共享接口与 `internal` 开放声明**（`Views_Time.swift` `:390-419`、共享输入 DTO 文件 `Sources/Views_PilaContracts.swift` 纳入 `Package.swift` `exclude:`）, **5 个可编译骨架** `Views_Pila{Cost,Tokens,Time,Session,Plan}.swift`, `Tests/KeelCoreTests/{PilaPrimitivesTests,InstrumentTests,MultiSourceStateTests,TelemetryTests,UIStateTests}.swift` | 冻结 `EffectiveVisualPresentation`、主题锁定规则、`PilaSurfaceTokens` & `alertPillStyle`、`Core_PilaPrimitives`、4 语全部新增键、按页面冻结的 `Views_PilaContracts.swift` 与 `Views_Time.swift` 共享周投影类型、5 个编译骨架与全套 Core 单测；Phase 0 结束即绿灯通过 `swift test` + `test_model_parity.py` + `build.sh` |
-| **Track A**（并行 `--worktree`） | `Sources/Views_PilaCost.swift`, `Sources/Views_PilaTokens.swift` | 实现 Cost 双联账本票（含 5 行 Workspace、多源守恒、日 Barcode 与独立 `PilaDrillDownCard` 组件）与 Tokens 协议流卡（含周期切段与独立模型聚合）；不碰 `Views_InstrumentCost.swift` |
-| **Track B**（并行 `--worktree`） | `Sources/Views_PilaTime.swift` | 直接调用 Phase 0 开放的周投影类型与 `Core_PilaPrimitives`，实现 Week 7×24 / Month / Year 动态 53–54 列 Halftone 场 + 峰值 Path + 节律明细 |
-| **Track C**（并行 `--worktree`） | `Sources/Views_PilaSession.swift` | 消费 `PilaLiveDeckInput` / `PilaLivePathInput`，实现左右双联全出血 Path 态势卡 + `Sending` 8 十字灯阵卡 + `Metaball` 接力桥（`3.65R` / `0.13R`） |
-| **Track D**（并行 `--worktree`） | `Sources/Views_PilaPlan.swift` | 消费 `PilaPlanSourceInput`，实现接管全相态（`.ready` / `.unobserved` / `.loading` / `.failed` / `.noAccount` / 429 / 隐私披露）的 Pila Plan 凭证卡（斜线进度 + `5×7` 点阵印章 + 超过 6 窗口折叠展开） |
-| **Phase 2**（集成与验收） | `UsageStore.swift`, `Views.swift`, `Views_Common.swift`, `Views_Cards.swift`, `Views_InstrumentCost.swift`, `Views_Time.swift`（路由接线）, `Views_Session.swift`, `Views_SessionReplay.swift`, `Views_Plan.swift`（`sourceSection` 顶层路由）, `Views_Menus.swift`, `AppDelegate.swift`, `NotchView.swift`, `SpecimenExporter.swift`, `Views_Specimen.swift`, `docs/render_mockups.swift`, `Tests/Fixtures/AgentSourceStyleTests.swift`, `Tests/test_agent_source_style.py` | 接入双菜单与 `UsageStore` 主题锁、MenuBar/Notch/Specimen 全链路同步（含 `usesArchivalGrain` 与 `PILA` 落款）、Pila Chrome/TabBar/StateBox/Skeleton/DrillDown/Replay/Plan 顶层分派、共享生产 Chrome 的 mockup 渲染与全量验证 |
+| **Phase 0**（串行基座） | `Core_PilaPrimitives.swift`, `Core_QuotaState.swift`, `Core_UIState.swift`, `Views_PilaContracts.swift`, `Views_PilaPrimitives.swift`, `Localization.swift`, `Tests/KeelCoreTests/{PilaPrimitivesTests,MultiSourceStateTests,UIStateTests}.swift` | 全部 v3 纯 Core 算法、O(1) 缓存键与坐标索引、窄 `RenderSnapshot`+`Router` 契约、`PilaMotion`/`PilaSegmentedTrack`/五大缓存可视化原语、`PilaGlowDotNSView` diff 守卫 + 全量 Core 单测绿灯 |
+| **Track A**（并行） | `Sources/Views_PilaCost.swift`, `Sources/Views_PilaTokens.swift` | Cost 变高圆头柱+模型内透+分段总带；Tokens `6×4` 模型×通道圆点面积矩阵+双口径 Cache Hit+Cliff 缺口；全 `.equatable()` + 局部悬停隔离 |
+| **Track B**（并行） | `Sources/Views_PilaTime.swift` | Week 行尾时长+去重+24h 真实胶囊带+精确小时活跃分钟；Month 周小计+口径说明；Year 去假白线+12 月变高柱进月；全 `O(1)` 局部悬停隔离 |
+| **Track C**（并行） | `Sources/Views_PilaSession.swift`, `Sources/Views_SessionReplay.swift` | 砍装饰 Path 改真实 TPS 概览（独立订阅零列表重评）+ 轻量真实委派轨 + 瘦身去 Logo 堆叠父子卡 + Metaball 瞬态动效；Replay 预索引+跳无用 beam+单游标合成优化 |
+| **Track D**（并行） | `Sources/Views_PilaPlan.swift` | 280° 40 点开口点环大数字主表（零双百分比）+ 外侧时间应剩基准点 + 提前耗尽风险文案 + 副表软弧 + Extra Usage 已花方向 + 独立时钟标签刷新 |
+| **Phase 2**（集成与实机测速） | `Views.swift`, `Views_Common.swift`, `Views_Cards.swift`, `Views_Time.swift`, `Views_Session.swift`, `Views_Plan.swift`, `UsageStore.swift`, `docs/render_mockups.swift`, `Tests/Fixtures/AgentSourceStyleTests.swift` | 接入共享滑动 TabBar、窄快照 `.equatable()` 派发、Live TPS 独立通道、Time 零来回转换、差异化状态页、全套 Light/Dark/Notch 截图与 **Release 120Hz 实机基准验收** |
 
 ---
 
-## 7. 确定性验证与回归测试矩阵（修补 P1 #8）
+## 6. 实机 120Hz 性能与多维验收矩阵（不再仅靠静态 PNG 放行）
 
 1. **Core 单元测试（`swift test`）**：
-   - `InstrumentTests` & `TelemetryTests`：验证 3 态闭环、`EffectiveVisualPresentation` 从 7 套任意 preset 切入 Pila 产出完全一致的 `effectivePreset` 与能力标、`TelemetryThemePreset.allCases.count == 7` 不变；
-   - `MultiSourceStateTests`：验证 `PlanSummaryBuilder.detailLayoutBucket(..., visualMode: .pila)` 覆盖 `0 / 6 / 8 / 9 / 21` 窗口、overflow 标记与全部非 ready 相态；
-   - `UIStateTests`：验证 Pila 分风格高度预算不改变 Classic/Instrument 原有 `30pt` 预算，且在多父行/展开子任务/横幅下正确收敛；
-   - `PilaPrimitivesTests`：
-     - `PilaBridgeTicketGeometry`：验证横/竖双缝两段点列零点落入中央实纸桥、零点越界，且单侧覆盖率落在 `[0.65, 0.78]`；
-     - `PilaDotGlyphCatalog` & `PilaDotStampFont`：验证 `cube` 占满 9 行、`0` 含中心点；
-     - `PilaBarcodeLayout`：验证 28/29/30/31 天、稀疏月（仅 1 日 & 31 日）、全零、全等值、未来日、今日标记、宽度守恒、点击缝隙命中稳定与模型聚焦后日期不变；
-     - `PilaYearHalftoneField`：验证 2026（53 列）、2012（54 列）零漏日、年外空格不可命中、峰值路径与 `dayKey` 绑定一致；
-     - `PilaLivePathLayout`：验证同 workspace 双会话、跨源同 rawId、无 `childSessionKey` 合法委派、父过滤子穿透、6+ 会话切换选中保底可见、全卡最多 1 颗主灯；
-     - `PilaMetaballGeometry`：验证默认 `3.65R` 圆心距、`0.36R` 半颈宽、`0.13R` 白孔比例及极近/极远安全边界无 `NaN`。
-2. **主题与样式矩阵测试（`Tests/Fixtures/AgentSourceStyleTests.swift` + `Tests/test_agent_source_style.py`）**：
-   - 保留既有 7 套 Studio Preset × Light/Dark/Notch 校验；
-   - 新增 Pila 矩阵校验：**从 7 套任意 `persistedPreset` 构造 `AGYTheme(..., visualMode: .pila, ...)` 产出逐字节相同色值、相同 `CacheKey`、与 Classic/Instrument 异键**；并校验所有可读文字色与 Notch 告警徽标的 sRGB 对比度 ≥ 4.5:1。
-3. **主题锁与交互防绕过测试**：
-   - 验证 Pila 模式下 `setThemePreset`、`cycleThemePreset`、Popover 菜单、MenuBar 右键菜单与 `⌘T` 均不改写 `themePreset` 且切回后恢复原值。
-4. **真实 Chrome 视觉回归（`docs/render_mockups.swift`）**：
-   - 重构 `render_mockups.swift` 共享生产 Chrome 逻辑（不再硬编码噪点与 `⌘T`），新增 `--pila <dir>`、`--dark-pila <dir>` 与 `--notch-pila <dir>`（独立覆盖纯黑物理 Notch，含耳宽 `60 / 95 / 96 / 112pt`）；
-   - 覆盖 7 个主画面 + 空态/加载/失败态 + Cost Drill-down 抽屉 + Black Box Replay + Plan 429/未观测态；人工对照 6 张原画参考帧执行 [PILA_DESIGN_SYSTEM.md](./PILA_DESIGN_SYSTEM.md) 第 8 节 8 条红线走查。
-5. **120Hz 动效与停帧实测（不以静态 PNG 冒充动效验证）**：
-   - 独立验证 `PilaGlowDot` 在面板关闭、窗口隐藏、窗口重挂、`reduceMotion` 开启与 ProMotion 120Hz 悬停扫过时的 `CALayer` 动画挂载/卸载状态（后台动画数必须为 `0`）。
-6. **全量构建与安全门禁**：
-   - `bash scripts/check.sh --build` 全绿（Universal `arm64 + x86_64`、零 `.py` 打入 `Keel.app`、严格 codesign 验签通过）。
+   - `PilaDotRingDialLayout`（0%/2.5%/50%/78%/100%、尾点余数、时间基准点与提前耗尽计算）；
+   - `PilaDailyColumnLayout`（28–31 天、12 月、真零/缺失/未来、模型聚焦固定纵轴、O(1) 命中）；
+   - `PilaTokenMatrixLayout`（6×4 严格面积比例、tiny-nonzero 空心标、零值留空、独立 Token 排序）；
+   - `PilaLiveOverviewLayout`（独立会话零连线、仅 1 独立会话收起关系区、Swarm 计数点簇、nil `childSessionKey` 委派）；
+   - `PilaTimeGridLayout`（小时活跃分钟 vs 所属连续时段分离、53/54 列、无峰值白折线、点月柱进月）。
+2. **Release 实机性能基准（同机同数据对标 `9608c83` 的 `Instrument`，120Hz 预算 `8.33ms`）**：
+   - 分开验证 8 个场景：**冷开页 / 热切页 / 连续扫过 31 日 & 366 日 / 模型聚焦 / 20 根组+委派 / 仅 TPS 变化 / 9 & 21 配额窗口 / 长时间轴回放与拖动**；
+   - 硬指标：同格移动 **0** 业务重算、扫图 **0** 底图重绘、仅 TPS 变化时会话列表 **0** body 重评、面板隐藏后 **0** Pila 动效回调、主线程 P95/P99 满足 `<= 8.33ms`。
+3. **视觉与双路验收**：
+   - Light / Dark / Pure-Black Notch（含 60/95/96/112pt 窄耳）/ Reduce Motion / 静态 Specimen 导出 / 键盘导航 / VoiceOver 全量走查；
+   - 保持 `bash scripts/check.sh --build` 全绿（Universal `arm64 + x86_64`、0 `.py`、strict codesign、DMG VALID）。
