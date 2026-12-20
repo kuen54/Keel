@@ -713,12 +713,17 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     public let expectedMarkerPoint: Point2D?
     public let geometryDigest: UInt64
 
+    private static func point(_ fraction: Double, radius: Double) -> Point2D {
+        let angle = (startAngleDeg + sweepAngleDeg * fraction) * .pi / 180
+        return Point2D(x: 0.5 + radius * cos(angle), y: 0.5 + radius * sin(angle))
+    }
+
+    static func markerPoint(_ fraction: Double) -> Point2D {
+        point(fraction, radius: 0.465)
+    }
+
     public static func build(remainingFraction: Double, expectedRemainingFraction: Double? = nil,
                              secondsToReset: Double? = nil, secondsToExhaustion: Double? = nil) -> Self {
-        func point(_ fraction: Double, radius: Double) -> Point2D {
-            let angle = (startAngleDeg + sweepAngleDeg * fraction) * .pi / 180
-            return Point2D(x: 0.5 + radius * cos(angle), y: 0.5 + radius * sin(angle))
-        }
         let remaining = remainingFraction.isFinite ? min(1, max(0, remainingFraction)) : 0
         let expected = expectedRemainingFraction.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
         let scaled = remaining * Double(dotCount)
@@ -738,7 +743,7 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
         digest.combine(early != nil)
         return Self(dots: dots, remainingFraction: remaining, expectedRemainingFraction: expected,
                     paceDelta: expected.map { remaining - $0 }, earlyDepletionSeconds: early,
-                    expectedMarkerPoint: expected.map { point($0, radius: 0.465) }, geometryDigest: digest.value)
+                    expectedMarkerPoint: expected.map(markerPoint), geometryDigest: digest.value)
     }
 }
 

@@ -10,6 +10,12 @@ struct UsageFocusScope: Equatable, Sendable {
 @MainActor
 final class ModelFocusObservable: ObservableObject {
     static let inert = ModelFocusObservable()
+    // Explicit export selection only. Never export the current pointer hover.
+    let staticTarget: ModelFocusTarget?
+
+    init(staticTarget: ModelFocusTarget? = nil) {
+        self.staticTarget = staticTarget
+    }
 
     @Published private(set) var focusedModelId: String? = nil
     @Published private(set) var focusedTarget: ModelFocusTarget? = nil
@@ -68,6 +74,24 @@ final class ModelFocusBox: ObservableObject {
     let observable = ModelFocusObservable()
 }
 
+@MainActor
+private final class PilaUsageRoutes: ObservableObject {
+    private var router: PilaUsageRouter?
+
+    func bind(actions: PilaUsageActions, scope: Binding<UsagePeriodScope>?, focus: ModelFocusObservable) -> PilaUsageRouter {
+        let select: (UsagePeriodScope) -> Void = { scope?.wrappedValue = $0 }
+        if let router {
+            router.actions = actions
+            router.onSelectScope = select
+            router.onFocus = focus.setFocusedTarget
+            return router
+        }
+        let route = PilaUsageRouter(actions: actions, onSelectScope: select, onFocus: focus.setFocusedTarget)
+        router = route
+        return route
+    }
+}
+
 struct UsageOverviewSection: View {
     @ObservedObject var store: UsageStore
     var metricOverride: DisplayTab? = nil
@@ -80,6 +104,9 @@ struct UsageOverviewSection: View {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    var staticFocus: ModelFocusObservable? = nil
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @StateObject private var pilaRoutes = PilaUsageRoutes()
     @StateObject private var modelFocusBox = ModelFocusBox()
 
     private var activeMetric: DisplayTab { metricOverride ?? store.selectedTab }
@@ -279,29 +306,30 @@ struct UsageOverviewSection: View {
         let focusObs = modelFocusBox.observable
         switch store.visualMode {
         case .pila:
-            // Each Pila page positions its own inline drawer next to its target.
-            let input = PilaUsageInput(
-                usage: usage, bundle: bundle, daily: daily, selectedScope: selectedScope,
+            let focus = isStaticRender ? staticFocus ?? focusObs : focusObs
+            let actions = PilaUsageActions(onToggleDay: onToggleDay, onToggleWorkspace: onToggleWorkspace,
+                                           onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay)
+            let router = pilaRoutes.bind(actions: actions, scope: selectedScope, focus: focus)
+            let context = PilaRenderContext(
+                revision: store.monthDataRevision, effectiveUsageSources: effectiveSources, usageFilter: usageFilter,
+                deviceScopeRevision: deviceScopeRev, theme: theme.forActiveSources(store.dataSources.activeSources,
+                    hasFable: usage.models.contains { $0.id == ExternalModelBucket.claudeFable.rawValue }).cacheKey,
+                language: loc.language)
+            let snapshot = PilaUsageRenderSnapshot(
+                context: context, metric: activeMetric, usage: usage, bundle: bundle,
+                daily: daily ?? bundle?.dailyBreakdown, selectedScope: selectedScope?.wrappedValue,
                 year: store.viewingYear, month: store.viewingMonth,
-                todayKey: store.currentCalendarIdentity().localDayKey,
-                effectiveUsageSources: effectiveSources, usageFilter: usageFilter,
-                deviceScopeRevision: deviceScopeRev, sourceBreakdown: attribution,
+                todayKey: store.currentCalendarIdentity().localDayKey, sourceBreakdown: attribution,
                 splitSummary: showSourceBadges ? UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution) : nil,
                 dailyModelSources: dailyModelSources, gitOutcomes: gitOutcomes,
-                drillDownPhase: drillDownPhase,
-                // ID-only binding is the standalone fallback. PilaModelArchive writes
-                // full targets to the observable, including all members of Other.
-                // Binding the same observable here would first publish a false single.
-                focusedModelId: .constant(nil),
-                focusObservable: focusObs, showSourceBadge: showSourceBadges,
-                actions: PilaUsageActions(
-                    onToggleDay: onToggleDay, onToggleWorkspace: onToggleWorkspace,
-                    onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay
-                )
-            )
+                drillDownPhase: drillDownPhase, focusedModel: nil, showSourceBadge: showSourceBadges,
+                canToggleDay: onToggleDay != nil, canToggleWorkspace: onToggleWorkspace != nil,
+                canCollapseDrillDown: onCollapseDrillDown != nil, canOpenReplay: onOpenReplay != nil)
             switch activeMetric {
-            case .cost: PilaCostView(input: input)
-            case .tokens: PilaTokensView(input: input)
+            case .cost:
+                PilaCostRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
+            case .tokens:
+                PilaTokensRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
             case .time, .subscription, .session: EmptyView()
             }
         case .instrument where activeMetric == .cost || activeMetric == .tokens:

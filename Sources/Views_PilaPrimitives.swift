@@ -1045,16 +1045,18 @@ struct PilaDotRingDialView: View {
     let layout: PilaDotRingDialLayout
     var resetCountdown: String?
     var isCritical = false
+    var warnsEarly = false
     var diameter: CGFloat = 144
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
     private var gate = PilaMotionGate()
 
     init(layout: PilaDotRingDialLayout, resetCountdown: String? = nil,
-         isCritical: Bool = false, diameter: CGFloat = 144) {
+         isCritical: Bool = false, warnsEarly: Bool = false, diameter: CGFloat = 144) {
         self.layout = layout
         self.resetCountdown = resetCountdown
         self.isCritical = isCritical
+        self.warnsEarly = warnsEarly
         self.diameter = diameter
     }
 
@@ -1063,11 +1065,11 @@ struct PilaDotRingDialView: View {
         let risk = isCritical ? colors.signalTextRed : colors.signalTextAmber
         let percent = Int((layout.remainingFraction * 100).rounded())
         let key = PilaArtworkKey(kind: .ring, digest: layout.geometryDigest, theme: theme.cacheKey,
-                                 variant: isCritical ? 1 : 0)
+                                 variant: isCritical ? 1 : (warnsEarly ? 2 : 0))
         ZStack {
             CachedCGTelemetryArtwork(key: key, width: diameter, height: diameter) { context, size in
                 let d = size.width
-                let filled = isCritical || layout.earlyDepletionSeconds != nil ? risk : colors.inkPrimary
+                let filled = isCritical || warnsEarly || layout.earlyDepletionSeconds != nil ? risk : colors.inkPrimary
                 let ink = resolveCGColor(filled, isDark: theme.isDark)
                 let empty = resolveCGColor(colors.decorativeInk.opacity(0.45), isDark: theme.isDark)
                 for dot in layout.dots {
@@ -1135,7 +1137,6 @@ struct PilaCompactArcRowView: View {
     var body: some View {
         let amount = pilaPermille(fraction)
         let tick = expectedFraction.flatMap { $0.isFinite ? pilaPermille($0) : nil } ?? -1
-        let key = TelemetryArtKey("pila.compactArc", ints: [amount, tick, direction == .spent ? 1 : 0], theme: theme.cacheKey)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(verbatim: label).font(.system(size: 11, weight: .medium))
@@ -1143,32 +1144,54 @@ struct PilaCompactArcRowView: View {
                 Text(verbatim: value).font(.system(size: 14, weight: .medium)).monospacedDigit()
             }
             .foregroundStyle(theme.pila.inkPrimary)
-            GeometryReader { proxy in
-                CachedCGTelemetryArtwork(key: key, width: proxy.size.width, height: 10) { context, size in
-                    let rect = CGRect(x: 0, y: 3, width: size.width, height: 4)
-                    context.setFillColor(resolveCGColor(theme.pila.decorativeInk.opacity(0.28), isDark: theme.isDark))
-                    context.addPath(pilaCapsule(rect))
-                    context.fillPath()
-                    let ink = direction == .spent ? theme.pila.inkSecondary : theme.pila.inkPrimary
-                    if amount > 0 {
-                        context.setFillColor(resolveCGColor(ink, isDark: theme.isDark))
-                        context.addPath(pilaCapsule(CGRect(x: 0, y: 3, width: size.width * CGFloat(amount) / 1000, height: 4)))
-                        context.fillPath()
-                    }
+            PilaArcArtwork(amount: amount, direction: direction, themeKey: theme.cacheKey)
+                .equatable()
+                .overlay {
                     if tick >= 0 {
-                        let x = (size.width - 1) * CGFloat(tick) / 1000
-                        context.setFillColor(resolveCGColor(theme.pila.inkPrimary, isDark: theme.isDark))
-                        context.fill(CGRect(x: x, y: 0, width: 1, height: 10))
+                        GeometryReader { proxy in
+                            theme.pila.inkPrimary.frame(width: 1)
+                                .offset(x: (proxy.size.width - 1) * CGFloat(tick) / 1000)
+                        }
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                 }
-            }
-            .frame(height: 10)
-            .accessibilityHidden(true)
+                .frame(height: 10)
+                .accessibilityHidden(true)
             if let subtitle {
                 Text(verbatim: subtitle).font(.system(size: 9, design: .monospaced)).foregroundStyle(theme.pila.readableMetaInk)
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+// Only the time reference and subtitle change on a clock tick.
+private struct PilaArcArtwork: View, Equatable {
+    let amount: Int
+    let direction: PilaCompactArcRowView.Direction
+    let themeKey: AGYTheme.CacheKey
+    @Environment(\.agyTheme) private var theme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.amount == rhs.amount && lhs.direction == rhs.direction && lhs.themeKey == rhs.themeKey
+    }
+
+    var body: some View {
+        let key = TelemetryArtKey("pila.compactArc", ints: [amount, direction == .spent ? 1 : 0], theme: themeKey)
+        GeometryReader { proxy in
+            CachedCGTelemetryArtwork(key: key, width: proxy.size.width, height: 10) { context, size in
+                let rect = CGRect(x: 0, y: 3, width: size.width, height: 4)
+                context.setFillColor(resolveCGColor(theme.pila.decorativeInk.opacity(0.28), isDark: theme.isDark))
+                context.addPath(pilaCapsule(rect))
+                context.fillPath()
+                let ink = direction == .spent ? theme.pila.inkSecondary : theme.pila.inkPrimary
+                if amount > 0 {
+                    context.setFillColor(resolveCGColor(ink, isDark: theme.isDark))
+                    context.addPath(pilaCapsule(CGRect(x: 0, y: 3, width: size.width * CGFloat(amount) / 1000, height: 4)))
+                    context.fillPath()
+                }
+            }
+        }
     }
 }
 
@@ -1547,21 +1570,33 @@ struct PilaThroughputBarsView: View {
 /// The only observer of the high-frequency channel. The list only needs the projection.
 struct PilaLiveThroughputStrip: View {
     @ObservedObject var channel: PilaLiveTPSChannel
-    @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
 
     var body: some View {
         let layout = PilaThroughputBarsLayout.build(snapshot: channel.snapshot, isFilteredScope: channel.isFilteredScope)
-        let rate = layout.isPrefillThinking ? "THINK" : layout.isObserved ? String(format: "%.1f t/s", layout.currentTPS) : "—"
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(loc(layout.isFilteredScope ? "pilaScopedTPSLabel" : "pilaGlobalTPSLabel"))
-                    .font(.system(size: 9, design: .monospaced)).foregroundStyle(theme.pila.readableMetaInk)
-                Text(verbatim: rate).font(.system(size: 18, weight: .medium)).monospacedDigit()
-                    .foregroundStyle(theme.pila.inkPrimary)
+            VStack(alignment: .leading, spacing: 4) {
+                monoText(loc(layout.isFilteredScope ? "pilaScopedTPSLabel" : "pilaGlobalTPSLabel"),
+                         9, color: theme.pila.readableMetaInk)
+                Text(verbatim: rate(layout)).font(.system(size: 19, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(theme.pila.inkPrimary).lineLimit(1).minimumScaleFactor(0.72)
             }
+            .frame(width: 94, alignment: .leading)
+            // The cached bars use physical x coordinates. Keep the SwiftUI
+            // frontier in the same coordinate space when the card mirrors.
             PilaThroughputBarsView(layout: layout)
+                .environment(\.layoutDirection, .leftToRight)
+                .frame(height: 40)
         }
+    }
+
+    private func rate(_ layout: PilaThroughputBarsLayout) -> String {
+        if layout.isPrefillThinking { return "THINK" }
+        guard layout.isObserved else { return "—" }
+        if layout.currentTPS < 0.1 { return "<0.1 t/s" }
+        if layout.currentTPS < 100 { return String(format: "%.1f t/s", layout.currentTPS) }
+        return LiveTPSTracker.formatCompactTPS(layout.currentTPS)
     }
 }
 

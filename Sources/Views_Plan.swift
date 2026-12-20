@@ -76,7 +76,26 @@ func formatQuotaBurnTooltip(
 
 // MARK: - Plan Tab View
 
+@MainActor private final class PilaPlanRoutes: ObservableObject {
+    private var routers = [AgentSource: PilaPlanSourceRouter]()
+
+    func bind(_ source: AgentSource, store: UsageStore) -> PilaPlanSourceRouter {
+        let actions = PilaPlanSourceActions(
+            onRetry: { store.refreshQuota(for: source, force: true) },
+            onToggleOverflow: { store.togglePlanOverflow(for: source) },
+            onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() })
+        if let router = routers[source] {
+            router.actions = actions
+            return router
+        }
+        let router = PilaPlanSourceRouter(actions: actions)
+        routers[source] = router
+        return router
+    }
+}
+
 struct SubscriptionView: View {
+    @StateObject private var pilaRoutes = PilaPlanRoutes()
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -118,7 +137,7 @@ struct SubscriptionView: View {
     private func planBody(now: Date) -> some View {
         let sources = store.dataSources.orderedActiveSources
         let sections = ForEach(Array(sources.enumerated()), id: \.element) { index, source in
-            sourceSection(source, index: index, now: now)
+            sourceSection(source, index: index, now: now, isSingleSource: sources.count == 1)
         }
         switch store.visualMode {
         case .pila:
@@ -142,24 +161,24 @@ struct SubscriptionView: View {
     }
 
     @ViewBuilder
-    private func sourceSection(_ source: AgentSource, index: Int, now: Date) -> some View {
+    private func sourceSection(_ source: AgentSource, index: Int, now: Date, isSingleSource: Bool) -> some View {
         let phase = store.effectiveQuotaPhase(for: source)
-        let summary = store.planSourceSummary(for: source, now: now)
+        let summary = store.planPresentationSummary(for: source, now: now)
         let topologyDriver = store.activeTopologyDriver(for: source)
         switch store.visualMode {
         case .pila:
-            PilaPlanSourceCard(input: PilaPlanSourceInput(
-                source: source, now: now, phase: phase, summary: summary,
-                isOverflowExpanded: store.expandedPlanSources.contains(source),
+            let context = PilaRenderContext(
+                revision: store.quotaClockRevision, effectiveUsageSources: store.dataSources.effectiveUsageSources,
+                usageFilter: store.dataSources.usageFilter, deviceScopeRevision: store.deviceScopeRevision,
+                theme: theme.cacheKey, language: loc.language)
+            let snapshot = PilaPlanSourceRenderSnapshot(
+                context: context, source: source, phase: phase, summary: summary,
+                isOverflowExpanded: store.expandedPlanSources.contains(source), isSingleSource: isSingleSource,
                 isAlternateCoolCard: !index.isMultiple(of: 2),
                 isAuthDisclosureExpanded: store.isPlanAuthDisclosureExpanded,
-                compact: compact, topologyDriver: topologyDriver,
-                actions: PilaPlanSourceActions(
-                    onRetry: { store.refreshQuota(for: source, force: true) },
-                    onToggleOverflow: { store.togglePlanOverflow(for: source) },
-                    onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() }
-                )
-            ))
+                compact: !isSingleSource, topologyDriver: topologyDriver)
+            PilaPlanSourceRenderedView(snapshot: snapshot, now: now, router: pilaRoutes.bind(source, store: store))
+                .equatable()
         case .classic:
             legacySection(phase, summary: summary, isFirst: index == 0, now: now,
                           topologyDriver: topologyDriver, usesDials: false)

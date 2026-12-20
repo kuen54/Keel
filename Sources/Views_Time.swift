@@ -72,6 +72,52 @@ private struct TimeToolbar: View {
     }
 }
 
+// These references own no published state. Selection and refresh status can
+// change without rebuilding the calendar or replacing its hover channels.
+@MainActor private final class PilaTimeCache: ObservableObject {
+    struct Key: Equatable {
+        let context: PilaRenderContext
+        let range: TimeRange
+        let year, month: Int
+        let today: String
+        let monday: Date?
+        let data: TimeData?
+        let seconds: [String: Int]?
+    }
+
+    private var key: Key?
+    private(set) var week: WeekTimeChartData?
+    private(set) var weekGrid: PilaTimeWeekGridLayout?
+    private(set) var monthGrid: PilaTimeMonthGridLayout?
+    private(set) var yearGrid: PilaTimeYearGridLayout?
+    private var route: PilaTimeRouter?
+
+    func prepare(_ next: Key) {
+        guard key != next else { return }
+        key = next
+        week = next.range == .week ? next.data.map {
+            .build(viewingYear: next.year, viewingMonth: next.month, resolvedWeekMonday: next.monday,
+                   timeData: $0, todayKey: next.today)
+        } : nil
+        weekGrid = week.map { .build(dayKeys: $0.dayKeys, days: next.data?.days ?? [:], todayKey: next.today) }
+        monthGrid = next.range == .month ? next.data.map {
+            .build(year: next.year, month: next.month, days: $0.days, todayKey: next.today)
+        } : nil
+        yearGrid = next.seconds.map { .build(year: next.year, secondsByDay: $0, todayKey: next.today) }
+    }
+
+    func bind(_ actions: PilaTimeActions, selectMonth: @escaping (Int) -> Void) -> PilaTimeRouter {
+        if let route {
+            route.actions = actions
+            route.onSelectMonth = selectMonth
+            return route
+        }
+        let router = PilaTimeRouter(actions: actions, onSelectMonth: selectMonth)
+        route = router
+        return router
+    }
+}
+
 struct TimeTabView: View {
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
@@ -83,9 +129,9 @@ struct TimeTabView: View {
     @State private var pilaSelection: PilaTimeInspection
     @State private var stripHeight: CGFloat = 28
 
-    init(store: UsageStore) {
+    init(store: UsageStore, initialSelection: PilaTimeSelection? = nil) {
         self.store = store
-        _pilaSelection = State(initialValue: PilaTimeInspection(scope: store.pilaTimeScope))
+        _pilaSelection = State(initialValue: PilaTimeInspection(scope: store.pilaTimeScope, target: initialSelection))
         _rangeTransition = State(initialValue: TabTransitionState(initial: store.timeRange))
     }
 
@@ -97,7 +143,7 @@ struct TimeTabView: View {
         VStack(spacing: 0) {
             switch store.visualMode {
             case .pila:
-                // PilaTimeView includes the range controls in its own measured height.
+                // Pila includes the range controls in its own measured height.
                 EmptyView()
             case .classic, .instrument:
                 TimeToolbar(range: $store.timeRange)
@@ -106,7 +152,7 @@ struct TimeTabView: View {
             }
 
             ZStack(alignment: .top) {
-                rangeContent(for: activeRange).id(activeRange)
+                rangeContent(for: activeRange).id(store.visualMode == .pila ? nil : activeRange)
                     .background(GeometryReader { Color.clear.preference(key: ContentHeightsKey.self, value: [activeKey: toolbarHeight + $0.size.height]) })
                     .transition(TelemetryMotion.tabContentTransition(direction: rangeTransition.direction, isNotch: theme.isNotch, reduceMotion: reduceMotion))
             }
@@ -140,11 +186,13 @@ struct TimeTabView: View {
     private func rangeContent(for range: TimeRange) -> some View {
         switch store.visualMode {
         case .pila:
-            let input = pilaInput(for: range)
-            VStack(spacing: 8) {
-                PilaTimeView(input: input).id(interactionScope)
-                if input.timeData != nil || input.yearData != nil {
-                    pilaTimeDisclosure(for: range)
+            PilaRouteHost(PilaTimeCache()) { cache in
+                let (snapshot, router) = pilaContent(for: range, cache: cache)
+                VStack(spacing: 8) {
+                    PilaTimeRenderedView(snapshot: snapshot, router: router).equatable()
+                    if snapshot.timeData != nil || snapshot.yearSecondsByDay != nil {
+                        pilaTimeDisclosure(for: range)
+                    }
                 }
             }
             .padding(.vertical, 8)
@@ -203,58 +251,64 @@ struct TimeTabView: View {
         }
     }
 
-    private func pilaInput(for range: TimeRange) -> PilaTimeInput {
+    private func pilaContent(for range: TimeRange, cache: PilaTimeCache) -> (PilaTimeRenderSnapshot, PilaTimeRouter) {
         let scope = store.pilaTimeScope
         let todayKey = store.currentCalendarIdentity().localDayKey
         let year = range == .year ? store.viewingTimeYear : store.viewingYear
         let month = store.viewingMonth
         let data = range == .year ? nil : store.activeTimeData(for: range)
-        let week = range == .week ? data.map {
-            WeekTimeChartData.build(viewingYear: year, viewingMonth: month, resolvedWeekMonday: store.resolvedWeekMonday,
-                                    timeData: $0, todayKey: todayKey)
-        } : nil
-        let yearData: TimeData?
+        let phase = range == .year ? store.effectiveYearPhase : nil
+        let seconds: [String: Int]? = phase == .empty ? [:] : phase?.value
+        let context = PilaRenderContext(
+            revision: range == .year ? store.yearTimeDataRevision : store.monthDataRevision,
+            effectiveUsageSources: store.dataSources.effectiveUsageSources, usageFilter: store.dataSources.usageFilter,
+            deviceScopeRevision: store.deviceScopeRevision, theme: theme.cacheKey, language: loc.language)
+        cache.prepare(.init(context: context, range: range, year: year, month: month, today: todayKey,
+                            monday: range == .week ? store.resolvedWeekMonday : nil, data: data, seconds: seconds))
+        let week = cache.week
         let loading, failed, canDecrement, canIncrement: Bool
         switch range {
         case .week, .month:
-            yearData = nil
             loading = monthLoading
             failed = monthFailed
             canDecrement = range == .month || week?.canDecrement == true
             canIncrement = range == .month ? !store.isCurrentMonth : week?.canIncrement == true
         case .year:
-            let phase = store.effectiveYearPhase
-            // Like YearPhaseContainer, keep cached days visible and draw an empty
-            // calendar only for a confirmed empty year. The yearly feed has totals only.
-            let days: [String: Int]? = phase == .empty ? [:] : phase.value
-            yearData = days.map { totals in
-                TimeData(gapMinutes: 0, days: totals.mapValues { DayTimeUsage(intervals: [], totalSeconds: $0) })
-            }
-            loading = phase == .idle || phase.isLoading
-            failed = phase.hasFailedWithoutValue
+            loading = phase == .idle || phase?.isLoading == true
+            failed = phase?.hasFailedWithoutValue == true
             canDecrement = year > 1970
             canIncrement = year < store.currentCalendarYear
         }
-        return PilaTimeInput(
-            timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
-            timeData: data, yearData: yearData,
-            selection: pilaSelection.selection(in: scope, week: week?.dayKeys ?? []), weekChartData: week,
+        let snapshot = PilaTimeRenderSnapshot(
+            context: context, timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
+            timeData: data, weekChartData: week, weekGrid: cache.weekGrid, monthGrid: cache.monthGrid,
+            yearSecondsByDay: seconds, yearGrid: cache.yearGrid,
+            selection: pilaSelection.selection(in: scope, week: week?.dayKeys ?? []),
             canDecrementRange: canDecrement, canIncrementRange: canIncrement,
-            isLoading: loading, loadFailed: failed, effectiveUsageSources: store.dataSources.effectiveUsageSources,
-            actions: PilaTimeActions(
-                onSelectRange: { store.timeRange = $0 },
-                onDecrementRange: { step(range, by: -1) },
-                onIncrementRange: { step(range, by: 1) },
-                onRetry: {
-                    if range == .year { store.loadYearTime(year, force: true) }
-                    else { store.refresh(force: true) }
-                },
-                onSelectDay: { selection in
-                    guard scope == store.pilaTimeScope else { return }
-                    selectDay(selection, in: range)
-                }
-            )
-        )
+            isLoading: loading, loadFailed: failed)
+        let actions = PilaTimeActions(
+            onSelectRange: { store.timeRange = $0 },
+            onDecrementRange: { step(range, by: -1) },
+            onIncrementRange: { step(range, by: 1) },
+            onRetry: {
+                if range == .year { store.loadYearTime(year, force: true) }
+                else { store.refresh(force: true) }
+            },
+            onSelectDay: { selection in
+                guard scope == store.pilaTimeScope else { return }
+                selectDay(selection, in: range)
+            })
+        let router = cache.bind(actions) { month in
+            guard !isStaticRender, scope == store.pilaTimeScope, store.timeRange == .year,
+                  year == store.viewingTimeYear, (1...12).contains(month),
+                  AppDate.formatDayKey(year: year, month: month, day: 1) <= store.currentCalendarIdentity().localDayKey
+            else { return }
+            let offset = (year - store.viewingYear) * 12 + month - store.viewingMonth
+            if offset != 0 { store.navigateMonth(offset: offset) }
+            guard store.viewingYear == year, store.viewingMonth == month else { return }
+            store.timeRange = .month
+        }
+        return (snapshot, router)
     }
 
     private func step(_ range: TimeRange, by offset: Int) {

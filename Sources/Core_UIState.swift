@@ -113,6 +113,7 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
     public let hasExpandedOrphanDetail: Bool
     public let hasExpandedMore: Bool
     public let pilaListHeightPt: Int
+    public let hasPilaTopology: Bool
     public let isOverflow: Bool
     public let viewportHeightBucket: Int // 0 (<360pt), 1 (360..<520pt), 2 (>=520pt)
 
@@ -151,7 +152,8 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
         hasExpandedMore: Bool,
         isOverflow: Bool,
         viewportHeightBucket: Int = 2,
-        pilaListHeightPt: Int = 0
+        pilaListHeightPt: Int = 0,
+        hasPilaTopology: Bool = false
     ) {
         self.filter = filter
         self.isEmpty = isEmpty
@@ -159,6 +161,7 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
         self.hasExpandedDetail = hasExpandedDetail
         self.hasExpandedOrphanDetail = hasExpandedOrphanDetail
         self.hasExpandedMore = hasExpandedMore
+        self.hasPilaTopology = hasPilaTopology
         self.pilaListHeightPt = isEmpty || isOverflow ? 0 : min(Int(PanelHeightBudget.notchMaxWindowHeight), max(0, pilaListHeightPt))
         self.viewportHeightBucket = min(2, max(0, viewportHeightBucket))
         if isEmpty {
@@ -288,6 +291,14 @@ enum PilaLiveGeometry {
 
     static func topDeckHeight(hasTopology: Bool) -> Double {
         hasTopology ? topologyTopDeckPt : compactTopDeckPt
+    }
+
+    static func chromeHeight(hasTopology: Bool) -> Double {
+        metrics.filterStripPt + topDeckHeight(hasTopology: hasTopology)
+    }
+
+    static func listHeight(budget: Double, hasTopology: Bool) -> Double {
+        max(120, budget - chromeHeight(hasTopology: hasTopology))
     }
 
     static func hasTags(_ group: LiveRootGroupProjection, hasContext: Bool) -> Bool {
@@ -443,7 +454,8 @@ public struct LiveProjection: Equatable, Sendable {
         activeSources: Set<AgentSource> = Set(AgentSource.allCases),
         visualMode: TelemetryVisualMode = .instrument,
         contextKeys: Set<SessionKey> = [],
-        codexAvailable: Bool = false
+        codexAvailable: Bool = false,
+        pilaContentBudget: Double? = nil
     ) -> LiveProjection {
         let cap = max(1, maxOrdinaryChildrenPerParent)
         let roots = SessionLogic.topLevelSessions(resolution.sessions)
@@ -729,7 +741,14 @@ public struct LiveProjection: Equatable, Sendable {
                 + Double(moreRowCount) * metrics.moreRowPt
                 + ((activeDetailVisible || activeOrphanDetailVisible) ? metrics.detailDrawerPt : 0)
         }
-        let available = availableListHeightPt.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        // hasAnyDelegation includes filtered-out groups and omits swarm-only roots.
+        let hasTopology = visualMode == .pila && (!visibleRelays.isEmpty || rootGroupByKey.values.contains {
+            $0.session.swarmWorkerCount > 0 || !$0.allChildren.isEmpty || $0.orphanDelegation != nil
+        })
+        let listHeight = visualMode == .pila ? pilaContentBudget.map {
+            PilaLiveGeometry.listHeight(budget: $0, hasTopology: hasTopology)
+        } ?? availableListHeightPt : availableListHeightPt
+        let available = listHeight.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
         let overflowThreshold = max(visualMode == .pila ? 120 : 160, available ?? Double(overflowEstimatedHeightPt))
         let signature = LiveLayoutSignature(
             filter: filter,
@@ -744,8 +763,9 @@ public struct LiveProjection: Equatable, Sendable {
             hasExpandedOrphanDetail: activeOrphanDetailVisible,
             hasExpandedMore: activeExpandedMore,
             isOverflow: estHeight >= overflowThreshold,
-            viewportHeightBucket: LiveLayoutSignature.bucketForAvailableListHeight(availableListHeightPt),
-            pilaListHeightPt: visualMode == .pila ? Int(estHeight) : 0
+            viewportHeightBucket: LiveLayoutSignature.bucketForAvailableListHeight(listHeight),
+            pilaListHeightPt: visualMode == .pila ? Int(estHeight) : 0,
+            hasPilaTopology: hasTopology
         )
 
         return LiveProjection(

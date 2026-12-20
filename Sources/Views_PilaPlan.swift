@@ -381,12 +381,38 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     private func dial(_ window: PlanWindowSummary) -> some View {
         let diameter: CGFloat = snapshot.compact ? 134 : 144
+        let depletion = window.pilaDepletion(updatedAt: summary.updatedAt)
         return PilaPlanStaticDial(
-            window: window, depletion: window.pilaDepletion(updatedAt: summary.updatedAt),
+            title: window.pilaTitle, coverage: window.pilaCoverage, remaining: window.pilaRemaining,
+            isCritical: window.pilaCritical, warnsEarly: depletion != nil,
             diameter: diameter, themeKey: snapshot.context.theme, language: snapshot.context.language
         )
         .equatable()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(dialAccessibility(window, depletion: depletion))
         .overlay(alignment: .bottom) {
+            // The elapsed-time reference moves between samples. Keep it and
+            // the pace/ETA text out of the cached 40-dot face.
+            ZStack {
+                if let pace = window.pace {
+                    let marker = PilaDotRingDialLayout.markerPoint(pace.expectedRemainingFraction)
+                    Circle().stroke(theme.pila.inkSecondary, lineWidth: 1.2)
+                        .frame(width: diameter * 0.039, height: diameter * 0.039)
+                        .offset(x: diameter * (marker.x - 0.5), y: diameter * (marker.y - 0.5))
+                }
+                if let depletion {
+                    Text(verbatim: depletion.text(loc))
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(window.pilaCritical ? theme.pila.signalTextRed : theme.pila.signalTextAmber)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: diameter * 0.94)
+                        .offset(y: diameter * 0.445)
+                } else if let pace = window.pace {
+                    PilaPlanPaceReadout(pace: pace).offset(y: diameter * 0.445)
+                }
+            }
+            .frame(width: diameter, height: diameter)
+            .accessibilityHidden(true)
             if let resetAt = window.resetAt {
                 let duration = formatQuotaResetDuration(resetAt, now: now).uppercased()
                 Text(verbatim: String(format: loc("planResetShortFmt"), duration))
@@ -401,6 +427,16 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
         .accessibilityElement(children: .combine)
         .modifier(burnHelp(window))
+    }
+
+    private func dialAccessibility(_ window: PlanWindowSummary, depletion: PilaPlanDepletion?) -> String {
+        var parts = [window.pilaTitle, String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)]
+        if let detail = depletion?.text(loc) ?? window.pilaPace(loc) { parts.append(detail) }
+        if let eta = window.secondsToExhaustion {
+            parts.append(String(format: loc("planETAA11yFmt"), formatQuotaBurnETADuration(eta)))
+        }
+        parts.append(window.pilaCoverage)
+        return parts.joined(separator: ", ")
     }
 
     private func burnHelp(_ window: PlanWindowSummary) -> PlanStaticSafeHoverModifier {
@@ -611,67 +647,45 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 // The clock overlay is outside both equality boundaries. Even the 40-point
 // geometry is built only when the snapshot inputs to this column change.
 private struct PilaPlanStaticDial: View, Equatable {
-    let window: PlanWindowSummary
-    let depletion: PilaPlanDepletion?
+    let title, coverage: String
+    let remaining: Int
+    let isCritical, warnsEarly: Bool
     let diameter: CGFloat
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
-        let layout = PilaDotRingDialLayout.build(
-            remainingFraction: Double(window.pilaRemaining) / 100.0,
-            expectedRemainingFraction: window.pace?.expectedRemainingFraction,
-            secondsToReset: depletion?.secondsToReset, secondsToExhaustion: depletion?.secondsToExhaustion
-        )
-        return VStack(spacing: 2) {
-            PilaPlanDialHeader(window: window)
-            PilaPlanStaticDialFace(layout: layout, isCritical: window.pilaCritical, diameter: diameter,
-                                   themeKey: themeKey, language: language)
+        VStack(spacing: 2) {
+            PilaPlanDialHeader(title: title, coverage: coverage)
+            PilaPlanStaticDialFace(remaining: remaining, isCritical: isCritical, warnsEarly: warnsEarly,
+                                   diameter: diameter, themeKey: themeKey, language: language)
                 .equatable()
-                .overlay {
-                    if layout.earlyDepletionSeconds == nil, let pace = window.pace {
-                        PilaPlanPaceReadout(pace: pace)
-                            .offset(y: diameter * 0.445)
-                    }
-                }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-    }
-
-    private var accessibilityText: String {
-        let loc = Localizer(language: language)
-        var parts = [window.pilaTitle, String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)]
-        if let detail = depletion?.text(loc) ?? window.pilaPace(loc) { parts.append(detail) }
-        if let eta = window.secondsToExhaustion {
-            parts.append(String(format: loc("planETAA11yFmt"), formatQuotaBurnETADuration(eta)))
-        }
-        parts.append(window.pilaCoverage)
-        return parts.joined(separator: ", ")
     }
 }
 
 private struct PilaPlanStaticDialFace: View, Equatable {
-    let layout: PilaDotRingDialLayout
-    let isCritical: Bool
+    let remaining: Int
+    let isCritical, warnsEarly: Bool
     let diameter: CGFloat
     let themeKey: AGYTheme.CacheKey
     let language: AppLanguage
 
     var body: some View {
-        PilaDotRingDialView(layout: layout, resetCountdown: nil, isCritical: isCritical, diameter: diameter)
+        PilaDotRingDialView(layout: .build(remainingFraction: Double(remaining) / 100),
+                            isCritical: isCritical, warnsEarly: warnsEarly, diameter: diameter)
     }
 }
 
 private struct PilaPlanDialHeader: View {
-    let window: PlanWindowSummary
+    let title, coverage: String
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
         VStack(spacing: 3) {
-            monoText(window.pilaTitle, 9, weight: .medium, color: theme.pila.inkPrimary, tracking: 0.4)
+            monoText(title, 9, weight: .medium, color: theme.pila.inkPrimary, tracking: 0.4)
                 .lineLimit(1).truncationMode(.middle)
-            monoText(window.pilaCoverage, 8, color: theme.pila.readableMetaInk, tracking: 0.3)
+            monoText(coverage, 8, color: theme.pila.readableMetaInk, tracking: 0.3)
                 .lineLimit(1).truncationMode(.tail)
         }
     }

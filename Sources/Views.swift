@@ -72,7 +72,8 @@ struct PanelHeightKey: Hashable, Sendable {
     static func defaultLiveLayoutSignature(
         for snapshot: LiveSessionSnapshot, activeSources: Set<AgentSource>, visualMode: TelemetryVisualMode,
         availableListHeightPt: Double? = nil,
-        usesLargeTypeForChildren: Bool = false
+        usesLargeTypeForChildren: Bool = false,
+        pilaContentBudget: Double? = nil
     ) -> LiveLayoutSignature {
         LiveProjection.build(
             resolution: snapshot.resolution,
@@ -83,7 +84,8 @@ struct PanelHeightKey: Hashable, Sendable {
             usesLargeTypeForChildren: usesLargeTypeForChildren,
             activeSources: activeSources,
             visualMode: visualMode,
-            contextKeys: visualMode == .pila ? Set(snapshot.contextSnapshotsByKey.keys) : []
+            contextKeys: visualMode == .pila ? Set(snapshot.contextSnapshotsByKey.keys) : [],
+            pilaContentBudget: pilaContentBudget
         ).layoutSignature
     }
 
@@ -232,11 +234,10 @@ struct PopoverView: View {
         self.onQuit = onQuit
         self.onClose = onClose
         let tab = store.selectedTab, deckMode = store.sessionStore.deckMode
-        let initialListHeight = store.visualMode == .pila
-            ? Self.availableListHeight(store: store, budget: Self.contentBudget(store: store)) : nil
+        let initialBudget = store.visualMode == .pila ? Double(Self.contentBudget(store: store)) : nil
         let liveSig = PanelHeightKey.defaultLiveLayoutSignature(
             for: store.sessionStore.liveSnapshot, activeSources: store.dataSources.activeSources, visualMode: store.visualMode,
-            availableListHeightPt: initialListHeight
+            pilaContentBudget: initialBudget
         )
         let liveHint = (store.sessionStore.jumpHint != nil)
         let replay = store.sessionStore.replayState, rBucket = PanelHeightKey.replayBucket(for: replay), rPhase = PanelHeightKey.replayContentPhase(for: replay)
@@ -246,8 +247,9 @@ struct PopoverView: View {
                                              replayBucketOverride: rBucket, replayContentPhaseOverride: rPhase,
                                              replayHasTargetNoticeOverride: rNotice)
         let initialHeight: Double
-        if let initialListHeight, tab == .session, deckMode == .live, !liveSig.isEmpty {
-            initialHeight = PilaLiveGeometry.metrics.chromePt + (liveSig.isOverflow ? initialListHeight : Double(liveSig.pilaListHeightPt))
+        if let initialBudget, tab == .session, deckMode == .live, !liveSig.isEmpty {
+            let chrome = PilaLiveGeometry.chromeHeight(hasTopology: liveSig.hasPilaTopology)
+            initialHeight = liveSig.isOverflow ? initialBudget : chrome + Double(liveSig.pilaListHeightPt)
         } else {
             initialHeight = 460
         }
@@ -303,21 +305,21 @@ struct PopoverView: View {
         return CGFloat(max(PanelHeightBudget.minContentHeight, budget - extra))
     }
 
-    private static func availableListHeight(store: UsageStore, budget: CGFloat) -> Double {
-        max(120, Double(budget) - LiveLayoutHeightMetrics.forVisualMode(store.visualMode).chromePt)
-    }
-
     private var maxContentHeight: CGFloat {
         Self.contentBudget(store: store, hostHeight: popoverHostScreenHeight, notchHeight: notchVM?.closedNotchSize.height ?? 32)
     }
     private var liveAvailableListHeightPt: Double {
-        Self.availableListHeight(store: store, budget: maxContentHeight)
+        if store.visualMode == .pila {
+            return PilaLiveGeometry.listHeight(budget: maxContentHeight, hasTopology: liveLayoutSignature.hasPilaTopology)
+        }
+        return max(120, maxContentHeight - LiveLayoutHeightMetrics.forVisualMode(store.visualMode).chromePt)
     }
 
     private func defaultLiveSignature(for snapshot: LiveSessionSnapshot) -> LiveLayoutSignature {
         PanelHeightKey.defaultLiveLayoutSignature(
             for: snapshot, activeSources: store.dataSources.activeSources, visualMode: store.visualMode,
-            availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren
+            availableListHeightPt: liveAvailableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren,
+            pilaContentBudget: store.visualMode == .pila ? Double(maxContentHeight) : nil
         )
     }
 
@@ -617,7 +619,7 @@ struct PopoverView: View {
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
             if let source = store.dataSources.singleActiveSource {
-                let tier = store.planSourceSummary(for: source).planTier
+                let tier = store.planPresentationSummary(for: source).planTier
                 if let badge = formatPlanTierBadge(tier) {
                     let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
@@ -786,7 +788,7 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
 
 private struct NotchHeaderSources: View {
     @ObservedObject var store: UsageStore
-    @ObservedObject var sessionStore: SessionStore
+    let sessionStore: SessionStore
     let showsWordmark: Bool
     @Environment(\.agyTheme) private var theme
     @Environment(\.displayScale) private var displayScale
@@ -808,7 +810,7 @@ private struct NotchHeaderSources: View {
 }
 
 private struct LiveHeaderCountView: View {
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     var body: some View { monoText(String(format: loc("liveTagFmt"), sessionStore.filteredLiveCount), 9.5, weight: .semibold, color: theme.inkSecondary).lineLimit(1) }

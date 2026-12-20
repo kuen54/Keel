@@ -1289,7 +1289,9 @@ class UsageStore: ObservableObject {
 
     var activePlanUpdatedAt: Date? {
         // A single footer timestamp must not overstate the freshness of older sources.
-        planSourceSummaries().compactMap { $0.isSampleTimestampFallback ? nil : $0.updatedAt }.min()
+        let now = Date()
+        return dataSources.orderedActiveSources.map { planPresentationSummary(for: $0, now: now) }
+            .compactMap { $0.isSampleTimestampFallback ? nil : $0.updatedAt }.min()
     }
 
     func quotaBurnProjector(for source: AgentSource) -> QuotaBurnProjector {
@@ -1316,17 +1318,46 @@ class UsageStore: ObservableObject {
         expandedPlanSources.formSymmetricDifference([source])
     }
 
+    // Height, header, footer and source cards share one projection per main
+    // queue turn. Never memoize arbitrary date queries or span a reset.
+    private struct PlanPresentation {
+        let phase: QuotaPhase<OAuthUsage>
+        let burn: QuotaBurnProjector
+        let now: Date
+        let summary: PlanSourceSummary
+    }
+    private var planPresentations = [AgentSource: PlanPresentation]()
+
+    func planPresentationSummary(for source: AgentSource, now: Date = Date()) -> PlanSourceSummary {
+        guard visualMode == .pila else { return planSourceSummary(for: source, now: now) }
+        let phase = effectiveQuotaPhase(for: source)
+        let burn = quotaBurnProjector(for: source)
+        if let entry = planPresentations[source], entry.phase == phase, entry.burn == burn,
+           abs(now.timeIntervalSince(entry.now)) < 1,
+           !entry.summary.activeWindows.contains(where: {
+               guard let reset = $0.resetAt else { return false }
+               return (entry.now < reset) != (now < reset)
+           }) {
+            return entry.summary
+        }
+        if planPresentations.isEmpty {
+            DispatchQueue.main.async { [weak self] in self?.planPresentations.removeAll(keepingCapacity: true) }
+        }
+        let summary = PlanSummaryBuilder.buildSourceSummary(
+            source: source, phase: phase.mapSnapshot { $0.asPlanQuotaSnapshot() }, burnProjector: burn, now: now)
+        planPresentations[source] = PlanPresentation(phase: phase, burn: burn, now: now, summary: summary)
+        return summary
+    }
+
     var activePlanLayoutBucket: PlanFlatLayoutBucket {
         let now = Date()
+        let isSingleSource = dataSources.orderedActiveSources.count == 1
         return PlanFlatLayoutBucket(selection: dataSources) { source in
-            let phase = effectiveQuotaPhase(for: source).mapSnapshot { $0.asPlanQuotaSnapshot() }
-            let summary = PlanSummaryBuilder.buildSourceSummary(
-                source: source, phase: phase, burnProjector: quotaBurnProjector(for: source), now: now
-            )
+            let summary = planPresentationSummary(for: source, now: now)
             return PlanSummaryBuilder.detailLayoutBucket(
-                for: summary, snapshot: phase.snapshot, visualMode: visualMode,
-                isOverflowExpanded: expandedPlanSources.contains(source)
-            )
+                for: summary, snapshot: effectiveQuotaPhase(for: source).snapshot?.asPlanQuotaSnapshot(),
+                visualMode: visualMode, isOverflowExpanded: expandedPlanSources.contains(source),
+                isSingleSource: isSingleSource)
         }
     }
 

@@ -532,8 +532,8 @@ struct SessionTabView: View {
                         PilaStateCard(glyph: .flag, title: loc(hintKey))
                             .padding(.horizontal, 12).padding(.bottom, 8)
                     }
-                    PilaLiveDeckHost(sessionStore: sessionStore) { tps in
-                        pilaInput(projection: proj, snapshot: snap, liveTPS: tps)
+                    PilaRouteHost(PilaLiveLifetime()) { lifetime in
+                        pilaDeck(projection: proj, snapshot: snap, lifetime: lifetime)
                     }
                     .onDisappear { monitorState.setPathHover(nil) }
                 }
@@ -741,8 +741,7 @@ struct SessionTabView: View {
         dispatchDeck(.selectFilterProjected(filter, projection: projection))
     }
 
-    private func pilaInput(projection: LiveProjection, snapshot: LiveSessionSnapshot,
-                           liveTPS: LiveTPSSnapshot) -> PilaLiveDeckInput {
+    private func pilaDeck(projection: LiveProjection, snapshot: LiveSessionSnapshot, lifetime: PilaLiveLifetime) -> some View {
         let actions = PilaLiveDeckActions(
             onSelectFilter: selectFilter,
             onSelectDeckMode: switchDeckMode,
@@ -791,16 +790,33 @@ struct SessionTabView: View {
                 monitorState.setPathHover(row.map { hoverBox.observable.rowState(for: $0) })
             }
         )
-        return PilaLiveDeckInput(
-            pathInput: PilaLivePathInput(projection: projection, selectedRowKey: deck.selectedRowKey,
-                                         expandedParentKeys: deck.expandedMoreParents, liveTPS: liveTPS,
-                                         titlesByKey: snapshot.titlesByKey),
-            snapshot: snapshot, filter: deck.filter, deckMode: activeDeckMode,
-            expandedDetailKey: deck.expandedDetailKey, expandedOrphanKey: expandedOrphanKey,
-            showSourceBadges: showSourceBadges, codexHandlerAvailable: codexHandlerAvailable,
-            hoverBox: isStaticRender ? nil : hoverBox, copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox,
-            actions: actions
-        )
+        let router = lifetime.bind(actions)
+        let context = PilaRenderContext(
+            revision: snapshot.revision, effectiveUsageSources: sessionStore.activeSources,
+            usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
+        let render = PilaLiveRenderSnapshot(
+            context: context, projection: projection,
+            topology: lifetime.topology(for: projection, titles: snapshot.titlesByKey),
+            titlesByKey: snapshot.titlesByKey, instructionsByKey: snapshot.instructionsByKey,
+            contextSnapshotsByKey: snapshot.contextSnapshotsByKey, sourceAuthEpoch: snapshot.sourceAuthEpoch,
+            selectedRowKey: deck.selectedRowKey, expandedParentKeys: deck.expandedMoreParents,
+            filter: deck.filter, deckMode: activeDeckMode, expandedDetailKey: deck.expandedDetailKey,
+            expandedOrphanKey: expandedOrphanKey, showSourceBadges: showSourceBadges,
+            codexAvailable: codexHandlerAvailable && snapshot.enabledSources.contains(.codex))
+        let channel = lifetime.channel
+        if isStaticRender { channel.update(sessionStore.liveTPS, isFilteredScope: false) }
+        return PilaLiveRenderedView(snapshot: render, router: router, tpsChannel: channel,
+                                    hoverBox: isStaticRender ? nil : hoverBox,
+                                    copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox)
+            .equatable()
+            .background {
+                if !isStaticRender {
+                    Color.clear.onReceive(sessionStore.$liveTPS.removeDuplicates()) { tps in
+                        // The monitor aggregates all enabled agents even when the list is filtered.
+                        channel.update(tps, isFilteredScope: false)
+                    }
+                }
+            }
     }
 
     private func openPilaReplay(_ row: LiveRowKey, fingerprint: DelegationActionFingerprint?) {
@@ -1248,20 +1264,26 @@ struct SessionTabView: View {
 
 // MARK: - Static-Render-Safe Lifecycle & Subscriptions
 
-// Keep high-frequency TPS ticks local to the Pila deck, outside projection and layout reconciliation.
-private struct PilaLiveDeckHost: View {
-    let sessionStore: SessionStore
-    let input: (LiveTPSSnapshot) -> PilaLiveDeckInput
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @State private var liveTPS: LiveTPSSnapshot?
+@MainActor private final class PilaLiveLifetime: ObservableObject {
+    let channel = PilaLiveTPSChannel()
+    private var router: PilaLiveRouter?
+    private var cached: (LiveProjection, [SessionKey: String], PilaTopologyStripLayout)?
 
-    var body: some View {
-        if isStaticRender {
-            PilaLiveDeckView(input: input(sessionStore.liveTPS))
-        } else {
-            PilaLiveDeckView(input: input(liveTPS ?? sessionStore.liveTPS))
-                .onReceive(sessionStore.$liveTPS.removeDuplicates()) { liveTPS = $0 }
+    func bind(_ actions: PilaLiveDeckActions) -> PilaLiveRouter {
+        if let router {
+            router.actions = actions
+            return router
         }
+        let route = PilaLiveRouter(actions: actions)
+        router = route
+        return route
+    }
+
+    func topology(for projection: LiveProjection, titles: [SessionKey: String]) -> PilaTopologyStripLayout {
+        if let cached, cached.0 == projection, cached.1 == titles { return cached.2 }
+        let result = PilaTopologyStripLayout.build(projection: projection, titlesByKey: titles)
+        cached = (projection, titles, result)
+        return result
     }
 }
 

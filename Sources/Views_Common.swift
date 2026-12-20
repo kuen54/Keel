@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import QuartzCore
 
@@ -126,11 +127,57 @@ struct LogoShape: Shape {
     func path(in rect: CGRect) -> SwiftUI.Path { AGYLogo.swiftUIPath(in: rect) }
 }
 
+// Keep router ownership one level below the shell whose methods the actions
+// capture. Otherwise the router retains a copy of its own @StateObject.
+struct PilaRouteHost<Lifetime: ObservableObject, Content: View>: View {
+    @StateObject private var lifetime: Lifetime
+    private let content: (Lifetime) -> Content
+
+    init(_ lifetime: @autoclosure @escaping () -> Lifetime, @ViewBuilder content: @escaping (Lifetime) -> Content) {
+        _lifetime = StateObject(wrappedValue: lifetime())
+        self.content = content
+    }
+
+    var body: some View { content(lifetime) }
+}
+
 // MARK: - Source command strip
+
+// Chrome reads the structural snapshot (including relay counts) and source
+// selection. Subscribing to the entire SessionStore would also deliver TPS.
+@propertyWrapper
+struct SessionChrome: DynamicProperty {
+    let wrappedValue: SessionStore
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @StateObject private var changes = Changes()
+
+    init(wrappedValue: SessionStore) { self.wrappedValue = wrappedValue }
+
+    mutating func update() { changes.observe(staticRender ? nil : wrappedValue) }
+
+    private final class Changes: ObservableObject {
+        let objectWillChange = ObservableObjectPublisher()
+        private weak var store: SessionStore?
+        private var subscription: AnyCancellable?
+
+        func observe(_ next: SessionStore?) {
+            guard next !== store else { return }
+            store = next
+            subscription = nil
+            guard let next else { return }
+            subscription = Publishers.Merge4(
+                next.$liveSnapshot.dropFirst().map { _ in () },
+                next.$activeSources.dropFirst().map { _ in () },
+                next.$keelLiveStatus.dropFirst().map { _ in () },
+                next.$filteredLiveCount.dropFirst().map { _ in () }
+            ).sink { [weak self] in self?.objectWillChange.send() }
+        }
+    }
+}
 
 struct AgentCommandStrip: View {
     @ObservedObject var store: UsageStore
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     var iconSize: CGFloat = 13.5
     var bridgeWidth: CGFloat = 10
     @Environment(\.agyTheme) private var theme
@@ -225,7 +272,7 @@ struct AgentCommandStrip: View {
 
 struct SingleSourceHeader: View {
     let source: AgentSource
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
@@ -1569,14 +1616,16 @@ private struct HairlineSelectionStrip<Value: Hashable, Cell: View>: View {
 struct TelemetryTabBar: View {
     let items: [DisplayTab]
     @Binding var selection: DisplayTab
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     let loc: Localizer
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
         switch theme.visualMode {
         case .pila:
-            PilaTabStrip(items: items, selection: $selection, sessionStore: sessionStore, loc: loc)
+            PilaTabStrip(items: items, selection: $selection,
+                         statuses: sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] },
+                         count: sessionStore.filteredLiveCount, loc: loc)
         case .classic, .instrument:
             legacyBody
         }
@@ -1617,14 +1666,16 @@ struct TelemetryTabBar: View {
 private struct PilaTabStrip: View {
     let items: [DisplayTab]
     @Binding var selection: DisplayTab
-    @ObservedObject var sessionStore: SessionStore
+    let statuses: [AgentLiveIndicatorState]
+    let count: Int
     let loc: Localizer
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Namespace private var selectionPlate
+    var motion = PilaMotionGate()
     @State private var hovered: DisplayTab?
 
     private var liveIndicator: (alert: AlertPillKind?, running: Bool, label: String) {
-        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
         if statuses.contains(where: \.hasError) { return (.error, false, loc("sourceError")) }
         if statuses.contains(where: \.isWaiting) { return (.waiting, false, loc("sourceWaiting")) }
         if statuses.contains(where: \.hasDoneUnseen) { return (.done, false, loc("badgeDone")) }
@@ -1634,7 +1685,6 @@ private struct PilaTabStrip: View {
 
     var body: some View {
         let indicator = liveIndicator
-        let count = sessionStore.filteredLiveCount
         let colors = theme.pila
         HStack(spacing: 2) {
             ForEach(Array(items.enumerated()), id: \.element) { index, tab in
@@ -1648,23 +1698,28 @@ private struct PilaTabStrip: View {
                     if tab == .session {
                         if let alert = indicator.alert {
                             let style = theme.alertPillStyle(for: alert)
-                            monoText("\(count)", 8.5, weight: .semibold, color: style.fg, tabular: true)
+                            let tag = alert == .error ? "ERR" : (alert == .waiting ? "WAIT" : "DONE")
+                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
+                            monoText(tag, 8.5, weight: .semibold, color: style.fg)
                                 .padding(.horizontal, 4).padding(.vertical, 1)
                                 .background(style.bg, in: Capsule())
                         } else if indicator.running || count > 0 {
                             if indicator.running {
-                                PilaGlowDot(color: colors.glowBlue, size: 7, breathing: true)
+                                PilaGlowDot(color: colors.glowBlue, size: 7, breathing: !selected)
                             }
                             monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
                         }
                     }
                 }
                 .fixedSize()
+                .padding(.horizontal, 6)
                 .frame(maxWidth: .infinity, minHeight: 27)
                 .background {
-                    if selected || hovered == tab {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(selected ? colors.cardWarm : colors.cardElevated)
+                    if selected {
+                        Capsule().fill(colors.cardWarm)
+                            .matchedGeometryEffect(id: "pilaTab", in: selectionPlate)
+                    } else if hovered == tab {
+                        Capsule().fill(colors.cardElevated)
                     }
                 }
                 .modifier(TelemetryStaticSafeActionModifier(
@@ -1677,6 +1732,7 @@ private struct PilaTabStrip: View {
                 ))
             }
         }
+        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
         .padding(.horizontal, 12)
     }
 }

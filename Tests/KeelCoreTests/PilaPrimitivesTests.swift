@@ -512,6 +512,22 @@ struct PilaFoundationTests {
         }
     }
 
+    @Test func pilaLiveBudgetFollowsVisibleTopology() {
+        let solo = SessionInfo(pid: 1, sessionId: "solo", cwd: "/work", status: .busy)
+        let swarm = SessionInfo(pid: 2, sessionId: "swarm", cwd: "/work", status: .idle, swarmWorkerCount: 2)
+        func signature(_ filter: SessionStatusFilter) -> LiveLayoutSignature {
+            LiveProjection.build(resolution: .init(sessions: [solo, swarm]), labels: [:], doneUnseenKeys: [],
+                                 filter: filter, visualMode: .pila, pilaContentBudget: 490).layoutSignature
+        }
+        let all = signature(.all), running = signature(.running)
+        #expect(!all.hasAnyDelegation && all.hasPilaTopology)
+        #expect(!running.hasPilaTopology)
+        #expect(all.viewportHeightBucket == 0)
+        #expect(running.viewportHeightBucket == 1)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 152)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 120)
+    }
+
     @Test func topology() throws {
         let parent = SessionInfo(pid: 1, sessionId: "root", cwd: "/work", status: .busy)
         let other = SessionInfo(pid: 2, sessionId: "same workspace", cwd: "/work", status: .busy)
@@ -521,7 +537,9 @@ struct PilaFoundationTests {
             let resolution = DelegationResolution(sessions: roots, delegationsByParent: [parent.sessionKey: children])
             let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
                                                   filter: .all, activeSources: sources, visualMode: .pila)
-            return .build(projection: projection)
+            let layout = PilaTopologyStripLayout.build(projection: projection)
+            #expect(projection.layoutSignature.hasPilaTopology == layout.shouldShowTopology)
+            return layout
         }
         #expect(!strip([parent]).shouldShowTopology)
         #expect(strip([parent, other]).tracks.isEmpty)

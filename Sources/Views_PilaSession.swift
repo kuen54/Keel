@@ -122,7 +122,7 @@ struct PilaLiveRenderedView: View, Equatable {
         return PilaCard(tone: .cool) {
             VStack(spacing: 0) {
                 HStack(spacing: 14) {
-                    PilaRateStrip(channel: tpsChannel)
+                    PilaLiveThroughputStrip(channel: tpsChannel)
                     VStack(alignment: .trailing, spacing: 5) {
                         monoText(String(format: loc("liveTagFmt"), topology.totalActiveRoots), 10,
                                  weight: .medium, color: theme.pila.inkPrimary, tabular: true)
@@ -377,38 +377,6 @@ extension PilaLiveStatusTone {
         case .done: return "DONE"
         case .idle: return ""
         }
-    }
-}
-
-private struct PilaRateStrip: View {
-    @ObservedObject var channel: PilaLiveTPSChannel
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let layout = PilaThroughputBarsLayout.build(snapshot: channel.snapshot, isFilteredScope: channel.isFilteredScope)
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                monoText(loc(layout.isFilteredScope ? "pilaScopedTPSLabel" : "pilaGlobalTPSLabel"),
-                         9, color: theme.pila.readableMetaInk)
-                Text(verbatim: rate(layout)).font(.system(size: 19, weight: .medium)).monospacedDigit()
-                    .foregroundStyle(theme.pila.inkPrimary).lineLimit(1).minimumScaleFactor(0.72)
-            }
-            .frame(width: 94, alignment: .leading)
-            // The cached bars use physical x coordinates. Keep the SwiftUI
-            // frontier in the same coordinate space when the card mirrors.
-            PilaThroughputBarsView(layout: layout)
-                .environment(\.layoutDirection, .leftToRight)
-                .frame(height: 40)
-        }
-    }
-
-    private func rate(_ layout: PilaThroughputBarsLayout) -> String {
-        if layout.isPrefillThinking { return "THINK" }
-        guard layout.isObserved else { return "—" }
-        if layout.currentTPS < 0.1 { return "<0.1 t/s" }
-        if layout.currentTPS < 100 { return String(format: "%.1f t/s", layout.currentTPS) }
-        return LiveTPSTracker.formatCompactTPS(layout.currentTPS)
     }
 }
 

@@ -181,7 +181,7 @@ struct PilaModelFocusObserver<Content: View>: View {
 
     var body: some View {
         let target = focus.observable == nil ? focus.fallback : observable.focusedTarget
-        content(visible && !staticRender ? focus.resolved(target) : nil)
+        content(staticRender ? focus.resolved(observable.staticTarget) : (visible ? focus.resolved(target) : nil))
     }
 }
 

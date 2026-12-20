@@ -61,7 +61,8 @@ private func dailyMock(_ source: AgentSource, codexWorkspace: String, fiveWorksp
             remaining -= count
             return WorkspaceUsage(name: item.0, cost: cost * item.1, tokens: count, sessions: max(1, Int(item.1 * scale * 10)))
         }
-        let cliffs = source == .antigravity && index % 3 == 0 ? 2 : 0
+        let cliffEvents = [2: 1, 6: 2, 10: 3, 13: 1, 15: 2]
+        let cliffs = source == .antigravity ? cliffEvents[index, default: 0] : 0
         return DailyUsage(dateString: String(format: "2026-12-%02d", index + 1), day: index + 1, cost: cost,
                           totalTokens: tokens, models: rows, cacheCliffs: cliffs,
                           cacheCliffCost: Double(cliffs) * 0.85, workspaces: usage)
@@ -286,7 +287,7 @@ func populateSessions(_ s: UsageStore) {
             "a1aa0001-0000-0000-0000-000000000001": 94.2,
             "019cf5a1-cdx-run-0001": 48.4,
         ],
-        sparkline: [52, 68, 84, 79, 96, 118, 134, 152, 168.4, 156, 138, 146, 142.6],
+        sparkline: [32, 53, 47, 67, 81, 71, 44, 52, 68, 84, 79, 96, 118, 134, 152, 168.4, 156, 138, 146, 142.6],
         isWorking: true,
         shouldShowInNotch: true,
         shouldShowInMenuBar: true,
@@ -482,7 +483,8 @@ func makeStore(
     geminiUsed: Double = 22,
     claudeUsed: Double = 64,
     codexWorkspace: String = "Yab",
-    fiveWorkspaces: Bool = false
+    fiveWorkspaces: Bool = false,
+    usageSources: Set<AgentSource> = demoSources
 ) -> UsageStore {
     let s = UsageStore(nowProvider: { demoDate }, enabledExternalSourcesOverride: [],
                        syncEnabledOverride: false, skipInitialSystemProbes: true)
@@ -495,7 +497,7 @@ func makeStore(
     s.displayMode = notch ? .notch : .menubar
     s.hasOAuthToken = true
     s.selectedTab = tab
-    let dailyBySource = AgentSource.allCases.map {
+    let dailyBySource = AgentSource.allCases.filter(usageSources.contains).map {
         (source: $0, daily: dailyMock($0, codexWorkspace: codexWorkspace, fiveWorkspaces: fiveWorkspaces))
     }
     let merged = ExternalParsersLogic.combineAttributedDailyBreakdowns(dailyBySource)
@@ -515,7 +517,9 @@ func makeStore(
     let (month, monthSplit) = period(from: calendar.yearMonthKey)
     let activity = timeMock()
     let workspaceCount = (codexWorkspace == "Yab" ? 4 : 3) + (fiveWorkspaces ? 1 : 0)
-    precondition(activity.overlaps && month.models.count == 8 && month.workspaces.count == workspaceCount)
+    if usageSources == demoSources {
+        precondition(activity.overlaps && month.models.count == 8 && month.workspaces.count == workspaceCount)
+    }
     s.today = today
     s.week = week
     s.month = month
@@ -534,7 +538,7 @@ func makeStore(
     let nowTs = Date()
     let quotas = externalQuotas(nowTs)
     s.setPreviewMultiSource(
-        state: DataSourceSelectionState(enabledSources: demoSources, activeSources: demoSources),
+        state: DataSourceSelectionState(enabledSources: demoSources, activeSources: usageSources),
         hasLocalData: [.antigravity: true, .codex: true, .claudeCode: true],
         quotas: [
             .codex: .ready(snapshot: quotas.codex, source: .live, updatedAt: nowTs, notice: .none),
@@ -604,6 +608,8 @@ struct DemoPopover: View {
     var notch: Bool = false
     var earWidth: CGFloat = 112
     var expandedDetail: DelegationKey?
+    var staticFocus: ModelFocusObservable?
+    var selectedDay: PilaTimeSelection?
 
     private var theme: AGYTheme {
         AGYTheme(preset: store.themePreset, visualMode: store.visualMode,
@@ -723,10 +729,11 @@ struct DemoPopover: View {
                         onToggleDay: { _, _ in },
                         onToggleWorkspace: { _ in },
                         onCollapseDrillDown: {},
-                        onOpenReplay: { _ in }
+                        onOpenReplay: { _ in },
+                        staticFocus: staticFocus
                     )
                 case .time:
-                    TimeTabView(store: store)
+                    TimeTabView(store: store, initialSelection: selectedDay)
                 case .session:
                     SessionTabView(
                         sessionStore: store.sessionStore,
@@ -843,6 +850,8 @@ struct DemoNotch: View {
     let loc: Localizer
     var earWidth: CGFloat = 112
     var expandedDetail: DelegationKey?
+    var staticFocus: ModelFocusObservable?
+    var selectedDay: PilaTimeSelection?
 
     // Inverse of PopoverView.earWidth, including the 6pt clearance on each side.
     static func cameraWidth(for earWidth: CGFloat) -> CGFloat {
@@ -936,7 +945,8 @@ struct DemoNotch: View {
     // Height checks measure the app window without the gallery's two captioned pills.
     var expandedPanel: some View {
         let shape = NotchShape(topCornerRadius: NotchShape.open.top, bottomCornerRadius: NotchShape.open.bottom)
-        return DemoPopover(store: store, loc: loc, dark: true, notch: true, earWidth: earWidth, expandedDetail: expandedDetail)
+        return DemoPopover(store: store, loc: loc, dark: true, notch: true, earWidth: earWidth,
+                           expandedDetail: expandedDetail, staticFocus: staticFocus, selectedDay: selectedDay)
             .fixedSize()
             .padding(.bottom, 14)
             .background(shape.fill(.black))
@@ -1023,14 +1033,15 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
         makeStore(tab: tab, range: range, notch: notch, preset: .google, visualMode: .pila,
                   fiveWorkspaces: fiveWorkspaces)
     }
-    func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112, detail: DelegationKey? = nil) {
+    func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112, detail: DelegationKey? = nil,
+                 focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil) {
         let name = (notch ? "notch-pila-" : "pila-") + suffix
         let size: CGSize
         if notch {
-            let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail).expandedPanel
+            let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail, staticFocus: focus, selectedDay: day).expandedPanel
             size = render(name, panel, to: dir, maxHeightBudget: budget)
         } else {
-            let panel = DemoPopover(store: store, loc: loc, dark: dark, expandedDetail: detail)
+            let panel = DemoPopover(store: store, loc: loc, dark: dark, expandedDetail: detail, staticFocus: focus, selectedDay: day)
             size = render(name, panel, to: dir, maxHeightBudget: budget)
         }
         if store.selectedTab == .session && store.sessionStore.deckMode == .live {
@@ -1041,7 +1052,11 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
                 filter: filter, expandedDetailKey: detail, activeSources: store.dataSources.activeSources,
                 visualMode: .pila, contextKeys: Set(snapshot.contextSnapshotsByKey.keys))
             precondition(projection.layoutSignature.hasExpandedDetail == (detail != nil))
-            let estimate = PilaLiveGeometry.metrics.chromePt + Double(projection.layoutSignature.pilaListHeightPt)
+            let signature = projection.layoutSignature
+            let topology = PilaTopologyStripLayout.build(projection: projection, titlesByKey: snapshot.titlesByKey)
+            precondition(!signature.isOverflow && signature.hasPilaTopology == topology.shouldShowTopology)
+            precondition(signature.hasPilaTopology == (suffix != "session-compact"))
+            let estimate = PilaLiveGeometry.chromeHeight(hasTopology: signature.hasPilaTopology) + Double(signature.pilaListHeightPt)
             func measure(_ preview: LiveSessionSnapshot) -> CGFloat {
                 let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
                                           showSourceBadges: store.dataSources.hasMultipleSources,
@@ -1064,8 +1079,9 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
                     return nil
                 }
                 let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
-                precondition(roots.count == 3 && children.count == 1)
-                for keys in [[roots[0]], roots, children] {
+                precondition(roots.count == (signature.hasPilaTopology ? 3 : 1))
+                precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
+                for keys in (signature.hasPilaTopology ? [[roots[0]], roots, children] : [roots]) {
                     var titles = snapshot.titlesByKey
                     for key in keys { titles[key] = String(repeating: "Long session title with multiple words ", count: 8) }
                     let preview = LiveSessionSnapshot(
@@ -1077,16 +1093,32 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
                     let height = measure(preview)
                     precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
                 }
-                print("Live 1/3 long parent titles and long relay title: 0px drift @2x")
+                print("Live long titles (\(roots.count) parents, \(children.count) relays): 0px drift @2x")
             }
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
     }
 
-    capture("cost", fixture(.cost, fiveWorkspaces: true))
+    let cost = fixture(.cost, fiveWorkspaces: true)
+    capture("cost", cost)
+    let top = cost.month!.models.max { $0.cost < $1.cost }!
+    capture("cost-focused", cost, focus: ModelFocusObservable(staticTarget: .single(top.id)))
     capture("session", fixture(.session))
-    capture("plan", fixture(.subscription))
+    let compact = fixture(.session)
+    compact.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]))
+    capture("session-compact", compact)
+    let multi = fixture(.subscription)
+    multi.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity, .codex]))
+    let sections = multi.activePlanLayoutBucket.sections
+    precondition(sections.count == 2 && sections.allSatisfy { $0.layout.dialRows == 1 })
+    precondition(sections.first?.layout.vernierRows == 2)
+    capture("plan", multi)
+    let single = fixture(.subscription)
+    single.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity]))
+    let bucket = single.activePlanLayoutBucket.sections.first!.layout
+    precondition(bucket.dialRows == 2 && bucket.vernierRows == 0)
+    capture("plan-single-source", single)
 
     let loading = fixture(.cost)
     loading.currentMonthLoadPhase = .loading(cached: nil)
@@ -1145,8 +1177,14 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
             capture("ear-\(width)", tokens, earWidth: CGFloat(width))
         }
     }
-    capture("tokens", fixture(.tokens))
-    capture("time-week", fixture(.time, .week))
+    let tokens = fixture(.tokens)
+    precondition(tokens.month!.cacheCliffs == 9 && tokens.dailyBreakdown!.filter { $0.cacheCliffs > 0 }.count == 5)
+    precondition(PilaTokenMatrixLayout.build(models: tokens.month!.models).rows.count == 6)
+    capture("tokens", tokens)
+    let week = fixture(.time, .week)
+    let day = PilaTimeSelection(dayKey: "2026-12-11", hour: 14)
+    precondition(week.activeTimeData(for: .week)?.days[day.dayKey]?.intervals.isEmpty == false)
+    capture("time-week", week, day: day)
     capture("time-month", fixture(.time, .month))
     capture("time-year", fixture(.time, .year))
 
@@ -1154,14 +1192,15 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     empty.currentMonthLoadPhase = .empty
     capture("empty", empty)
 
-    // Use the three-workspace dataset for the expanded drawer, as in v23.
-    let drill = makeStore(tab: .cost, notch: notch, preset: .google, visualMode: .pila, codexWorkspace: "mia")
+    // Use a two-source month with three models and three workspaces for the open drawer.
+    let drill = makeStore(tab: .cost, notch: notch, preset: .google, visualMode: .pila, codexWorkspace: "mia",
+                          usageSources: [.codex, .claudeCode])
     let workspace = drill.month!.workspaces.first { $0.name == "Keel" }!
     let target = CostDrillDownTarget.workspace(name: workspace.name, expectedCostUSD: workspace.cost)
     let sessions = [
         SessionSummaryDigest(id: "s1", title: "Keel usage audit", workspaceLabel: workspace.name,
-                             topology: .swarm, dominantModel: .neon, durationSec: 940, costUSD: 64.20,
-                             totalTokens: 4_200_000, isPlayable: true, source: .antigravity),
+                             topology: .solo, dominantModel: .other, durationSec: 940, costUSD: 64.20,
+                             totalTokens: 4_200_000, isPlayable: true, source: .codex),
     ]
     drill.costDrillDown = CostDrillDownState(phase: .loaded(target: target, sessions: sessions), generation: 1)
     capture("drilldown", drill)

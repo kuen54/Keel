@@ -187,7 +187,10 @@ enum AgentSourceStyleTests {
                 precondition(theme.signalRed == p.signalTextRed && theme.signalGreen == p.signalTextMint
                              && theme.signalAmber == p.signalTextAmber && theme.accent == p.signalTextBlue, context)
                 let inks = [p.inkPrimary, p.inkSecondary, p.readableMetaInk]
-                for ink in inks { checkContrast(ink, p.canvas) }
+                for ink in inks {
+                    checkContrast(ink, p.canvas)
+                    checkContrast(ink, p.cardElevated)
+                }
                 for ink in inks + [p.signalTextBlue, p.signalTextMint, p.signalTextAmber, p.signalTextRed] {
                     checkContrast(ink, p.cardWarm)
                     checkContrast(ink, p.cardCool)
