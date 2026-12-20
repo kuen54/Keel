@@ -183,24 +183,7 @@ struct PanelHeightKey: Hashable, Sendable {
         let deckMode: SessionDeckMode = tab == .session ? (sessionDeckModeOverride ?? store.sessionStore.deckMode) : .live
         let isLive = (tab == .session && deckMode == .live), isBB = (tab == .session && deckMode == .blackBox)
 
-        let planBucket: PlanFlatLayoutBucket? = {
-            guard tab == .subscription else { return nil }
-            guard store.visualMode == .pila else { return store.activePlanLayoutBucket }
-            let now = Date()
-            let single = store.dataSources.activeSources.count == 1
-            return PlanFlatLayoutBucket(selection: store.dataSources) { source in
-                let summary = store.planPresentationSummary(for: source, now: now).pilaDisplayOrder(single: single)
-                let bucket = PlanSummaryBuilder.detailLayoutBucket(
-                    for: summary, snapshot: store.effectiveQuotaPhase(for: source).snapshot?.asPlanQuotaSnapshot(),
-                    visualMode: .pila, isOverflowExpanded: store.expandedPlanSources.contains(source),
-                    isSingleSource: single)
-                guard summary.status == .ready,
-                      summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows,
-                      PilaPlanWindows(summary, isSingleSource: single).presentationRisk != nil else { return bucket }
-                return PlanDetailLayoutBucket(detailPhase: bucket.detailPhase, dialRows: bucket.dialRows,
-                                              vernierRows: bucket.vernierRows, extrasMask: bucket.extrasMask | (1 << 12))
-            }
-        }()
+        let planBucket = tab == .subscription ? store.activePlanLayoutBucket : nil
 
         let phase: Int = {
             switch tab {

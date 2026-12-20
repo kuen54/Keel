@@ -677,6 +677,7 @@ struct LiveTelemetryTests {
             now: 2010.0 // lastAge=10s <= 12s -> 1000 / 10 = 100.0 t/s
         )
         #expect(abs(warmInitial.currentTPS - 100.0) < 1e-6)
+        #expect(!warmInitial.isStale)
 
         let warmDecay1 = b2aTracker.update(
             busySessionIds: ["sub"],
@@ -685,6 +686,7 @@ struct LiveTelemetryTests {
             now: 2014.0 // lastAge=14s > 12s, dt=4s -> 100 * 0.88^2 = 77.44 t/s
         )
         #expect(abs(warmDecay1.currentTPS - (100.0 * pow(0.88, 2.0))) < 1e-4)
+        #expect(warmDecay1.isStale)
 
         // 3. Branch 2a: same-step streaming refresh (same stepIndex, outputTokens increased) even at lastAge > 12s
         let streamedUpdate = [
@@ -697,6 +699,10 @@ struct LiveTelemetryTests {
             now: 2016.0 // same stepIndex=5 with higher outputTokens=1500 -> refreshes to 150.0 t/s without age penalty
         )
         #expect(abs(streamSnap.currentTPS - 150.0) < 1e-6)
+        #expect(streamSnap.activeGeneratingCount == 0 && !streamSnap.isStale)
+        #expect(streamSnap.pilaPresentation.currentTPS == 150)
+        let unchanged = b2aTracker.update(busySessionIds: ["sub"], samplesBySession: ["sub": streamedUpdate], now: 2018)
+        #expect(unchanged.currentTPS > 0 && unchanged.isStale)
 
         // 4. Branch 2a: > 90s expiry
         // Cold start at age = 91s -> expires out of Branch 2a (and Branch 3 35s window) -> 0.0 t/s
@@ -716,12 +722,38 @@ struct LiveTelemetryTests {
             now: 2089.0 // age = 89s <= 90s -> Branch 2a active (decayed for 77s past 12s threshold)
         )
         #expect(beforeExpiry.currentTPS > 0.5)
+        #expect(beforeExpiry.isStale)
         let afterExpiry = warmExpiry.update(
             busySessionIds: ["exp-sub"],
             samplesBySession: ["exp-sub": singleExplicit],
             now: 2091.0 // age = 91s > 90s -> Branch 4 decays prevTPS by dt = 2s (0.88x)
         )
         #expect(abs(afterExpiry.currentTPS - (beforeExpiry.currentTPS * 0.88)) < 1e-4)
+        #expect(afterExpiry.isStale)
+    }
+
+    @Test func observedProgressRequiresANewRate() {
+        var tracker = LiveTPSTracker()
+        let first = OutputTokenSample(stepIndex: 1, timestamp: 100, outputTokens: 200, durationSeconds: 2)
+        let second = OutputTokenSample(stepIndex: 2, timestamp: 104, outputTokens: 300, durationSeconds: 3)
+        func tick(_ samples: [OutputTokenSample], _ now: Double) -> LiveTPSSnapshot {
+            tracker.update(busySessionIds: ["a"], samplesBySession: ["a": samples], now: now)
+        }
+        let cold = tick([first], 115)
+        #expect(cold.currentTPS > 0 && cold.isStale)
+        let advanced = tick([first, second], 117)
+        #expect(!advanced.isStale && advanced.pilaPresentation.currentTPS == 100)
+        #expect(tick([first, second], 119).isStale)
+        let outside = OutputTokenSample(stepIndex: 3, timestamp: 80, outputTokens: 400, durationSeconds: 4)
+        #expect(tick([first, second, outside], 121).isStale)
+        let expired = OutputTokenSample(stepIndex: 3, timestamp: 105, outputTokens: 400, durationSeconds: 4)
+        #expect(tick([expired], 196).isStale)
+        tracker.reset()
+        #expect(tick([first, second], 117).isStale)
+        tracker.reset()
+        #expect(!tick([first], 112).isStale)
+        let penalized = tick([second], 117)
+        #expect(penalized.currentTPS > 0 && penalized.currentTPS < 100 && penalized.isStale)
     }
 
     // MARK: - Multi-tool Transcript Turn Completion

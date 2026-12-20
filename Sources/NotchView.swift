@@ -143,15 +143,10 @@ struct CompactNotchView: View {
     private var loc: Localizer { Localizer(language: store.language) }
     private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true) }
 
-    private var rightPresentation: NotchCompactWingPresentation {
-        NotchLiveTelemetryWingResolver.resolvePresentation(
-            activePresentation: vm.activePresentation,
-            liveTPS: store.visualMode == .pila ? sessionStore.liveTPS.pilaPresentation : sessionStore.liveTPS
-        )
-    }
-
     var body: some View {
-        let mode = rightPresentation
+        let tps = store.visualMode == .pila ? sessionStore.liveTPS.pilaPresentation : sessionStore.liveTPS
+        let mode = NotchLiveTelemetryWingResolver.resolvePresentation(
+            activePresentation: vm.activePresentation, liveTPS: tps)
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 AgentGlyphMotionView(kind: .keel, isBusy: sessionStore.keelLiveStatus.anyBusy,
@@ -168,7 +163,7 @@ struct CompactNotchView: View {
 
             Color.clear.frame(width: max(8, notchWidth))
 
-            rightBlock(mode: mode)
+            rightBlock(mode: mode, tps: tps)
                 .padding(.leading, 10).padding(.trailing, 14)
                 .background(GeometryReader { Color.clear.preference(key: NotchWingWidthsKey.self, value: [false: $0.size.width]) })
         }
@@ -177,7 +172,7 @@ struct CompactNotchView: View {
     }
 
     @ViewBuilder
-    private func rightBlock(mode: NotchCompactWingPresentation) -> some View {
+    private func rightBlock(mode: NotchCompactWingPresentation, tps: LiveTPSSnapshot) -> some View {
         let pila = darkTheme.visualMode == .pila
         let colors = darkTheme.pila
         switch mode {
@@ -216,7 +211,6 @@ struct CompactNotchView: View {
 
         case .streaming(let currentTPS):
             // Aggregate TPS pill NEVER attaches an arbitrary single brand icon.
-            let tps = sessionStore.liveTPS
             let ink = pila ? colors.inkPrimary : (sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary)
             let tpsLabel = monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
                                     color: ink, tabular: true)

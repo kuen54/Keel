@@ -112,19 +112,19 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     var body: some View {
         let ledger = ledgerRows
         if status == .ready {
-            let single = snapshot.isSingleSource
-            let windows = PilaPlanWindows(summary.pilaDisplayOrder(single: single), isSingleSource: single)
+            let windows = PilaPlanWindows(summary, isSingleSource: snapshot.isSingleSource)
+            let risk = windows.presentationRisk(isOverflowExpanded: snapshot.isOverflowExpanded)
             if !windows.secondary.isEmpty || !ledger.isEmpty {
                 let rows = SecondaryRows(windows, expanded: snapshot.isOverflowExpanded)
                 let primaryHeight = Metrics.header + (showsAuth ? Metrics.auth : 0)
-                    + (windows.presentationRisk == nil ? 0 : Metrics.risk)
+                    + (risk == nil ? 0 : Metrics.risk)
                     + CGFloat((windows.primary.count + 1) / 2) * Metrics.dial
                 let divider = !rows.visible.isEmpty
                 let secondaryHeight = rows.height + ledger.reduce(0) { $0 + $1.height(divider: divider) } + 8
                 let gap = PilaBridgeTicketMetrics().seamGap
                 let height = primaryHeight + gap + secondaryHeight
                 PilaSplitTicketCard(splitFraction: (primaryHeight + gap / 2) / height, tone: cardTone) {
-                    upperPane(windows)
+                    upperPane(windows, risk: risk)
                 } secondary: {
                     VStack(spacing: 0) {
                         secondaryRows(rows)
@@ -135,7 +135,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
                 .frame(height: height)
             } else {
                 PilaCard(tone: cardTone, cornerRadius: 13) {
-                    upperPane(windows).padding(.bottom, 4)
+                    upperPane(windows, risk: risk).padding(.bottom, 4)
                 }
             }
         } else {
@@ -161,10 +161,10 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         static let overflow: CGFloat = 26
     }
 
-    private func upperPane(_ windows: PilaPlanWindows) -> some View {
+    private func upperPane(_ windows: PilaPlanWindows, risk: PilaPlanPresentationRisk?) -> some View {
         VStack(spacing: 0) {
             header
-            if let risk = windows.presentationRisk {
+            if let risk {
                 riskBanner(risk).frame(height: Metrics.risk)
             }
             dialRow(windows.primary.prefix(2))
@@ -380,16 +380,18 @@ struct PilaPlanSourceRenderedView: View, Equatable {
 
     // MARK: - Quota windows
 
-    private func riskBanner(_ window: PlanWindowSummary) -> some View {
+    private func riskBanner(_ risk: PilaPlanPresentationRisk) -> some View {
+        let window = risk.window
         let ink = theme.pila.signalTextRed
         return HStack(spacing: 8) {
-            monoText(loc("pilaOtherPoolRiskNote"), 8.5, color: ink)
+            monoText(loc(risk.localizationKey), 8.5, color: ink)
                 .fixedSize()
             Spacer(minLength: 0)
             monoText(window.pilaTitle, 9, weight: .medium, color: ink)
                 .lineLimit(1).truncationMode(.middle)
-            PilaPlanClock(interval: window.pilaExhausted ? nil : 60) { now in
-                let detail = window.pilaDepletion(updatedAt: summary.updatedAt, now: now)?.text(loc)
+            PilaPlanClock(interval: risk.kind == .hiddenLow || window.pilaExhausted ? nil : 60) { now in
+                let depletion = risk.kind == .hiddenLow ? nil : window.pilaDepletion(updatedAt: summary.updatedAt, now: now)
+                let detail = depletion?.text(loc)
                     ?? String(format: loc("planRemainingA11yFmt"), window.pilaRemaining)
                 monoText(detail, 8.5, color: ink, tabular: true).fixedSize()
             }
@@ -528,12 +530,12 @@ struct PilaPlanSourceRenderedView: View, Equatable {
         }
     }
 
-    private func bandHeading(_ title: String, amount: String) -> some View {
+    private func bandHeading(_ title: String, amount: String, critical: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline) {
             monoText(title, 9.5, weight: .semibold, color: theme.pila.inkPrimary, tracking: 0.2)
                 .lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
-            monoText(amount, 11, weight: .semibold, color: theme.pila.inkPrimary, tabular: true)
+            monoText(amount, 11, weight: .semibold, color: critical ? theme.pila.signalTextRed : theme.pila.inkPrimary, tabular: true)
                 .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
         }
     }
@@ -541,7 +543,7 @@ struct PilaPlanSourceRenderedView: View, Equatable {
     private func secondaryRow(_ window: PlanWindowSummary) -> some View {
         let remaining = window.pilaRemaining
         return VStack(spacing: 2) {
-            bandHeading(window.pilaTitle, amount: "\(remaining)%")
+            bandHeading(window.pilaTitle, amount: "\(remaining)%", critical: window.pilaCritical)
             ZStack(alignment: .leading) {
                 PilaCeramicDotBandView(fraction: Double(remaining) / 100.0)
                     .equatable()

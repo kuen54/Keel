@@ -1513,14 +1513,22 @@ extension PlanWindowSummary {
     }
 }
 
-/// Preserve pool order. All overflow pools participate, including collapsed rows.
+/// All overflow pools participate, including collapsed rows.
 struct PilaPlanWindows: Equatable, Sendable {
     let primary, secondary: [PlanWindowSummary]
     let riskBanner: PlanWindowSummary?
+    let updatedAt: Date?
 
     init(_ summary: PlanSourceSummary, isSingleSource: Bool) {
-        let windows = summary.activeWindows
+        updatedAt = summary.updatedAt
+        var windows = summary.activeWindows
         let limit = isSingleSource && windows.count <= 4 ? 4 : 2
+        // Pair Claude 5h and Sonnet only in the two-dial layout. Focus,
+        // rendering and height estimation must use this same partition.
+        if summary.source == .claudeCode, limit == 2,
+           windows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d] {
+            windows.swapAt(1, 2)
+        }
         primary = Array(windows.prefix(limit))
         secondary = Array(windows.dropFirst(limit))
         func earliest(_ group: [PlanWindowSummary]) -> (window: PlanWindowSummary, time: Date)? {
@@ -2237,7 +2245,9 @@ public enum PlanSummaryBuilder {
             dialRows = (windows.primary.count + 1) / 2
             vernierRows = min(4, windows.secondary.count)
             // Bits 7...11 encode overflow count.
-            if windows.riskBanner != nil { extras |= 1 << 12 }
+            if phaseCode == 0, windows.presentationRisk(isOverflowExpanded: isOverflowExpanded) != nil {
+                extras |= 1 << 12
+            }
         case .classic:
             dialRows = 0
             vernierRows = min(4, summary.activeWindows.count)

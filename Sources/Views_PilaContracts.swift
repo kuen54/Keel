@@ -177,24 +177,6 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
     let isOverflowExpanded, isSingleSource: Bool
     let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
     let topologyDriver: ActiveTopologyDriver
-    let urgentFocusWindowId: String?
-
-    init(context: PilaRenderContext, source: AgentSource, phase: QuotaPhase<OAuthUsage>,
-         summary: PlanSourceSummary, isOverflowExpanded: Bool, isSingleSource: Bool,
-         isAlternateCoolCard: Bool, isAuthDisclosureExpanded: Bool, compact: Bool,
-         topologyDriver: ActiveTopologyDriver, urgentFocusWindowId: String? = nil) {
-        self.context = context
-        self.source = source
-        self.phase = phase
-        self.summary = summary
-        self.isOverflowExpanded = isOverflowExpanded
-        self.isSingleSource = isSingleSource
-        self.isAlternateCoolCard = isAlternateCoolCard
-        self.isAuthDisclosureExpanded = isAuthDisclosureExpanded
-        self.compact = compact
-        self.topologyDriver = topologyDriver
-        self.urgentFocusWindowId = urgentFocusWindowId
-    }
 }
 
 // Keep each router alive for the shell's lifetime. Resolve actions on dispatch
@@ -245,6 +227,7 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
     private var history = PilaSparklineHistory<ScopeKey>()
 
     init(snapshot: LiveTPSSnapshot = .idle, isFilteredScope: Bool = false) {
+        let snapshot = snapshot.pilaPresentation
         self.snapshot = snapshot
         self.isFilteredScope = isFilteredScope
         _ = history.update(snapshot.sparkline, isWorking: snapshot.isWorking,
@@ -256,6 +239,7 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
     }
 
     func update(_ next: LiveTPSSnapshot, scopeKey: ScopeKey) {
+        let next = next.pilaPresentation
         let curve = history.update(next.sparkline, isWorking: next.isWorking, scopeKey: scopeKey)
         let display = next == .idle && !curve.isEmpty
             ? LiveTPSSnapshot(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: curve, isWorking: false)

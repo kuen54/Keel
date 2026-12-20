@@ -278,6 +278,22 @@ struct PilaV36MistTests {
 
 @Suite("Pila v3.6 · live telemetry and drawing boundaries")
 struct PilaV36BoundaryTests {
+    @Test func sameStepStreamingRefreshesMistAndNotch() {
+        var tracker = LiveTPSTracker()
+        func tick(_ tokens: Int, _ now: Double) -> LiveTPSSnapshot {
+            let sample = OutputTokenSample(stepIndex: 5, timestamp: 2000, outputTokens: tokens, durationSeconds: 10)
+            return tracker.update(busySessionIds: ["sub"], samplesBySession: ["sub": [sample]], now: now)
+        }
+        #expect(tick(1000, 2010).currentTPS == 100)
+        #expect(tick(1000, 2014).pilaPresentation == .idle)
+        let live = tick(1500, 2016)
+        #expect(!live.isStale && live.pilaPresentation.isWorking)
+        let mist = PilaLiveHalftoneMistLayout.build(snapshot: live)
+        #expect(mist.isActive && mist.currentTPS == 150)
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: live.pilaPresentation) == .streaming(tps: 150))
+    }
+
     @Test func hungStreamDoesNotPresentDecayingRate() {
         var tracker = LiveTPSTracker()
         let gen = LiveGeneratingStep(stepIndex: 2, startedAt: 100, streamStartedAt: 100,
@@ -299,11 +315,51 @@ struct PilaV36BoundaryTests {
         let mixed = tracker.update(busySessionIds: ["a", "b"], samplesBySession: ["b": [fresh]],
                                    generatingBySession: ["a": gen], now: 704)
         #expect(!mixed.isStale && mixed.pilaPresentation.shouldShowInNotch)
+        #expect(abs(mixed.currentTPS - 111.952) < 1e-9 && mixed.sparkline.last == mixed.currentTPS)
+        #expect(mixed.perSessionTPS.count == 2 && mixed.peakTPS == mixed.currentTPS)
+        let display = mixed.pilaPresentation
+        #expect(display.currentTPS == 50 && display.perSessionTPS == ["b": 50])
+        #expect(display.sparkline == [50] && display.peakTPS == 50)
+        #expect(display.pilaPresentation == display)
+        let mixedMist = PilaLiveHalftoneMistLayout.build(snapshot: mixed)
+        #expect(mixedMist.isActive && mixedMist.currentTPS == 50)
+        #expect(mixedMist.samples == [50] && mixedMist.peakSampleTPS == 50)
+        #expect(mixedMist == PilaLiveHalftoneMistLayout.build(snapshot: display))
+        #expect(PilaThroughputBarsLayout.build(snapshot: mixed).bars.map(\.tps) == [50])
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: display) == .streaming(tps: 50))
         let quiet = tracker.update(busySessionIds: ["b"], samplesBySession: ["b": [fresh]], now: 717)
         #expect(quiet.isStale && quiet.currentTPS > 0 && quiet.pilaPresentation == .idle)
         let resumed = tracker.update(busySessionIds: ["a", "b"], samplesBySession: [:],
             generatingBySession: ["a": gen, "b": .init(stepIndex: 3, startedAt: 716, streamedBytes: 360)], now: 718)
         #expect(!resumed.isStale && resumed.activeGeneratingCount == 1)
+    }
+
+    @Test func quietTailDoesNotDrivePrefillOrFreshHysteresis() {
+        var tracker = LiveTPSTracker(sparklineCapacity: 2)
+        let old = OutputTokenSample(stepIndex: 1, timestamp: 100, outputTokens: 800, durationSeconds: 10)
+        _ = tracker.update(busySessionIds: ["a"], samplesBySession: ["a": [old]], now: 112)
+        let prefill = LiveGeneratingStep(stepIndex: 2, startedAt: 114)
+        let thinking = tracker.update(busySessionIds: ["a"], samplesBySession: ["a": [old]],
+                                      generatingBySession: ["a": prefill], now: 114)
+        #expect(thinking.shouldShowInNotch && !thinking.isStale)
+        #expect(thinking.pilaPresentation.isPrefillThinking && thinking.pilaPresentation.currentTPS == 0)
+        #expect(NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: nil,
+            liveTPS: thinking.pilaPresentation) == .thinking(count: 1))
+        func tick(_ tokens: Int, _ now: Double) -> LiveTPSSnapshot {
+            let live = OutputTokenSample(stepIndex: 1, timestamp: now, outputTokens: tokens, durationSeconds: 10)
+            return tracker.update(busySessionIds: ["a", "b"], samplesBySession: ["a": [old], "b": [live]], now: now)
+        }
+        let low = tick(6, 116)
+        #expect(low.shouldShowInNotch && !low.pilaPresentation.shouldShowInNotch)
+        #expect(low.pilaPresentation.perSessionTPS == ["b": 0.6])
+        #expect(tick(10, 118).pilaPresentation.shouldShowInNotch)
+        let held = tick(6, 120).pilaPresentation
+        #expect(held.shouldShowInNotch && held.sparkline == [1, 0.6])
+        #expect(tick(5, 121).pilaPresentation.sparkline == [1, 0.5])
+        tracker.reset()
+        let reset = tick(6, 122).pilaPresentation
+        #expect(!reset.shouldShowInNotch && reset.sparkline == [0.6])
     }
 
     @Test func exactTapeEdges() {
@@ -389,8 +445,96 @@ struct PilaV36PlanTests {
         let safe = (1...6).map { window(String($0)) }
         let hidden = window("hidden", remaining: 5)
         #expect(hidden.burnProjection == nil)
-        #expect(PilaPlanWindows(summary(safe + [hidden]), isSingleSource: true).presentationRisk == hidden)
-        #expect(PilaPlanWindows(summary(safe + [window("safe")]), isSingleSource: false).presentationRisk == nil)
+        let pools = PilaPlanWindows(summary(safe + [hidden]), isSingleSource: true)
+        #expect(pools.presentationRisk(isOverflowExpanded: false)?.window == hidden)
+        #expect(pools.presentationRisk(isOverflowExpanded: true) == nil)
+        let safePools = PilaPlanWindows(summary(safe + [window("safe")]), isSingleSource: false)
+        #expect(safePools.presentationRisk(isOverflowExpanded: false) == nil)
+    }
+
+    @Test func hiddenSeverityBeforeETAAndStableTies() {
+        let safe = (1...6).map { window(String($0)) }
+        let eight = window("eight", remaining: 8)
+        let two = window("two", remaining: 2)
+        let zero = window("zero", remaining: 0)
+        let later = window("later", remaining: 2, eta: 2100)
+        let earlier = window("earlier", remaining: 2, eta: 2200, age: 200)
+        let tied = window("tied", remaining: 2, eta: 2000)
+        func winner(_ hidden: [PlanWindowSummary]) -> PlanWindowSummary? {
+            PilaPlanWindows(summary(safe + hidden), isSingleSource: false)
+                .presentationRisk(isOverflowExpanded: false)?.window
+        }
+        #expect(winner([eight, two]) == two)
+        #expect(winner([eight, two, zero]) == zero)
+        #expect(winner([two, later]) == later)
+        #expect(winner([two, later, earlier, tied]) == earlier)
+        #expect(winner([tied, earlier]) == tied)
+        #expect(winner([window("urgent", remaining: 8, eta: 60), two]) == two)
+        #expect(winner([zero, window("also-empty", remaining: 0)]) == zero)
+    }
+
+    @Test func hiddenCriticalPrecedesVisibleRiskOnlyWhileCollapsed() {
+        let visible = window("visible", eta: 2100)
+        let shown = [window("primary", eta: 3600), window("2"), visible, window("4"), window("5"), window("6")]
+        for remaining in [0, 2, 8] {
+            let low = window("low", remaining: remaining)
+            let pools = PilaPlanWindows(summary(shown + [low]), isSingleSource: false)
+            let collapsed = pools.presentationRisk(isOverflowExpanded: false)
+            #expect(collapsed?.window == low && collapsed?.kind == .hiddenLow)
+            #expect(collapsed?.localizationKey == "pilaHiddenPoolLowRiskNote")
+            let expanded = pools.presentationRisk(isOverflowExpanded: true)
+            #expect(expanded?.window == (remaining == 0 ? low : visible))
+            #expect(expanded?.kind == .lowerEarlier && expanded?.localizationKey == "pilaOtherPoolRiskNote")
+        }
+        let visibleOnly = PilaPlanWindows(summary(shown + [window("safe")]), isSingleSource: false)
+        #expect(visibleOnly.presentationRisk(isOverflowExpanded: false)?.kind == .lowerEarlier)
+    }
+
+    @Test func riskCopyAndLayoutFollowDisclosure() {
+        let shown = [window("primary", eta: 3600)] + (2...6).map { window(String($0)) }
+        let earlier = window("earlier", eta: 2100)
+        let hiddenETA = PilaPlanWindows(summary(shown + [earlier]), isSingleSource: false)
+        let collapsed = hiddenETA.presentationRisk(isOverflowExpanded: false)
+        #expect(collapsed?.kind == .hiddenEarlier && collapsed?.localizationKey == "pilaHiddenPoolEarlierRiskNote")
+        #expect(hiddenETA.presentationRisk(isOverflowExpanded: true)?.kind == .lowerEarlier)
+
+        let urgent = summary([window("primary", eta: 300)] + shown.dropFirst() + [window("urgent", eta: 600)])
+        let urgentPools = PilaPlanWindows(urgent, isSingleSource: false)
+        #expect(urgentPools.presentationRisk(isOverflowExpanded: false)?.kind == .hiddenUrgent)
+        #expect(urgentPools.presentationRisk(isOverflowExpanded: true) == nil)
+        for single in [false, true] {
+            for expanded in [false, true] {
+                for extra in [earlier, window("safe"), window("low", remaining: 2), window("empty", remaining: 0)] {
+                    let source = summary(shown + [extra])
+                    let risk = PilaPlanWindows(source, isSingleSource: single).presentationRisk(isOverflowExpanded: expanded)
+                    let layout = PlanSummaryBuilder.detailLayoutBucket(for: source, snapshot: nil, visualMode: .pila,
+                        isOverflowExpanded: expanded, isSingleSource: single)
+                    #expect((layout.extrasMask & (1 << 12) != 0) == (risk != nil))
+                    if expanded { #expect(risk == nil || risk?.kind == .lowerEarlier) }
+                }
+            }
+        }
+    }
+
+    @Test func claudeWeeklyRiskUsesTheSamePartitionAsTheDials() {
+        let reset = now.addingTimeInterval(7200)
+        let quota = PlanQuotaSnapshot(
+            fiveHour: PlanQuotaWindowInput(label: "5h", utilization: 25, resetsAt: reset),
+            sevenDay: PlanQuotaWindowInput(label: "7d", utilization: 100, resetsAt: reset),
+            sevenDaySonnet: PlanQuotaWindowInput(label: "Sonnet", utilization: 15, resetsAt: reset))
+        let source = PlanSummaryBuilder.buildSourceSummary(source: .claudeCode,
+            phase: .ready(snapshot: quota, source: .live, updatedAt: now, notice: .none),
+            burnProjector: QuotaBurnProjector(), now: now)
+        let paired = PilaPlanWindows(source, isSingleSource: false)
+        #expect(paired.primary.map(\.poolKind) == [.claudeAccount5h, .claudeSonnet7d])
+        #expect(paired.presentationRisk(isOverflowExpanded: false)?.window.poolKind == .claudeAccount7d)
+        let single = PilaPlanWindows(source, isSingleSource: true)
+        #expect(single.primary == source.activeWindows && single.secondary.isEmpty)
+        for solo in [false, true] {
+            let layout = PlanSummaryBuilder.detailLayoutBucket(for: source, snapshot: quota, visualMode: .pila,
+                                                                isSingleSource: solo)
+            #expect((layout.extrasMask & (1 << 12) != 0) == !solo)
+        }
     }
 
     @Test func paceMarkersShareReadoutTime() throws {

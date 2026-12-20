@@ -772,33 +772,46 @@ public struct PilaRingDot: Hashable, Sendable {
     public let xNorm, yNorm, fillFraction: Double
 }
 
-extension PlanSourceSummary {
-    // Pair the Claude 5h and Sonnet dials in the two-dial layout only. Both
-    // risk detection and the panel height bucket must use this same partition.
-    func pilaDisplayOrder(single: Bool) -> Self {
-        guard source == .claudeCode, !single || activeWindows.count > 4,
-              activeWindows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d]
-        else { return self }
-        var windows = activeWindows
-        windows.swapAt(1, 2)
-        return Self(source: source, status: status, isRefreshing: isRefreshing, isOfflineCached: isOfflineCached,
-                    notice: notice, planTier: planTier, updatedAt: updatedAt, logUpdatedAt: logUpdatedAt,
-                    isSampleTimestampFallback: isSampleTimestampFallback,
-                    activeWindows: windows, expiredWindows: expiredWindows)
-    }
-}
-
 extension PlanWindowSummary {
     var pilaRemaining: Int { remainingPercent ?? (100 - usedPercent) }
     var pilaCritical: Bool { pilaRemaining <= 5 || usedPercent >= 100 || alertLevel == .critical }
 }
 
+struct PilaPlanPresentationRisk: Equatable, Sendable {
+    enum Kind: String, Sendable {
+        case lowerEarlier = "pilaOtherPoolRiskNote"
+        case hiddenEarlier = "pilaHiddenPoolEarlierRiskNote"
+        case hiddenLow = "pilaHiddenPoolLowRiskNote"
+        case hiddenUrgent = "pilaHiddenPoolUrgentRiskNote"
+    }
+
+    let window: PlanWindowSummary
+    let kind: Kind
+    var localizationKey: String { kind.rawValue }
+}
+
 extension PilaPlanWindows {
-    // Preserve the usual ETA ranking, then surface a hidden critical pool
-    // even when the projector has no usable ETA for it.
-    var presentationRisk: PlanWindowSummary? {
-        let visibleBands = max(0, PilaPlanConstants.maxCollapsedWindows - primary.count)
-        return riskBanner ?? secondary.dropFirst(visibleBands).first(where: \.pilaCritical)
+    func presentationRisk(isOverflowExpanded: Bool) -> PilaPlanPresentationRisk? {
+        let visibleBands = isOverflowExpanded ? secondary.count : max(0, PilaPlanConstants.maxCollapsedWindows - primary.count)
+        let hidden = secondary.dropFirst(visibleBands)
+        // min(by:) retains the first pool on a full tie. Compare absolute
+        // depletion times because different pools may have different samples.
+        let critical = hidden.lazy.filter(\.pilaCritical).min { lhs, rhs in
+            if lhs.pilaExhausted != rhs.pilaExhausted { return lhs.pilaExhausted }
+            if lhs.pilaRemaining != rhs.pilaRemaining { return lhs.pilaRemaining < rhs.pilaRemaining }
+            guard let time = lhs.pilaDepletion(updatedAt: updatedAt)?.time else { return false }
+            return rhs.pilaDepletion(updatedAt: updatedAt).map { time < $0.time } ?? true
+        }
+        if let critical {
+            // An imminent ETA alone can make a well-funded pool critical.
+            if critical.pilaRemaining < 10 || critical.usedPercent >= 100 {
+                return .init(window: critical, kind: .hiddenLow)
+            }
+            return .init(window: critical, kind: critical.id == riskBanner?.id ? .hiddenEarlier : .hiddenUrgent)
+        }
+        guard let riskBanner else { return nil }
+        let isHidden = hidden.contains { $0.id == riskBanner.id }
+        return .init(window: riskBanner, kind: isHidden ? .hiddenEarlier : .lowerEarlier)
     }
 }
 
@@ -807,7 +820,7 @@ struct PilaPlanFocus: Equatable, Sendable {
 
     init(_ summaries: [PlanSourceSummary], single: Bool) {
         candidates = summaries.filter { $0.status == .ready }.flatMap {
-            PilaPlanWindows($0.pilaDisplayOrder(single: single), isSingleSource: single).primary
+            PilaPlanWindows($0, isSingleSource: single).primary
         }
     }
 
@@ -1238,11 +1251,6 @@ public struct PilaLiveMistDot: Hashable, Sendable {
     public let chromaticOpacity, rampMix, mintSpillOpacity: Double
 }
 
-extension LiveTPSSnapshot {
-    // Use one presentation for the Pila readout, wave and compact wing.
-    var pilaPresentation: Self { isStale ? .idle : self }
-}
-
 public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
     public let samples, slopes: [Double]
     public let currentTPS, peakSampleTPS, mintSpillRadiusPt: Double
@@ -1255,10 +1263,10 @@ public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
     public static func build(snapshot: LiveTPSSnapshot, isStale: Bool = false, capacity: Int = 20,
                              frontierSampleCount: Int = 4, mintSpillRadiusPt: Double = 16) -> Self {
         func rate(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
+        let snapshot = isStale ? .idle : snapshot.pilaPresentation
         let samples = snapshot.sparkline.suffix(min(20, max(1, capacity))).map(rate)
         let peak = samples.max() ?? 0
-        let stale = snapshot.isStale || isStale
-        let current = stale ? 0 : rate(snapshot.currentTPS)
+        let current = rate(snapshot.currentTPS)
         // A single positive observation is a bead at the right edge with a constant crest.
         let active = snapshot.isWorking && !snapshot.isPrefillThinking && current > 0 && peak > 0
         let count = min(20, max(1, frontierSampleCount))
@@ -1380,6 +1388,7 @@ public struct PilaThroughputBarsLayout: Hashable, Sendable {
     public let geometryDigest: UInt64
 
     public static func build(snapshot: LiveTPSSnapshot, isFilteredScope: Bool = false, capacity: Int = 20) -> Self {
+        let snapshot = snapshot.pilaPresentation
         func rate(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
         let limit = min(20, max(1, capacity))
         let current = rate(snapshot.currentTPS)
