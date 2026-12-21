@@ -497,13 +497,28 @@ public struct DelegationResolution: Equatable, Sendable {
         return OriginalParentState(from: session)
     }
 
+    fileprivate var observedRows: [SessionKey: SessionInfo] {
+        var rows: [SessionKey: SessionInfo] = [:]
+        for row in sessions where observedSessionKeys.contains(row.sessionKey) && !syntheticSessionKeys.contains(row.sessionKey) {
+            rows[row.sessionKey] = row
+        }
+        return rows
+    }
+
     /// Stamp every index from the same roots and children, both on a successful
     /// poll and during the immediate authorization rebuild between polls.
-    func annotatingWaits(ordered: [SessionInfo], root: (SessionInfo) -> EvidencedWaitOrigin?,
-                         child: (DelegationItem) -> EvidencedWaitOrigin?) -> Self {
+    func annotatingWaits(ordered: [SessionInfo], steps: [SessionKey: LiveWaitStep] = [:],
+                         ownStates: [SessionKey: LiveSessionResolution] = [:],
+                         observe: (LiveWaitTracker.Gate) -> EvidencedWaitOrigin?) -> Self {
+        let observed = itemByKey.isEmpty ? [:] : observedRows
         let items = itemByKey.mapValues { item in
             var row = item
-            row.waitOrigin = child(item)
+            if item.childSource == item.key.childSource && item.round == item.key.round {
+                row.waitOrigin = observe(.init(item, observed: item.childSessionKey.flatMap { observed[$0] },
+                                               step: item.childSessionKey.flatMap { steps[$0] }))
+            } else {
+                row.waitOrigin = nil
+            }
             return row
         }
         func annotated(_ item: DelegationItem) -> DelegationItem { items[item.key] ?? item }
@@ -515,7 +530,10 @@ public struct DelegationResolution: Equatable, Sendable {
             if let item = itemByChildSessionKey[key] ?? orphanBySessionKey[key] {
                 rows[index].waitOrigin = items[item.key]?.waitOrigin
             } else {
-                let origin = root(rows[index])
+                let row = rows[index]
+                let origin = drainingChildKeys.contains(key) ? nil : observe(.init(
+                    row, own: rootState(for: row), direct: ownStates[key], step: steps[key]
+                ))
                 originals[key]?.waitOrigin = origin
                 rows[index].waitOrigin = origin
             }
@@ -3000,22 +3018,33 @@ public enum SessionLogic {
             authorizedOrphanSources: allowed.subtracting([.antigravity]),
             now: now
         )
-        // Only the same scan's raw observations prove continuity. A change of
-        // ownership, gate, or external authorization must not transfer an age.
+        // Only the same scan's raw observations prove continuity. Compare the
+        // same gates as the poller, without carrying any disabled source data.
         guard rawObservedSessions != nil else { return rebuilt }
-        return rebuilt.annotatingWaits(ordered: rebuilt.sessions, root: { row in
-            let key = row.sessionKey
-            guard resolution.itemByChildSessionKey[key] == nil, resolution.orphanBySessionKey[key] == nil,
-                  !rebuilt.drainingChildKeys.contains(key), var old = resolution.originalParentStates[key] else { return nil }
-            let origin = old.waitOrigin
-            old.waitOrigin = nil
-            return old == rebuilt.rootState(for: row) ? origin : nil
-        }, child: { item in
-            guard allowed.contains(item.childSource), var old = resolution.itemByKey[item.key] else { return nil }
-            let origin = old.waitOrigin
-            old.waitOrigin = nil
-            return old == item ? origin : nil
-        })
+        typealias Gate = LiveWaitTracker.Gate
+        let oldRows = resolution.observedRows
+        return rebuilt.annotatingWaits(ordered: rebuilt.sessions) { gate in
+            guard !allowed.isDisjoint(with: gate.sources) else { return nil }
+            let old: Gate
+            let origin: EvidencedWaitOrigin?
+            switch gate.identity {
+            case .session(let key, _, _, _):
+                guard let previous = oldRows[key], !resolution.drainingChildKeys.contains(key) else { return nil }
+                if let item = resolution.itemByChildSessionKey[key] ?? resolution.orphanBySessionKey[key] {
+                    old = Gate(item, observed: previous)
+                    origin = item.waitOrigin
+                } else {
+                    let state = resolution.rootState(for: previous)
+                    old = Gate(previous, own: state)
+                    origin = state.waitOrigin
+                }
+            case .delegation(let key, _):
+                guard let item = resolution.itemByKey[key] else { return nil }
+                old = Gate(item, observed: item.childSessionKey.flatMap { oldRows[$0] })
+                origin = item.waitOrigin
+            }
+            return gate.continues(old) ? origin : nil
+        }
     }
 
     /// Rebuilds workspace labels strictly for the `cwd`s of surviving sessions (R3 P1-1),
@@ -4259,7 +4288,7 @@ extension PilaLivePathInput {
                   item.parentSessionKey == (parent ?? projection.passthroughByKey[item.key]?.parentSessionKey),
                   let current = projection.delegationByKey[item.key], fingerprint.matches(current) else { return nil }
             let alert = PilaLiveAlert.child(item)
-            let origin = scope.origin(item.waitOrigin, for: parent?.source ?? item.childSource)
+            let origin = scope.origin(item.waitOrigin, for: item.waitSources)
             let tag = alert?.label(loc, origin: origin) ?? item.pilaOrdinaryStatus(loc)
             return .init(route: alert == nil ? .activate(fingerprint) : .reveal(fingerprint, parent: parent),
                          title: delegationTitle(for: item), status: "R\(item.round) · \(tag)", urgent: alert != nil)

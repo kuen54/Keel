@@ -46,12 +46,13 @@ struct PilaV12LiveTelemetryTests {
     }
 
     private func preview(_ resolution: DelegationResolution, sources: Set<AgentSource>? = nil,
-                         epoch: UInt64 = 1, filter: SessionStatusFilter = .all) -> PilaPreviewTarget? {
+                         epoch: UInt64 = 1, filter: SessionStatusFilter = .all,
+                         visibility: LiveSourceVisibility? = nil) -> PilaPreviewTarget? {
         let active = sources ?? all
         let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
                                                filter: filter, activeSources: active, visualMode: .pila)
         let input = PilaLivePathInput(projection: projection, titlesByKey: [worker: "Radar review"])
-        return input.primaryPreview(sourceAuthEpoch: epoch, activeSources: active, loc: loc)
+        return input.primaryPreview(sourceAuthEpoch: epoch, activeSources: active, visibility: visibility, loc: loc)
     }
 
     @Test func firstPollIgnoresHistoricalMetadataAndPublishesWholeMinutes() throws {
@@ -154,6 +155,142 @@ struct PilaV12LiveTelemetryTests {
                                   sourceAuthEpoch: 3, enabledSources: all, visibility: scope)
         #expect(next.originalParentStates[root]?.waitOrigin?.startedAt == base + 315)
         #expect(next.originalParentStates[other]?.waitOrigin?.startedAt == base)
+    }
+
+    @Test func delegationKeepsAgeAcrossPassthroughAndNestedPresentation() throws {
+        var tracker = LiveWaitTracker()
+        var scope = LiveSourceVisibility(active: [.codex])
+        let rows = [session(.busy), session(.waiting, key: worker)]
+        let waiting = resolve(rows, state: .running)
+        func scan(_ second: Double) -> DelegationResolution {
+            tracker.update(waiting, orderedSessions: waiting.sessions, steps: [:], now: base + second,
+                           sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+        }
+        for second in stride(from: 0, to: 240, by: 6) { _ = scan(Double(second)) }
+        let standalone = scan(240)
+        let origin = try #require(standalone.itemByKey[job]?.waitOrigin)
+        #expect(origin.ageLabel(observedFormat: "≥%@") == "≥4m")
+        scope.select([.codex, .antigravity], at: base + 241)
+        #expect(preview(standalone, sources: scope.active, visibility: scope)?.status == "R2 · CONFIRM · ≥4m")
+        let nested = scan(246)
+        #expect(nested.delegationsByParent[root]?.first?.waitOrigin == origin)
+        scope.select([.codex], at: base + 247)
+        #expect(scan(252).itemByKey[job]?.waitOrigin == origin)
+
+        // Hand off between sources, then hide both and re-enter between polls.
+        scope.select([.antigravity], at: base + 253)
+        #expect(scan(258).itemByKey[job]?.waitOrigin == origin)
+        scope.select([.claudeCode], at: base + 259)
+        scope.select([.codex], at: base + 260)
+        scope.select(all, at: base + 261)
+        #expect(preview(nested, sources: scope.active, visibility: scope)?.status == "R2 · CONFIRM")
+        #expect(scan(264).itemByKey[job]?.waitOrigin == .init(startedAt: base + 260, evidence: .observed))
+    }
+
+    @Test func matchedCodexWaitSurvivesManifestAuthorizationSwitch() throws {
+        var tracker = LiveWaitTracker()
+        let child = session(.waiting, key: worker)
+        let rows = [session(.busy), child]
+        let standalone = resolve([child])
+        let matched = resolve(rows, state: .running)
+        let step = LiveWaitStep.request(id: "a", timestamp: base)
+        var before = DelegationResolution.empty
+        for second in stride(from: 0, through: 240, by: 6) {
+            before = poll(&tracker, standalone, Double(second), step: step, sources: [.codex])
+        }
+        let origin = try #require(before.originalParentStates[worker]?.waitOrigin)
+        #expect(origin.minutes == 4)
+        let manifest = DelegationManifestRecord(jobId: job.jobId, parentConversationId: root.rawId,
+            childThreadId: worker.rawId, childPid: 2, round: 2, state: .running)
+        let nested = SessionLogic.pruneForDisabledSources(resolution: before, rawObservedSessions: rows,
+            manifests: [manifest], alivePids: [1, 2], allowedSources: all, now: base + 241)
+        #expect(nested.itemByKey[job]?.waitOrigin == origin)
+        let next = poll(&tracker, matched, 246, step: step, epoch: 2)
+        #expect(next.itemByKey[job]?.waitOrigin == origin)
+        let pruned = SessionLogic.pruneForDisabledSources(resolution: next, rawObservedSessions: [child],
+            manifests: [], alivePids: [2], allowedSources: [.codex], now: base + 247)
+        #expect(pruned.itemByKey.isEmpty)
+        #expect(pruned.originalParentStates[worker]?.waitOrigin == origin)
+        #expect(poll(&tracker, standalone, 252, step: step, epoch: 3, sources: [.codex])
+            .originalParentStates[worker]?.waitOrigin == origin)
+        let changed = poll(&tracker, matched, 258, step: .request(id: "b", timestamp: base), epoch: 4)
+        #expect(changed.itemByKey[job]?.waitOrigin?.startedAt == base + 258)
+
+        let replacement = SessionInfo(pid: 3, sessionId: worker.rawId, cwd: "/repo", status: .waiting,
+                                      waitingFor: "permission prompt", source: worker.source)
+        let replaced = SessionLogic.pruneForDisabledSources(resolution: next, rawObservedSessions: [replacement],
+            manifests: [], alivePids: [3], allowedSources: [.codex], now: base + 247)
+        #expect(replaced.originalParentStates[worker]?.waitOrigin == nil)
+        let restarted = poll(&tracker, resolve([replacement]), 264, step: .request(id: "b", timestamp: base),
+                             epoch: 5, sources: [.codex])
+        #expect(restarted.originalParentStates[worker]?.waitOrigin?.startedAt == base + 264)
+    }
+
+    @Test func exitedInputAuthorizationRebuildAndPollKeepFourMinutes() throws {
+        var tracker = LiveWaitTracker()
+        let rows = [session(.idle)]
+        func manifest(at second: Double) -> DelegationManifestRecord {
+            DelegationManifestRecord(jobId: job.jobId, parentConversationId: root.rawId,
+                childThreadId: worker.rawId, childPid: 2, title: "Manifest task", round: 2, state: .needParentInput,
+                lastEventAt: Date(timeIntervalSince1970: base + second))
+        }
+        func scan(_ second: Double, epoch: UInt64, sources: Set<AgentSource>) -> DelegationResolution {
+            let waiting = SessionLogic.reconcileDelegationsDetailed(sessions: rows, manifests: [manifest(at: second)],
+                alivePids: [1], authorizedOrphanSources: sources.subtracting([.antigravity]), now: base + second)
+            return poll(&tracker, waiting, second, epoch: epoch, sources: sources)
+        }
+        _ = poll(&tracker, resolve(rows, state: .running), -6, sources: [.antigravity])
+        var before = DelegationResolution.empty
+        for second in stride(from: 0, through: 240, by: 6) {
+            before = scan(Double(second), epoch: 1, sources: [.antigravity])
+        }
+        let origin = try #require(before.itemByKey[job]?.waitOrigin)
+        #expect(origin.ageLabel(observedFormat: "≥%@") == "4m")
+        #expect(before.itemByKey[job]?.childSessionKey == nil)
+        var latest = before
+        let changes: [(Double, UInt64, Set<AgentSource>)] = [(240, 2, all), (246, 3, [.antigravity])]
+        for (second, epoch, sources) in changes {
+            latest = SessionLogic.pruneForDisabledSources(resolution: latest, rawObservedSessions: rows,
+                manifests: [manifest(at: second)], alivePids: [1], allowedSources: sources, now: base + second)
+            #expect(latest.itemByKey[job]?.waitOrigin == origin)
+            latest = scan(second + 6, epoch: epoch, sources: sources)
+            #expect(latest.itemByKey[job]?.waitOrigin == origin)
+        }
+        tracker.authorize([.claudeCode], epoch: 4)
+        #expect(scan(258, epoch: 5, sources: [.antigravity]).itemByKey[job]?.waitOrigin ==
+                .init(startedAt: base + 258, evidence: .observed))
+    }
+
+    @Test func rollbackReanchorsFutureVisibilityOnce() {
+        var tracker = LiveWaitTracker()
+        var scope = LiveSourceVisibility(active: [.claudeCode])
+        let waiting = resolve([session(.waiting), session(.waiting, key: worker)], state: .running)
+        func scan(_ second: Double) -> DelegationResolution {
+            tracker.update(waiting, orderedSessions: waiting.sessions, steps: [:], now: base + second,
+                           sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+        }
+        scope.select(all, at: base + 3840)
+        _ = scan(3840)
+        var display = scope
+        display.reanchor(at: base)
+        for second in stride(from: 0, through: 120, by: 6) {
+            let result = scan(Double(second))
+            let expected = EvidencedWaitOrigin(startedAt: base, evidence: .observed).measured(at: base + Double(second))
+            #expect(result.originalParentStates[root]?.waitOrigin == expected)
+            #expect(result.itemByKey[job]?.waitOrigin == expected)
+            if second == 60 || second == 120 {
+                #expect(preview(result, visibility: display)?.status == "CONFIRM · ≥\(second / 60)m")
+            }
+        }
+        // A jump between selections can leave a future entry even when the
+        // previous poll precedes the current one. Subsequent real entries win.
+        scope.select([.claudeCode], at: base + 121)
+        scope.select(all, at: base + 3841)
+        #expect(scan(126).originalParentStates[root]?.waitOrigin == .init(startedAt: base + 126, evidence: .observed))
+        #expect(scan(132).originalParentStates[root]?.waitOrigin?.startedAt == base + 126)
+        scope.select([.claudeCode], at: base + 133)
+        scope.select(all, at: base + 134)
+        #expect(scan(138).originalParentStates[root]?.waitOrigin?.startedAt == base + 134)
     }
 
     @Test func unrelatedAuthorizationPrunePreservesVerifiedWaitBeforeNextPoll() throws {

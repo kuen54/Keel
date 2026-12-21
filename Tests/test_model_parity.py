@@ -265,7 +265,6 @@ class TestCrossLanguageParity(unittest.TestCase):
             "SessionLogic.parseLsofPresence",
             "SessionLogic.parseConversationMetadataJSON",
             "SessionLogic.parseSwarmMembersJSON",
-            "SessionLogic.resolveLiveSessionStatus",
             "SessionLogic.extractPresenceLockId",
             "SessionLogic.mergeConversationSummaryRows",
             "SessionLogic.parseSubagentRecordJSON",
@@ -311,6 +310,9 @@ class TestCrossLanguageParity(unittest.TestCase):
             required_core_calls.append("PricingRefreshMachine")
         for sym in required_core_calls:
             self.assertIn(sym, app_sources, msg=f"Split-brain check failed: {sym} not wired into app layer")
+        monitor_core = (REPO_ROOT / "Sources" / "Core_MonitorState.swift").read_text(encoding="utf-8")
+        detail = monitor_core.partition("func resolveLiveSessionDetail(")[2].partition("\n    }")[0]
+        self.assertIn("resolveLiveSessionStatus(", detail)
         live_core = (REPO_ROOT / "Sources" / "Core_LiveTelemetry.swift").read_text(encoding="utf-8")
         self.assertIn("CacheThermalMachine.evaluate", live_core)
         native_core = NATIVE_SCANNER_CORE_SWIFT.read_text(encoding="utf-8")

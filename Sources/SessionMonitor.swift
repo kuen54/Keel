@@ -76,8 +76,11 @@ final class LiveVisibilityMonitor {
         lock.withLock { visibility.select(active, at: Date().timeIntervalSince1970) }
     }
 
-    func snapshot(enabled: Set<AgentSource>) -> LiveSourceVisibility {
-        lock.withLock { visibility.authorized(by: enabled) }
+    func snapshot(enabled: Set<AgentSource>, at pollTime: TimeInterval? = nil) -> LiveSourceVisibility {
+        lock.withLock {
+            if let pollTime { visibility.reanchor(at: pollTime) }
+            return visibility.authorized(by: enabled)
+        }
     }
 }
 
@@ -833,7 +836,7 @@ final class SessionMonitor {
         let orderedResolution = waitTracker.update(
             rawResolution, orderedSessions: sortedSessions, steps: waitSteps, now: now,
             sourceAuthEpoch: authSnapshot.epoch, enabledSources: authSnapshot.enabledSources,
-            visibility: waitVisibility.snapshot(enabled: authSnapshot.enabledSources), ownStates: ownStates
+            visibility: waitVisibility.snapshot(enabled: authSnapshot.enabledSources, at: now), ownStates: ownStates
         )
         let ordered = orderedResolution.sessions
         // R3 P0-2: Only gather interactive OS/TTY targets for real observed pre-reconciliation sessions
