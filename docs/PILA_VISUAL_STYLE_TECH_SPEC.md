@@ -81,3 +81,26 @@ flowchart LR
 - **Phase 1** 五页分别消费基础接口。Cost 接入双向光阀和 20 点尺。Tokens 复用 `PilaTokenMatrixLayout` 的真实绝对量，6×4 四墨面积矩阵与每日柱底 Coral 缺口。Time 使用 7×24 分钟面积、真实 24h 纸带和 Year 局部冷纸，无跨月折线。Live 接入 0.58 冷纸竖联、点雾、单图标行和 WAIT，核对 `PilaLiveGeometry` 高度。Plan 接入主盘与副带，避免旧时钟叠绘第二标记，核对 `PlanSummaryBuilder.detailLayoutBucket` 的主副表、展开与溢出桶。
 - **Phase 2** 整合暖纸选中胶囊和 `04 LIVE · 3`。验收 Light 深墨占比 1.35%–1.85%、所有可读字 ≥ 4.5:1、Dark / Pure-Black Notch 和 60/95/96/112pt 窄耳、四语、键盘、VoiceOver、Reduce Motion 和静态导出。验证 Classic、Instrument 与七套预设，运行 `bash scripts/check.sh --build`。
 - **Release 实机** 同数据对标 Instrument。分别测冷开、热切、连续扫 31 日与 366 日、模型切换、20 根组加委派、仅 TPS 变化、9/21 个配额窗口、长回放拖动。120Hz 主线程 P95/P99 目标 ≤ 8.33ms，同格零业务重算，扫图零底图重绘，TPS 更新零列表重评，隐藏后零动效回调。
+
+## 5. Keel v1.2 · 三组共享契约
+
+Phase 0 交付 Core、四语键、规范与单测。Phase 1 分组接入，保持上文 v3.6 的缓存、动效、几何与验收约束。
+
+### A · TIME / TOK / COST
+
+- **#1** `PilaTimeNowMarkerLayout.build` 仅匹配 `dayKey == todayKey`。使用当地公历的 `(hour × 60 + minute) / 1440`，夏令时重复小时同位。Week 短刻口和纸带竖线取 `fraction`。传入实际轴宽 `axisWidth`，轴标取 `clampedLabelFraction`，跳过 `hiddenFixedTicks` 内的小时。9pt 等宽字按半宽 15pt / 6pt 和 3pt 间距避让。分钟更新只刷新独立覆盖层，跨日重算今日键。
+- **#4** `PilaDailySeries.days` 原样保留 `DailyUsage`（Core 别名 `PilaDailyPoint`）。TOK 悬停与 VoiceOver 共用 `day.pilaCliffDetail(isModelFocused: target != nil, countFormat: loc("pilaCliffTagFormat"))`。无次数不显示，只有未聚焦且当日成本有限、为正才追加金额。禁止用周期总额或其他日期回填。
+- **#5** `PilaTodayEndpointTransitionKey.shouldAnimateTodayEndpoint` 比较前后快照。要求两次均有效完整，`inspectionKey`（指标、年月、周期、来源、设备）和 `todayKey` 各自相同，正峰值绝对差 ≤ 1e-9，今日值均在各自量程内且严格增长。缺今日记录不可当真零。经 `PilaMotionGate` 允许后仅在独立端点层单调插值 160ms，保留历史底图缓存与小数、单位锚点。其他情况直接更新，禁止 TPS 外推。
+
+### B · Black Box
+
+- **#3** 仅取单条选中轨的 `ReplayPhaseAnatomy`。合成轨或不足两项有限正时长时，`PilaReplayPhaseRulerLayout.build` 返回 nil，保留有依据的文字读数。按 `ttft / decode / tool / gateWait` 顺序计算 `recordedTotalSec` 与各项占比，禁止按墙钟跨度补差。总时长使用 `pilaReplayRecordedFmt`，图例依次使用 `pilaPhaseTTFT`、`pilaPhaseDecode`、`pilaPhaseTool`、`pilaPhaseGate`。
+- `tickBudget` 默认 28，限制在 24…32。相邻组间空一格，每组至少一格，剩余格依次分给距目标格数差额最大的组，同差按阶段顺序。自零基 `firstTickIndex` 连画 `tickCount` 格，各组格数之和加组数减一等于预算。缓存使用 FNV-1a `digest`，游标移动不重建标尺。
+
+### C · LIVE
+
+- **#2** 先判断父会话自身告警。子委派告警的预览、选中键与点击回调必须来自同一对象。用 `onRevealDelegation` 传入委派键和对应父键，验收折叠子行展开定位及父级被过滤的场景。仅有一般等待证据用 `delegationStateWaiting`，确认、输入、停滞、错误分别复用 `badgeConfirm`、`badgeInput`、`delegationStateStalled`、`delegationStateError`。
+- **#6** `PilaContactDetails` 取 `DelegationTimings.turnStartedAt − spawnedAt`。仅两端齐全且差值有限非负时用 `pilaBootLatencyFmt` 显示一位小数秒。保留现有详情高度。
+- **#7** 按会话或委派身份跟踪本次连续等待。真实转换时间给出已等时长，首次见到即在等待只给下界（`pilaWaitObservedFmt`）。取已满整分钟，缺证据或时间倒置不显示。退出等待、身份变化或观测中断后重建证据，禁止从最后活跃时间倒推。仅分钟变化刷新读数。
+
+整合时复测 420pt / 396pt / 368pt 几何、Light 深墨占比 1.35%–1.85%、WCAG ≥ 4.5:1 和单一持续运动焦点。Release 实机 120Hz 主线程 P95/P99 ≤ 8.33ms。隐藏与遮挡停动效，静态导出和 Reduce Motion 不插值。
