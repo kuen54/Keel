@@ -1738,9 +1738,12 @@ struct PilaDayTimelineView: View {
             .frame(height: 16)
             GeometryReader { proxy in
                 ForEach(0...4, id: \.self) { tick in
+                    let width = proxy.size.width
+                    let tickX = width * CGFloat(tick) / 4
+                    let labelX = max(6, min(width - 6, tickX))
                     Text(verbatim: String(format: "%02d", tick * 6))
                         .font(.system(size: 9, design: .monospaced)).foregroundStyle(theme.pila.readableMetaInk)
-                        .position(x: max(6, min(proxy.size.width - 6, proxy.size.width * CGFloat(tick) / 4)), y: 6)
+                        .position(x: labelX, y: 6)
                 }
             }
             .frame(height: 12)

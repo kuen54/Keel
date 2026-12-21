@@ -522,7 +522,7 @@ public struct PilaLivePathLayout: Hashable, Sendable {
     public static func build(input: PilaLivePathInput) -> Self {
         let p = input.projection
         // The projection already applies source, filter, expansion and child pinning rules.
-        let candidates = p.orderedRowKeys.compactMap { row -> Candidate? in
+        var candidates = p.orderedRowKeys.compactMap { row -> Candidate? in
             switch row {
             case .root(let key):
                 guard let group = p.rootGroupByKey[key] else { return nil }
@@ -537,7 +537,8 @@ public struct PilaLivePathLayout: Hashable, Sendable {
                                  tone: .tone(item))
             case .more: return nil
             }
-        }.sorted { a, b in
+        }
+        candidates.sort { a, b in
             if a.tone != b.tone { return a.tone.priority < b.tone.priority }
             return a.identity.order < b.identity.order
         }
@@ -704,6 +705,9 @@ extension ActiveInterval: Hashable {
 
 public struct PilaDotNumeralDot: Hashable, Sendable {
     public let x, y, diameter: Double
+
+    fileprivate var minX: Double { x - diameter / 2 }
+    fileprivate var maxX: Double { x + diameter / 2 }
 }
 
 public struct PilaDotNumeralLayout: Hashable, Sendable {
@@ -738,13 +742,15 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
         }
         let halfWidth = (Double(right) - middle) * pitch + dot / 2
         let start = halfWidth + unit + 0.75 * scale
-        let percent = includePercent ? PilaDotStampFont.glyphPoints(for: "%").points.map { point in
-            PilaDotNumeralDot(x: start + Double(point.col) * unit,
-                              y: center + 3 * pitch + Double(point.row - 6) * unit, diameter: percentDot)
-        } : []
+        let percentPoints = includePercent ? PilaDotStampFont.glyphPoints(for: "%").points : []
+        let percent = percentPoints.map { point in
+            let x = start + Double(point.col) * unit
+            let y = center + 3 * pitch + Double(point.row - 6) * unit
+            return PilaDotNumeralDot(x: x, y: y, diameter: percentDot)
+        }
         let allDots = digits + percent
-        let minX = allDots.lazy.map { $0.x - $0.diameter / 2 }.min() ?? 0
-        let maxX = allDots.lazy.map { $0.x + $0.diameter / 2 }.max() ?? 0
+        let minX = allDots.lazy.map(\.minX).min() ?? 0
+        let maxX = allDots.lazy.map(\.maxX).max() ?? 0
         let offset = center - (minX + maxX) / 2
         func shifted(_ point: PilaDotNumeralDot) -> PilaDotNumeralDot {
             .init(x: point.x + offset, y: point.y, diameter: point.diameter)
@@ -1293,15 +1299,18 @@ public struct PilaLiveHalftoneMistLayout: Hashable, Sendable {
             slopes[j] = small / (0.5 + 0.5 * (small / large))
         }
         let last = samples.count - 1
-        let beads = active ? (start..<samples.count).map { i in
-            PilaLiveMistBead(sampleIndex: i, xNorm: last > 0 ? Double(i) / Double(last) : 1,
-                             valueNorm: samples[i] / peak, rampMix: ramp(Double(i), start: start, count: count),
-                             isLatest: i == last)
-        } : []
+        var beads: [PilaLiveMistBead] = []
         var digest = PilaGeometryDigest()
         digest.combine(active)
         // Flat artwork has no dependency on the stale history or readout.
         if active {
+            beads.reserveCapacity(samples.count - start)
+            for i in start..<samples.count {
+                let x = last > 0 ? Double(i) / Double(last) : 1
+                let mix = ramp(Double(i), start: start, count: count)
+                beads.append(PilaLiveMistBead(sampleIndex: i, xNorm: x, valueNorm: samples[i] / peak,
+                                             rampMix: mix, isLatest: i == last))
+            }
             digest.combine(count)
             digest.combine(spill)
             for sample in samples { digest.combine(sample) }
@@ -1541,15 +1550,23 @@ public struct PilaDayTimelineLayout: Hashable, Sendable {
     public static func build(dayKey: String, intervals: [ActiveInterval]) -> Self {
         var digest = PilaGeometryDigest()
         var total = 0
-        let segments = intervals.sorted { $0.startSec < $1.startSec }.compactMap { item -> PilaDayTimelineSegment? in
-            let start = max(0, item.startSec), end = min(86_400, item.endSec)
-            guard end > start else { return nil }
+        let sortedIntervals = intervals.sorted { $0.startSec < $1.startSec }
+        var segments: [PilaDayTimelineSegment] = []
+        segments.reserveCapacity(sortedIntervals.count)
+        for item in sortedIntervals {
+            let start = max(0, item.startSec)
+            let end = min(86_400, item.endSec)
+            guard end > start else { continue }
             total += end - start
             digest.combine(start)
             digest.combine(end)
-            return .init(startMinute: Double(start) / 60, endMinute: Double(end) / 60,
-                         startFraction: Double(start) / 86_400, endFraction: Double(end) / 86_400,
-                         interval: .init(startSec: start, endSec: end, model: item.model))
+            let interval = ActiveInterval(startSec: start, endSec: end, model: item.model)
+            let segment = PilaDayTimelineSegment(
+                startMinute: Double(start) / 60, endMinute: Double(end) / 60,
+                startFraction: Double(start) / 86_400, endFraction: Double(end) / 86_400,
+                interval: interval
+            )
+            segments.append(segment)
         }
         return Self(dayKey: dayKey, segments: segments, totalSeconds: total, geometryDigest: digest.value)
     }
