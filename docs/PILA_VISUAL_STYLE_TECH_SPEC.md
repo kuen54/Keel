@@ -8,7 +8,7 @@
 
 ### Plan
 
-- `PilaDotStampFont.numeralLayout(for:dialDiameter:includePercent:ringRadiusNorm:ringDotDiameterNorm:)` 委托 `PilaDotNumeralLayout.build(value:…)`。输入夹到 0…100，仅用 `glyphPoints(for:)` 中数字的非空列确定中心，100 去掉首个 1 的第 0 列。输出 `PilaDotNumeralDot` 数组 `digitDots`、`percentDots`、`allDots`，以及实际墨界 `digitMinX/MaxX`、`trimmedLeadingColumns`、`minRingClearance` 和摘要。
+- `PilaDotStampFont.numeralLayout(for:dialDiameter:includePercent:ringRadiusNorm:ringDotDiameterNorm:)` 委托 `PilaDotNumeralLayout.build(value:…)`。输入夹到 0…100，按 `glyphPoints(for:)` 的非空列裁掉数字前的空列（如 100 首个 1 的第 0 列）。`allDots` 包含 `digitDots` 和可选的 `percentDots`。按所有圆点的左右外缘计算整体墨界，水平平移全部圆点，使 `(totalMinX + totalMaxX) / 2 == dialDiameter / 2`。省略百分号时，整体墨界与数字墨界 `digitMinX`、`digitMaxX` 重合。输出平移后的点阵和墨界、`trimmedLeadingColumns`、`minRingClearance` 和摘要。
 - 令 s = 盘径 / 128。数字点距 / 直径分别为 (4.5, 2.5)s 和 (3.5, 2.0)s，三位数才用后者。数字横坐标相对列中点，纵坐标相对第 3 行。百分号点距为 3s 或 2.5s，直径 1.5s，首列中心距数字右墨界一个百分号点距加 0.75s，底行对齐。净距为环内半径减去各点中心距加自身半径的最大值。128pt 全部 101 个读数须 ≥ 3.7pt，另测 118、134、144pt。
 - `PilaDotRingDialLayout.build` 保留剩余、应剩、节奏差与提前耗尽秒数。40 点从 130° 扫过 280°，半径 0.39D，每点占 2.5%，实点直径 `3.5s × √fillFraction`，余点不垫满尺寸灰底。陶瓷插值 `ceramicMixFactor` 为 `clamp(0.77i/max(1,end) + 0.23max(0,1−(end−i)/4))`。`numeralLayout` 取四舍五入的百分比。
 - `lastFilledDotIndex` 与 `urgentGlowPoint` 在零余量时均为空。光心与末个实点同角，半径 54s。正常 `expectedMarkerPoint` 半径 0.465D，空心 Mint 环 Ø5.5s，笔宽 1.6s。紧急时先画 Ø16s 局部 Coral/Rose 光晕，位置 0 / 0.32 / 0.65 / 1 对应透明度 1 / 0.77 / 0.29 / 0。相邻实点由 Cobalt 混入 36% 光色，邻空点由雾灰混入 48%。不染整环，不用棕色或三角警告。

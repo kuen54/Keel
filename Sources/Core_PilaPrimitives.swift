@@ -711,7 +711,7 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
     public let dialDiameter, digitPitch, digitDotDiameter, percentPitch, percentDotDiameter: Double
     public let digitDots, percentDots: [PilaDotNumeralDot]
     public var allDots: [PilaDotNumeralDot] { digitDots + percentDots }
-    public let digitMinX, digitMaxX, minRingClearance: Double
+    public let digitMinX, digitMaxX, totalMinX, totalMaxX, minRingClearance: Double
     public let trimmedLeadingColumns: Int
     public let geometryDigest: UInt64
 
@@ -727,23 +727,30 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
         let unit = (value < 100 ? 3.0 : 2.5) * scale
         let percentDot = 1.5 * scale
 
-        // Only occupied digit columns determine the optical center. The suffix hangs outside.
+        // Lay out the suffix from the trimmed digit ink, then center the entire readout.
         let points = PilaDotStampFont.glyphPoints(for: String(value)).points
         let left = points.map(\.col).min() ?? 0
         let right = points.map(\.col).max() ?? 0
         let middle = Double(left + right) / 2
         let digits = points.map { point in
-            PilaDotNumeralDot(x: center + (Double(point.col) - middle) * pitch,
+            PilaDotNumeralDot(x: (Double(point.col) - middle) * pitch,
                               y: center + Double(point.row - 3) * pitch, diameter: dot)
         }
         let halfWidth = (Double(right) - middle) * pitch + dot / 2
         let start = halfWidth + unit + 0.75 * scale
         let percent = includePercent ? PilaDotStampFont.glyphPoints(for: "%").points.map { point in
-            PilaDotNumeralDot(x: center + start + Double(point.col) * unit,
+            PilaDotNumeralDot(x: start + Double(point.col) * unit,
                               y: center + 3 * pitch + Double(point.row - 6) * unit, diameter: percentDot)
         } : []
-        let outermost = (digits + percent).reduce(0.0) { radius, point in
-            max(radius, hypot(point.x - center, point.y - center) + point.diameter / 2)
+        let allDots = digits + percent
+        let minX = allDots.lazy.map { $0.x - $0.diameter / 2 }.min() ?? 0
+        let maxX = allDots.lazy.map { $0.x + $0.diameter / 2 }.max() ?? 0
+        let offset = center - (minX + maxX) / 2
+        func shifted(_ point: PilaDotNumeralDot) -> PilaDotNumeralDot {
+            .init(x: point.x + offset, y: point.y, diameter: point.diameter)
+        }
+        let outermost = allDots.reduce(0.0) { radius, point in
+            max(radius, hypot(point.x + offset - center, point.y - center) + point.diameter / 2)
         }
         let innerRadius = diameter * (max(0, ringRadiusNorm) - max(0, ringDotDiameterNorm) / 2)
         var digest = PilaGeometryDigest()
@@ -752,8 +759,10 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
         digest.combine(includePercent)
         digest.combine(innerRadius)
         return Self(value: value, dialDiameter: diameter, digitPitch: pitch, digitDotDiameter: dot,
-                    percentPitch: unit, percentDotDiameter: percentDot, digitDots: digits, percentDots: percent,
-                    digitMinX: center - halfWidth, digitMaxX: center + halfWidth,
+                    percentPitch: unit, percentDotDiameter: percentDot,
+                    digitDots: digits.map(shifted), percentDots: percent.map(shifted),
+                    digitMinX: offset - halfWidth, digitMaxX: offset + halfWidth,
+                    totalMinX: minX + offset, totalMaxX: maxX + offset,
                     minRingClearance: innerRadius - outermost, trimmedLeadingColumns: left, geometryDigest: digest.value)
     }
 }

@@ -11,7 +11,11 @@ struct PilaV36DialTests {
             let dial = PilaDotRingDialLayout.build(remainingFraction: Double(value) / 100)
             let stamp = dial.numeralLayout(dialDiameter: diameter)
             let bare = PilaDotStampFont.numeralLayout(for: value, dialDiameter: diameter, includePercent: false)
-            #expect(stamp.digitDots == bare.digitDots)
+            let shift = stamp.digitMinX - bare.digitMinX
+            #expect(shift < 0)
+            #expect(stamp.digitDots == bare.digitDots.map {
+                PilaDotNumeralDot(x: $0.x + shift, y: $0.y, diameter: $0.diameter)
+            })
             #expect(bare.percentDots.isEmpty)
             #expect(stamp.geometryDigest != bare.geometryDigest)
             #expect(stamp.trimmedLeadingColumns == (String(value).hasPrefix("1") ? 1 : 0))
@@ -19,7 +23,13 @@ struct PilaV36DialTests {
             let right = try #require(stamp.digitDots.map { $0.x + $0.diameter / 2 }.max())
             #expect(abs(left - stamp.digitMinX) < 1e-9)
             #expect(abs(right - stamp.digitMaxX) < 1e-9)
-            #expect(abs((left + right) / 2 - diameter / 2) < 1e-9)
+            for layout in [stamp, bare] {
+                let minX = try #require(layout.allDots.map { $0.x - $0.diameter / 2 }.min())
+                let maxX = try #require(layout.allDots.map { $0.x + $0.diameter / 2 }.max())
+                #expect(abs(minX - layout.totalMinX) < 1e-9)
+                #expect(abs(maxX - layout.totalMaxX) < 1e-9)
+                #expect(abs((minX + maxX) / 2 - diameter / 2) < 1e-9, "Value \(value)")
+            }
             #expect(abs((bare.digitMinX + bare.digitMaxX) / 2 - diameter / 2) < 1e-9)
             #expect(stamp.digitPitch == (value < 100 ? 4.5 : 3.5) * scale)
             #expect(stamp.digitDotDiameter == (value < 100 ? 2.5 : 2.0) * scale)
@@ -34,14 +44,19 @@ struct PilaV36DialTests {
         }
     }
 
-    @Test func entirePercentRange() throws {
+    @Test(arguments: [true, false])
+    func entirePercentRange(includePercent: Bool) throws {
         for value in 0...100 {
-            let stamp = PilaDotNumeralLayout.build(value: value)
+            let stamp = PilaDotNumeralLayout.build(value: value, includePercent: includePercent)
+            #expect(abs((stamp.totalMinX + stamp.totalMaxX) / 2 - 64) < 1e-9, "Value \(value)")
             let radius = try #require(stamp.allDots.map { hypot($0.x - 64, $0.y - 64) + $0.diameter / 2 }.max())
             #expect(abs(stamp.minRingClearance - (128 * 0.39 - 1.75 - radius)) < 1e-9)
             #expect(stamp.minRingClearance >= 3.7, "Value \(value)")
-            #expect(stamp == PilaDotStampFont.numeralLayout(for: value))
+            #expect(stamp == PilaDotStampFont.numeralLayout(for: value, includePercent: includePercent))
         }
+    }
+
+    @Test func invalidNumeralInputs() {
         #expect(PilaDotNumeralLayout.build(value: -1) == .build(value: 0))
         #expect(PilaDotNumeralLayout.build(value: 101) == .build(value: 100))
         #expect(PilaDotNumeralLayout.build(value: 78, dialDiameter: .nan).minRingClearance == 0)
