@@ -57,6 +57,7 @@ final class SessionMonitor {
     private var lifecycle = SessionMonitorLifecycleState(), activeRunGeneration = 0, pendingStopCount = 0, isMonitorRunning = false
 
     private var lastScan: SessionScan?
+    private var waitTracker = LiveWaitTracker()
     private var sourceAuth = SourceAuthSnapshot(enabledSources: [.antigravity], epoch: 0)
     /// Optional diagnostic/test hooks (nil in production; zero overhead when unset).
     var onAfterAGYPhaseBeforeExternal: (() -> Void)?
@@ -220,6 +221,7 @@ final class SessionMonitor {
                 // R3 P1-1: Reset aggregate TPS tracker & cwd label cache on source auth change so
                 // disabled external TPS peaks/sparklines & cwd paths never resurface on the next AGY scan.
                 self.tpsTracker.reset()
+                self.waitTracker = LiveWaitTracker()
                 self.labelCache.removeAll(keepingCapacity: false)
             }
             guard self.lifecycle.isStarted, self.currentAuthEpoch() == nextEpoch else { return }
@@ -301,6 +303,7 @@ final class SessionMonitor {
         if wasStarted && !lifecycle.isStarted {
             doneUnseenState.reset()
             tpsTracker = LiveTPSTracker()
+            waitTracker = LiveWaitTracker()
             lastScan = nil
         }
         syncPublishedLifecycleFlag(completingStop: completingStop)
@@ -540,6 +543,7 @@ final class SessionMonitor {
 
         // Resolve status, titles, instructions, context & TPS telemetry (keyed strictly by SessionKey!)
         var built: [SessionInfo] = []
+        var waitSteps: [SessionKey: LiveWaitStep] = [:]
         var titlesByKey: [SessionKey: String] = [:]
         var instructionsByKey: [SessionKey: String] = [:]
         var contextSnapsByKey: [SessionKey: SessionContextSnapshot] = [:]
@@ -584,6 +588,13 @@ final class SessionMonitor {
                 trailingFault: rootDB?.trailingFault
             )
             let status = resolved.status, waitFor = resolved.waitingFor
+            if status == .waiting {
+                if let gate = rootDB?.activeWaitingToolGate {
+                    waitSteps[agyKey] = .gate(gate.stepIndex)
+                } else if let index = tx?.tailSummary.lastStepIndex ?? rootDB?.latestStepIndex {
+                    waitSteps[agyKey] = .transcript(index)
+                }
+            }
             let freshGen = rootDB?.activeGeneratingStep != nil && Self.isFresh(rootDB?.lastObservedActivityAt, now: now, maxAge: 120.0)
             if let used = tx?.tailSummary.latestContextUsedTokens ?? rootDB?.latestContextUsedTokens {
                 let modelStr = tx?.tailSummary.latestModel ?? rootDB?.latestModelId ?? ""
@@ -692,6 +703,10 @@ final class SessionMonitor {
             claudeTranscriptGlobMiss.removeAll(keepingCapacity: false)
         }
 
+        // Capture registry identities before manifest reconciliation merges heartbeats.
+        for session in built where session.source == .claudeCode && session.status == .waiting {
+            if let stamp = session.statusUpdatedAt { waitSteps[session.sessionKey] = .registry(stamp) }
+        }
         let rawResolution = SessionLogic.reconcileDelegationsDetailed(
             sessions: built,
             manifests: delegationManifests,
@@ -728,6 +743,7 @@ final class SessionMonitor {
                 continue
             }
             guard s.source == .codex, let sum = codexSummaries[sid] else { continue }
+            if s.status == .waiting { waitSteps[sk] = sum.waitStep }
             if let title = codexTitles.resolve(sessionId: sid, parsedTitle: sum.title) {
                 titlesByKey[sk] = title
             }
@@ -769,25 +785,16 @@ final class SessionMonitor {
 
         guard isScanCurrent(generation: generation, authEpoch: authSnapshot.epoch) else { return nil }
         let liveTPS = tpsTracker.update(busySessionIds: busyForTPS, subagentIds: activeBusyWorkers, samplesBySession: samplesBySession, generatingBySession: genBySession, modelHintBySession: hintBySession, now: now)
-        let ordered = SessionLogic.dedupBySessionKey(rawResolution.sessions).sorted {
+        let sortedSessions = SessionLogic.dedupBySessionKey(rawResolution.sessions).sorted {
             if $0.cwd != $1.cwd { return $0.cwd < $1.cwd }
             if $0.source != $1.source { return $0.source.rawValue < $1.source.rawValue }
             return $0.sessionId < $1.sessionId
         }
-        let orderedResolution = DelegationResolution(
-            sessions: ordered,
-            originalParentStates: rawResolution.originalParentStates,
-            originalParentActivities: rawResolution.originalParentActivities,
-            originalParentWaitReasons: rawResolution.originalParentWaitReasons,
-            delegationsByParent: rawResolution.delegationsByParent,
-            orphanDelegations: rawResolution.orphanDelegations,
-            itemByKey: rawResolution.itemByKey,
-            itemByChildSessionKey: rawResolution.itemByChildSessionKey,
-            orphanBySessionKey: rawResolution.orphanBySessionKey,
-            drainingChildKeys: rawResolution.drainingChildKeys,
-            observedSessionKeys: rawResolution.observedSessionKeys,
-            syntheticSessionKeys: rawResolution.syntheticSessionKeys
+        let orderedResolution = waitTracker.update(
+            rawResolution, orderedSessions: sortedSessions, steps: waitSteps, now: now,
+            sourceAuthEpoch: authSnapshot.epoch, enabledSources: authSnapshot.enabledSources
         )
+        let ordered = orderedResolution.sessions
         // R3 P0-2: Only gather interactive OS/TTY targets for real observed pre-reconciliation sessions
         // (never inheriting a supervisor PID's terminal target onto a synthetic manifest placeholder!).
         let observedForTargets = ordered.filter {

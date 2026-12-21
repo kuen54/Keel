@@ -125,9 +125,53 @@ public struct LiveGeneratingStep: Equatable, Sendable {
     }
 }
 
+enum WaitStartEvidence: String, Codable, Hashable, Sendable {
+    case transition, observed
+}
+
+/// Only publish completed minutes from successful polls. A frozen snapshot
+/// cannot accrue time during sleep or a disconnect.
+struct EvidencedWaitOrigin: Codable, Hashable, Sendable {
+    let startedAt: TimeInterval
+    let evidence: WaitStartEvidence
+    private(set) var minutes = 0
+
+    func measured(at now: TimeInterval) -> Self? {
+        let elapsed = now - startedAt
+        guard elapsed >= 0, let minutes = Int(exactly: (elapsed / 60).rounded(.down)) else { return nil }
+        var measured = self
+        measured.minutes = minutes
+        return measured
+    }
+
+    func ageLabel(observedFormat: String, visibleSince: TimeInterval? = nil) -> String? {
+        var age = self
+        if let visibleSince, visibleSince > startedAt {
+            // An active-source change can occur without a monitor auth change.
+            let observed = Self(startedAt: visibleSince, evidence: .observed)
+            guard let clipped = observed.measured(at: startedAt + Double(minutes) * 60) else { return nil }
+            age = clipped
+        }
+        guard age.minutes >= 1 else { return nil }
+        let value = "\(age.minutes)m"
+        return age.evidence == .observed ? String(format: observedFormat, value) : value
+    }
+}
+
+extension DelegationTimings {
+    /// Matches the shared drawer. The first stream event is not a boot or token boundary.
+    var pilaBootDuration: String? {
+        guard let spawnedAt, let turnStartedAt else { return nil }
+        let seconds = turnStartedAt.timeIntervalSince(spawnedAt)
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        return String(format: "%.1fs", seconds)
+    }
+}
+
 public struct LiveWaitingToolGate: Equatable, Sendable {
     public let stepIndex: Int
     public let toolName: String
+    /// DB update/creation hint only. Neither timestamp proves entry into waiting.
     public let waitingSince: Date?
 
     public var isInputQuestion: Bool {

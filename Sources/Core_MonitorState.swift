@@ -848,3 +848,135 @@ public struct GlyphVisualState: Equatable, Sendable {
         return Self(mode: mode, dot: dot, isDimmed: kind != .keel && !isActive)
     }
 }
+
+// MARK: - Live wait continuity
+
+/// These values distinguish successive gates, never backdate their age.
+enum LiveWaitStep: Equatable, Sendable {
+    case gate(Int)
+    case transcript(Int)
+    case request(id: String?, timestamp: Double?)
+    case registry(Double)
+}
+
+struct LiveWaitTracker: Equatable, Sendable {
+    // The slowest live poll is 6s. Allow one missed beat, never bridge sleep.
+    static let maxGap: TimeInterval = 12
+
+    private struct Gate: Equatable, Sendable {
+        let step: LiveWaitStep?
+        let tool: String?
+        let reason: SessionWaitReason?
+        let waitingFor: String?
+        let turn: String?
+        let child: SessionKey?
+        let parentRequest: Bool
+    }
+
+    private enum Phase: Equatable, Sendable {
+        case running
+        case waiting(Gate, EvidencedWaitOrigin)
+    }
+
+    private enum Identity: Hashable, Sendable {
+        case session(SessionKey, pid: Int, job: String?, round: Int?)
+        case delegation(DelegationKey, parent: SessionKey?)
+    }
+
+    private var previous: [Identity: Phase] = [:]
+    private var lastPoll: TimeInterval?
+    private var epoch: UInt64?
+    private var sources: Set<AgentSource> = []
+
+    /// Rebuild all indexes from the same annotated rows, including exited
+    /// need_parent_input jobs without a child session. Never track a parent's
+    /// rolled-up busy state as evidence of its own transition.
+    mutating func update(_ resolution: DelegationResolution, orderedSessions: [SessionInfo],
+                         steps: [SessionKey: LiveWaitStep], now: TimeInterval,
+                         sourceAuthEpoch: UInt64, enabledSources: Set<AgentSource>) -> DelegationResolution {
+        let gap = lastPoll.map { now - $0 } ?? .infinity
+        if !(0...Self.maxGap).contains(gap) || epoch != sourceAuthEpoch || sources != enabledSources {
+            previous.removeAll()
+        }
+        lastPoll = now
+        epoch = sourceAuthEpoch
+        sources = enabledSources
+        var next: [Identity: Phase] = [:]
+
+        func observe(_ id: Identity, status: SessionStatus, gate: Gate) -> EvidencedWaitOrigin? {
+            guard now.isFinite else { return nil }
+            guard status == .waiting else {
+                if status == .busy { next[id] = .running }
+                return nil
+            }
+            let origin: EvidencedWaitOrigin
+            switch previous[id] {
+            case .running:
+                origin = .init(startedAt: now, evidence: .transition)
+            case .waiting(let oldGate, let start) where oldGate == gate:
+                guard let measured = start.measured(at: now) else { return nil }
+                origin = measured
+            default:
+                origin = .init(startedAt: now, evidence: .observed)
+            }
+            next[id] = .waiting(gate, origin)
+            return origin
+        }
+
+        var items = resolution.itemByKey
+        for (key, item) in items {
+            guard enabledSources.contains(item.parentSessionKey?.source ?? item.childSource),
+                  item.childSource == key.childSource, item.round == key.round else {
+                items[key]?.waitOrigin = nil
+                continue
+            }
+            let id = Identity.delegation(key, parent: item.parentSessionKey)
+            let parentRequest = item.kind == .needParentInput || item.state.needsParentInput
+            let gate = Gate(step: parentRequest ? nil : item.childSessionKey.flatMap { steps[$0] },
+                            tool: item.waitingToolName, reason: item.waitReason,
+                            waitingFor: nil, turn: item.activeTurnId,
+                            child: parentRequest ? nil : item.childSessionKey, parentRequest: parentRequest)
+            let status: SessionStatus
+            if parentRequest { status = .waiting }
+            else if item.state.isActive { status = item.liveStatus }
+            else { status = .idle }
+            items[key]?.waitOrigin = observe(id, status: status, gate: gate)
+        }
+        func annotated(_ item: DelegationItem) -> DelegationItem { items[item.key] ?? item }
+
+        var originals = resolution.originalParentStates
+        var sessions = orderedSessions
+        for index in sessions.indices {
+            let session = sessions[index]
+            let key = session.sessionKey
+            if let item = resolution.itemByChildSessionKey[key] ?? resolution.orphanBySessionKey[key] {
+                sessions[index].waitOrigin = annotated(item).waitOrigin
+                continue
+            }
+            guard enabledSources.contains(key.source), !resolution.drainingChildKeys.contains(key) else {
+                originals[key]?.waitOrigin = nil
+                sessions[index].waitOrigin = nil
+                continue
+            }
+            let own = resolution.rootState(for: session)
+            let id = Identity.session(key, pid: session.pid, job: session.delegationJobId, round: session.delegationRound)
+            let gate = Gate(step: steps[key], tool: own.waitingToolName, reason: own.waitReason,
+                            waitingFor: own.waitingFor, turn: nil, child: nil, parentRequest: false)
+            let origin = observe(id, status: own.status, gate: gate)
+            originals[key]?.waitOrigin = origin
+            sessions[index].waitOrigin = origin
+        }
+        previous = next
+        return DelegationResolution(
+            sessions: sessions, originalParentStates: originals,
+            originalParentActivities: resolution.originalParentActivities,
+            originalParentWaitReasons: resolution.originalParentWaitReasons,
+            delegationsByParent: resolution.delegationsByParent.mapValues { $0.map(annotated) },
+            orphanDelegations: resolution.orphanDelegations.map(annotated),
+            itemByKey: items, itemByChildSessionKey: resolution.itemByChildSessionKey.mapValues(annotated),
+            orphanBySessionKey: resolution.orphanBySessionKey.mapValues(annotated),
+            drainingChildKeys: resolution.drainingChildKeys, observedSessionKeys: resolution.observedSessionKeys,
+            syntheticSessionKeys: resolution.syntheticSessionKeys
+        )
+    }
+}
