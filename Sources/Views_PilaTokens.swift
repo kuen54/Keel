@@ -494,6 +494,22 @@ extension PilaDailyColumnLayout: PilaUsageCalendar {
     var slots: [PilaDailyColumn] { columns }
     var peakSlot: PilaDailyColumn? { peakColumn }
     func slot(dayKey: String) -> PilaDailyColumn? { column(dayKey: dayKey) }
+
+    func drawActive(_ slot: PilaDailyColumn, in context: inout GraphicsContext, scale: Double,
+                    colors: PilaSurfaceTokens) {
+        guard slot.state == .value else {
+            // Zero and missing markers are already printed at full contrast on the reference layer.
+            let guide = slot.tokenBar(scale: scale, fraction: 1).boundingBox.insetBy(dx: 0, dy: 3)
+            context.fill(Capsule().path(in: guide), with: .color(colors.inkPrimary.opacity(0.06)))
+            return
+        }
+        let bar = slot.tokenBar(scale: scale, fraction: slot.heightFraction)
+        context.fill(Path(bar), with: .color(colors.inkPrimary))
+        if slot.focusedHeightFraction > 0 {
+            let segment = slot.tokenBar(scale: scale, fraction: slot.focusedHeightFraction)
+            context.fill(Path(segment), with: .color(colors.apertureFocusBlade))
+        }
+    }
 }
 
 private struct PilaDailyTokens: View {
@@ -507,26 +523,22 @@ private struct PilaDailyTokens: View {
         let focusedLayouts = series.focusedPlots(focus.targets, focusing: layout.focusing)
         let cliffDigest = series.cliffDayKeys.sorted().reduce(into: PilaGeometryDigest()) { $0.combine($1) }.value
         PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts) {
-            ZStack {
-                PilaTokenReferences(layout: layout, cliffDayKeys: series.cliffDayKeys, cliffDigest: cliffDigest,
-                                    theme: theme).equatable()
-                PilaModelFocusObserver(focus) { target in
-                    let plot = target.flatMap { focusedLayouts[$0.rowId] }
-                    PilaTokenBars(layout: layout, theme: theme).equatable()
-                        .opacity(plot == nil ? 1 : 0.25)
-                        .overlay {
-                            if let plot {
-                                Canvas { context, size in
-                                    let scale = size.width / plot.availableWidth
-                                    for column in plot.columns where column.focusedHeightFraction > 0 {
-                                        let path = column.tokenBar(scale: scale, fraction: column.focusedHeightFraction)
-                                        context.fill(Path(path), with: .color(theme.pila.apertureFocusBlade))
-                                    }
-                                }
+            PilaTokenReferences(layout: layout, cliffDayKeys: series.cliffDayKeys, cliffDigest: cliffDigest,
+                                theme: theme).equatable()
+        } bars: { focused in
+            PilaTokenBars(layout: layout, theme: theme).equatable()
+                .opacity(focused == nil ? 1 : 0.25)
+                .overlay {
+                    if let focused {
+                        Canvas { context, size in
+                            let scale = size.width / focused.availableWidth
+                            for column in focused.columns where column.focusedHeightFraction > 0 {
+                                let path = column.tokenBar(scale: scale, fraction: column.focusedHeightFraction)
+                                context.fill(Path(path), with: .color(theme.pila.apertureFocusBlade))
                             }
                         }
+                    }
                 }
-            }
         }
         .id(snapshot.inspectionKey)
     }

@@ -504,6 +504,7 @@ protocol PilaUsageCalendar {
     var availableWidth: Double { get }
     func slot(dayKey: String) -> Day?
     func hitTest(x: Double) -> Day?
+    func drawActive(_ slot: Day, in context: inout GraphicsContext, scale: Double, colors: PilaSurfaceTokens)
 }
 
 extension PilaBilateralApertureLayout: PilaUsageCalendar {}
@@ -527,14 +528,15 @@ extension Localizer {
     }
 }
 
-struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
+struct PilaDailyPlot<Plot: PilaUsageCalendar, References: View, Bars: View>: View {
     let snapshot: PilaUsageRenderSnapshot
     let focus: PilaUsageFocus
     let series: PilaDailySeries
     let layout: Plot
     let focusedLayouts: [String: Plot]
-    @ViewBuilder let artwork: () -> Artwork
-    // Retain without subscribing. Only the header and bracket leaves observe.
+    @ViewBuilder let references: References
+    @ViewBuilder let bars: (Plot?) -> Bars
+    // Retain without subscribing. Only the header and highlight leaves observe.
     @State private var hoverChannel = PilaChartHoverChannel<String>()
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
@@ -545,7 +547,7 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
     var body: some View {
         let topInset = series.isCost ? ApertureAxis.topInset : 0
         let scoped = layout.slots.filter { series.activeKeys.contains($0.dayKey) && $0.state != .future }
-        let pinned = layout.slots.first { $0.dayOfMonth == snapshot.drillDownPhase.activeDay }
+        let pinned = layout.slots.first { $0.dayOfMonth == snapshot.drillDownPhase.activeDay && $0.state != .future }
         VStack(spacing: 6) {
             PilaModelFocusObserver(focus) { target in
                 PilaApertureHeaderReadout(channel: hoverChannel, snapshot: snapshot, series: series,
@@ -561,20 +563,20 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, Artwork: View>: View {
                             .frame(width: (last.hitMaxX - first.hitMinX) * scale, height: 63 + topInset)
                             .offset(x: first.hitMinX * scale)
                     }
-                    if let pinned {
-                        RoundedRectangle(cornerRadius: 4)
-                            .strokeBorder(theme.pila.inkSecondary.opacity(0.55), lineWidth: 0.8)
-                            .frame(width: (pinned.hitMaxX - pinned.hitMinX) * scale, height: 63 + topInset)
-                            .offset(x: pinned.hitMinX * scale)
+                    references
+                    PilaModelFocusObserver(focus) { target in
+                        let focused = target.flatMap { focusedLayouts[$0.rowId] }
+                        PilaDayHighlight(channel: hoverChannel, layout: focused ?? layout, pinnedKey: pinned?.dayKey) {
+                            bars(focused)
+                        }
                     }
-                    artwork()
                     if layout.maxValue == 0 {
                         let hasData = layout.slots.contains { $0.state == .zero }
                         monoText(loc(hasData ? "pilaAllZeroPeriod" : "noData"), 8.5, color: theme.pila.readableMetaInk)
                             .frame(maxWidth: .infinity).offset(y: 12)
                     }
                     if visible && !staticRender {
-                        PilaDayInteraction(channel: hoverChannel, layout: layout, scale: scale, topInset: topInset, select: select)
+                        PilaDayInteraction(channel: hoverChannel, layout: layout, scale: scale, select: select)
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
@@ -680,13 +682,40 @@ private struct PilaApertureHeaderReadout<Plot: PilaUsageCalendar>: View {
     }
 }
 
-private struct PilaDayInteraction<Plot: PilaUsageCalendar>: View {
+// The cached bars and model overlay are built outside this subscription.
+// Scrubbing changes layer opacity and draws just one day from the resolved plot.
+private struct PilaDayHighlight<Plot: PilaUsageCalendar, Bars: View>: View {
     @ObservedObject var channel: PilaChartHoverChannel<String>
     let layout: Plot
-    let scale: CGFloat
-    let topInset: CGFloat
-    let select: (Plot.Day) -> Void
+    let pinnedKey: String?
+    @ViewBuilder let bars: Bars
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.telemetryPanelVisible) private var visible
+
+    var body: some View {
+        let hovered = visible && !staticRender ? channel.target : nil
+        let key = hovered ?? (visible || staticRender ? pinnedKey : nil)
+        let activeSlot = key.flatMap(layout.slot(dayKey:))
+        bars
+            .opacity(activeSlot == nil ? 1 : (theme.isDark ? 0.35 : 0.36))
+            .overlay {
+                if let activeSlot {
+                    Canvas { context, size in
+                        layout.drawActive(activeSlot, in: &context, scale: size.width / layout.availableWidth,
+                                          colors: theme.pila)
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+    }
+}
+
+private struct PilaDayInteraction<Plot: PilaUsageCalendar>: View {
+    let channel: PilaChartHoverChannel<String>
+    let layout: Plot
+    let scale: CGFloat
+    let select: (Plot.Day) -> Void
 
     private func hit(_ point: CGPoint) -> Plot.Day? {
         guard scale > 0, let slot = layout.hitTest(x: point.x / scale), slot.state != .future else { return nil }
@@ -694,31 +723,16 @@ private struct PilaDayInteraction<Plot: PilaUsageCalendar>: View {
     }
 
     var body: some View {
-        let slot = channel.target.flatMap(layout.slot(dayKey:))
-        Canvas { context, size in
-            guard let slot else { return }
-            let x = slot.centerX * scale
-            let half = min(7.5, x - 0.5, size.width - x - 0.5)
-            var path = Path()
-            for side in [-1.0, 1.0] {
-                for sign in [-1.0, 1.0] {
-                    let corner = CGPoint(x: x + side * half, y: 31.5 + topInset + sign * 31)
-                    path.move(to: CGPoint(x: corner.x - side * 4.5, y: corner.y))
-                    path.addLine(to: corner)
-                    path.addLine(to: CGPoint(x: corner.x, y: corner.y - sign * 5))
-                }
+        Color.clear
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                if case .active(let point) = phase { channel.update(hit(point)?.dayKey) }
+                else { channel.clear() }
             }
-            context.stroke(path, with: .color(theme.pila.apertureBracketCobalt), lineWidth: 1)
-        }
-        .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            if case .active(let point) = phase { channel.update(hit(point)?.dayKey) }
-            else { channel.clear() }
-        }
-        .onTapGesture(coordinateSpace: .local) { point in
-            if let slot = hit(point), slot.state == .value { select(slot) }
-        }
-        .onDisappear { channel.clear() }
+            .onTapGesture(coordinateSpace: .local) { point in
+                if let slot = hit(point), slot.state == .value { select(slot) }
+            }
+            .onDisappear { channel.clear() }
     }
 }
 
@@ -788,13 +802,11 @@ private struct PilaAperture: View {
         let layout = PilaBilateralApertureLayout.build(slots: series.slots, availableWidth: 368)
         let focusedLayouts = series.focusedPlots(focus.targets, focusing: layout.focusing)
         PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts) {
-            PilaApertureArtwork(layout: layout, theme: theme).equatable()
+            PilaApertureArtwork(layout: layout, theme: theme, layer: .references).equatable()
+        } bars: { focused in
+            PilaApertureArtwork(layout: layout, theme: theme, layer: .bars).equatable()
                 .overlay {
-                    PilaModelFocusObserver(focus) { target in
-                        if let target, let plot = focusedLayouts[target.rowId], plot.hasFocusedOverlay {
-                            PilaInnerShutters(layout: plot)
-                        }
-                    }
+                    if let focused { PilaInnerShutters(layout: focused) }
                 }
         }
         .id(snapshot.inspectionKey)
@@ -808,21 +820,25 @@ private enum ApertureAxis {
 }
 
 private struct PilaApertureArtwork: View, Equatable {
+    enum Layer: Hashable { case references, bars }
+
     let layout: PilaBilateralApertureLayout
     let theme: AGYTheme
+    let layer: Layer
 
     private struct Key: Hashable {
+        let layer: Layer
         let digest: UInt64
         let theme: AGYTheme.CacheKey
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layout.geometryDigest == rhs.layout.geometryDigest && lhs.theme.cacheKey == rhs.theme.cacheKey
+        lhs.layer == rhs.layer && lhs.layout.geometryDigest == rhs.layout.geometryDigest && lhs.theme.cacheKey == rhs.theme.cacheKey
     }
 
     var body: some View {
         GeometryReader { proxy in
-            CachedCGTelemetryArtwork(key: Key(digest: layout.geometryDigest, theme: theme.cacheKey),
+            CachedCGTelemetryArtwork(key: Key(layer: layer, digest: layout.geometryDigest, theme: theme.cacheKey),
                                      width: proxy.size.width, height: proxy.size.height, draw: draw)
         }
     }
@@ -830,57 +846,108 @@ private struct PilaApertureArtwork: View, Equatable {
     private func draw(_ ctx: CGContext, size: CGSize) {
         let midY = ApertureAxis.midY, maxHalf = ApertureAxis.maxHalf
         let scale = size.width / layout.availableWidth
-        let end = layout.activeSpanMaxX * scale
         let colors = theme.pila
         let pen = PilaDayInk(ctx: ctx, colors: colors)
+        if layer == .bars {
+            let ink = PilaApertureInk(pen: pen)
+            for slot in layout.slots {
+                ink.draw(slot, layout: layout, scale: scale, highlighted: false)
+            }
+            return
+        }
+        let end = layout.activeSpanMaxX * scale
         pen.line(y: midY, end: end, mean: false)
         if let avg = layout.averageBounds(midY: midY, maxHalfHeight: maxHalf) {
             pen.line(y: avg.upperY, end: end, mean: true)
             pen.line(y: avg.lowerY, end: end, mean: true)
         }
-        let border = pen.ink(colors.apertureChannelBorder)
-        let paper = pen.ink(colors.apertureChannelFill)
-        let graphite = pen.ink(colors.apertureShutterNormal)
-        for slot in layout.slots {
-            let x = slot.centerX * scale, w = slot.channelWidth * scale
-            guard slot.state == .value else {
-                pen.mark(slot.state, x: x, y: midY)
-                continue
-            }
-            let bounds = layout.openingBounds(for: slot, midY: midY, maxHalfHeight: maxHalf)
-            if slot.isPeak {
-                let glow = pen.ink(colors.opticalCoralGlow)
-                let stops = [cgColorWithAlphaScale(glow, 0.27), cgColorWithAlphaScale(glow, 0)]
-                if let gradient = CGGradient(colorsSpace: agySRGBColorSpace, colors: stops as CFArray, locations: [0, 1]) {
-                    for y in [bounds.topY - 1, bounds.bottomY + 1] {
-                        let center = CGPoint(x: x, y: y)
-                        ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
-                                               endCenter: center, endRadius: 6, options: [])
-                    }
-                }
-            }
-            let left = x - w / 2, right = x + w / 2
-            let channel = CGRect(x: left, y: bounds.topY, width: w, height: max(0.5, bounds.bottomY - bounds.topY))
-            ctx.setStrokeColor(border)
-            ctx.stroke(channel, width: 0.85)
-            ctx.setFillColor(paper)
-            ctx.fill(channel)
-            ctx.setFillColor(slot.isPeak ? pen.ink(colors.aperturePeak) : slot.isToday ? pen.ink(colors.inkPrimary) : graphite)
-            let radius = min(2, w / 2)
-            for sign in [-1.0, 1.0] {
-                let y = sign < 0 ? bounds.topY : bounds.bottomY
-                let outer = y + sign * 2
-                ctx.move(to: CGPoint(x: left, y: y))
-                ctx.addLine(to: CGPoint(x: right, y: y))
-                ctx.addQuadCurve(to: CGPoint(x: right - radius, y: outer), control: CGPoint(x: right, y: outer))
-                ctx.addLine(to: CGPoint(x: left + radius, y: outer))
-                ctx.addQuadCurve(to: CGPoint(x: left, y: y), control: CGPoint(x: left, y: outer))
-                ctx.closePath()
-                ctx.fillPath()
-            }
-        }
         pen.labels(layout.keyLabelIndices.map { layout.slots[$0] }, scale: scale,
                    todayY: 61 + ApertureAxis.topInset, labelY: 70 + ApertureAxis.topInset)
+    }
+}
+
+// Cached and active apertures share the same channel, glow and shutter geometry.
+private struct PilaApertureInk {
+    let pen: PilaDayInk
+    let border, paper: CGColor
+
+    init(pen: PilaDayInk) {
+        self.pen = pen
+        border = pen.ink(pen.colors.apertureChannelBorder)
+        paper = pen.ink(pen.colors.apertureChannelFill)
+    }
+
+    func draw(_ slot: PilaBilateralApertureSlot, layout: PilaBilateralApertureLayout, scale: Double, highlighted: Bool) {
+        let ctx = pen.ctx, colors = pen.colors
+        let midY = ApertureAxis.midY, maxHalf = ApertureAxis.maxHalf
+        let x = slot.centerX * scale, w = slot.channelWidth * scale
+        guard slot.state == .value else {
+            pen.mark(slot.state, x: x, y: midY)
+            return
+        }
+        let bounds = layout.openingBounds(for: slot, midY: midY, maxHalfHeight: maxHalf)
+        if slot.isPeak {
+            let glow = pen.ink(colors.opticalCoralGlow)
+            let stops = [cgColorWithAlphaScale(glow, 0.27), cgColorWithAlphaScale(glow, 0)]
+            if let gradient = CGGradient(colorsSpace: agySRGBColorSpace, colors: stops as CFArray, locations: [0, 1]) {
+                for y in [bounds.topY - 1, bounds.bottomY + 1] {
+                    let center = CGPoint(x: x, y: y)
+                    ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
+                                           endCenter: center, endRadius: 6, options: [])
+                }
+            }
+        }
+        let left = x - w / 2, right = x + w / 2
+        let channel = CGRect(x: left, y: bounds.topY, width: w, height: max(0.5, bounds.bottomY - bounds.topY))
+        ctx.setStrokeColor(border)
+        ctx.stroke(channel, width: 0.85)
+        ctx.setFillColor(paper)
+        ctx.fill(channel)
+        let shutter = slot.isPeak ? (highlighted ? colors.opticalCoral : colors.aperturePeak)
+                                  : (highlighted || slot.isToday ? colors.inkPrimary : colors.apertureShutterNormal)
+        ctx.setFillColor(pen.ink(shutter))
+        let radius = min(2, w / 2)
+        for sign in [-1.0, 1.0] {
+            let y = sign < 0 ? bounds.topY : bounds.bottomY
+            let outer = y + sign * 2
+            ctx.move(to: CGPoint(x: left, y: y))
+            ctx.addLine(to: CGPoint(x: right, y: y))
+            ctx.addQuadCurve(to: CGPoint(x: right - radius, y: outer), control: CGPoint(x: right, y: outer))
+            ctx.addLine(to: CGPoint(x: left + radius, y: outer))
+            ctx.addQuadCurve(to: CGPoint(x: left, y: y), control: CGPoint(x: left, y: outer))
+            ctx.closePath()
+            ctx.fillPath()
+        }
+    }
+}
+
+extension PilaBilateralApertureLayout {
+    func drawActive(_ slot: PilaBilateralApertureSlot, in context: inout GraphicsContext, scale: Double,
+                    colors: PilaSurfaceTokens) {
+        if slot.state == .zero || slot.state == .missing {
+            let width = slot.channelWidth * scale
+            let rect = CGRect(x: slot.centerX * scale - width / 2, y: ApertureAxis.midY - ApertureAxis.maxHalf,
+                              width: width, height: 2 * ApertureAxis.maxHalf)
+            context.fill(Capsule().path(in: rect), with: .color(colors.inkPrimary.opacity(0.06)))
+        }
+        context.withCGContext { ctx in
+            let ink = PilaApertureInk(pen: PilaDayInk(ctx: ctx, colors: colors))
+            ink.draw(slot, layout: self, scale: scale, highlighted: true)
+        }
+        if slot.focusedValue > 0 {
+            var marks = Path()
+            addInnerShutters(for: slot, scale: scale, to: &marks)
+            context.fill(marks, with: .color(colors.apertureFocusBlade))
+        }
+    }
+
+    fileprivate func addInnerShutters(for slot: PilaBilateralApertureSlot, scale: Double, to marks: inout Path) {
+        guard let blades = innerBlades(for: slot, midY: ApertureAxis.midY, maxHalfHeight: ApertureAxis.maxHalf) else { return }
+        let width = min(slot.channelWidth * scale, max(1.6, slot.channelWidth * scale - 1.7))
+        for y in [blades.top, blades.bottom] {
+            let rect = CGRect(x: slot.centerX * scale - width / 2, y: y, width: width, height: blades.thickness)
+            marks.addRoundedRect(in: rect, cornerSize: CGSize(width: 0.45, height: 0.45))
+        }
     }
 }
 
@@ -890,21 +957,13 @@ private struct PilaInnerShutters: View {
 
     var body: some View {
         Canvas { context, size in
-            let midY = ApertureAxis.midY, maxHalf = ApertureAxis.maxHalf
             let scale = size.width / layout.availableWidth
             var marks = Path()
-            for slot in layout.slots where slot.state == .value {
-                guard let blades = layout.innerBlades(for: slot, midY: midY, maxHalfHeight: maxHalf) else { continue }
-                let width = min(slot.channelWidth * scale, max(1.6, slot.channelWidth * scale - 1.7))
-                let thickness = blades.thickness
-                for y in [blades.top, blades.bottom] {
-                    let rect = CGRect(x: slot.centerX * scale - width / 2, y: y, width: width, height: thickness)
-                    marks.addRoundedRect(in: rect, cornerSize: CGSize(width: 0.45, height: 0.45))
-                }
+            for slot in layout.slots where slot.focusedValue > 0 {
+                layout.addInnerShutters(for: slot, scale: scale, to: &marks)
             }
             context.fill(marks, with: .color(theme.pila.apertureFocusBlade))
         }
-        .allowsHitTesting(false)
     }
 }
 
