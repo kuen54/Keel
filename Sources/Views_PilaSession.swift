@@ -63,6 +63,7 @@ struct PilaLiveDeckView: View {
 }
 
 private struct PilaLiveRows {
+    let visibleSince: TimeInterval?
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let hoverBox: SessionHoverBox?
@@ -75,6 +76,7 @@ private struct PilaLiveRows {
 }
 
 struct PilaLiveRenderedView: View, Equatable {
+    @State private var visibleSince: TimeInterval?
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let tpsChannel: PilaLiveTPSChannel
@@ -101,7 +103,7 @@ struct PilaLiveRenderedView: View, Equatable {
     }
 
     private var input: PilaLiveRows {
-        .init(snapshot: snapshot, router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
+        .init(visibleSince: visibleSince, snapshot: snapshot, router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
     }
 
     var body: some View {
@@ -136,6 +138,9 @@ struct PilaLiveRenderedView: View, Equatable {
         .padding(.horizontal, 12)
         .frame(width: 420)
         .allowsHitTesting(panelVisible && !isStaticRender)
+        .onChange(of: snapshot.context.effectiveUsageSources) { _ in
+            if !isStaticRender { visibleSince = Date().timeIntervalSince1970 }
+        }
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -448,96 +453,57 @@ private struct PilaThroughputReadout: View {
     }
 }
 
-// The preview shares the root's own status rules. A promoted child retains its round.
-private extension LiveRootGroupProjection {
-    var hasRunningSession: Bool {
-        if let orphanDelegation { return orphanDelegation.isRunningOrStalled }
-        return originalParentState.status == .busy || allChildren.contains(where: \.isRunningOrStalled)
-    }
-
-    func pilaAlert(_ loc: Localizer) -> String? {
-        let own = originalParentState
-        if own.status == .waiting {
-            if let tool = own.waitingToolName {
-                return "\(loc("delegationStateWaiting")) · \(LiveWaitingToolGate.abbreviateToolName(tool))"
-            }
-            return loc(own.waitReason == .needsConfirmation ? "badgeConfirm" : "badgeInput")
-        }
-        if own.hasError { return loc("delegationStateError") }
-        if own.isStalled { return loc("delegationStateStalled") }
-        return nil
-    }
-}
-
 private struct PilaPrimarySessionPreview: View {
     let input: PilaLiveRows
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-
-    private struct Preview {
-        let key: LiveRowKey
-        let status, title: String
-        let activate: () -> Void
-    }
-
-    private var primary: Preview? {
-        let projection = input.snapshot.projection
-        if let group = projection.attentionGroups.first { return root(group) }
-        if let row = projection.attentionPassthroughRows.first { return relay(row) }
-        for section in projection.workspaceSections {
-            if let group = section.groups.first(where: \.hasRunningSession) { return root(group) }
-            if let row = section.passthroughRows.first(where: { $0.item.isRunningOrStalled }) { return relay(row) }
-        }
-        for section in projection.workspaceSections {
-            if let group = section.groups.first { return root(group) }
-            if let row = section.passthroughRows.first { return relay(row) }
-        }
-        return nil
-    }
-
-    private func root(_ group: LiveRootGroupProjection) -> Preview {
-        let title = input.labels.title(for: group)
-        let status: String
-        if let alert = group.pilaAlert(loc) {
-            status = alert
-        } else if let orphan = group.orphanDelegation {
-            status = orphan.pilaStatus(loc).text
-        } else if let urgent = group.visibleChildren.first(where: { $0.urgency != .none }) {
-            status = "R\(urgent.round) · \(urgent.pilaStatus(loc).text)"
-        } else if group.originalParentState.status == .busy {
-            status = loc("delegationStateRunning")
-        } else if let running = group.allChildren.first(where: \.isRunningOrStalled) {
-            status = "R\(running.round) · \(running.pilaStatus(loc).text)"
-        } else if group.isDoneUnseen {
-            status = loc("badgeDone")
-        } else {
-            status = String(format: loc("liveTagFmt"), input.snapshot.projection.filteredLiveCount)
-        }
-        return Preview(key: .root(group.id), status: status, title: title.isEmpty ? loc("sessionUntitled") : title) {
-            input.router.actions.onActivateRoot(group.id)
-        }
-    }
-
-    private func relay(_ row: LiveRelayPassthroughRow) -> Preview {
-        Preview(key: row.rowKey, status: row.item.pilaStatus(loc).text,
-                title: input.labels.delegationTitle(for: row.item)) {
-            input.router.actions.onActivateDelegation(input.snapshot.fingerprint(for: row.item))
-        }
-    }
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @State private var currentRoute: PilaPreviewTarget.Route?
 
     var body: some View {
-        if let preview = primary {
+        let snapshot = input.snapshot
+        if let preview = input.labels.primaryPreview(
+            sourceAuthEpoch: snapshot.sourceAuthEpoch, activeSources: snapshot.context.effectiveUsageSources,
+            visibleSince: input.visibleSince, loc: loc.callAsFunction
+        ) {
+            let ink = theme.pila.waitChipFg
+            let selected = snapshot.selectedRowKey == preview.route.key
             VStack(alignment: .leading, spacing: 3) {
-                monoText(preview.status, 8.5, weight: .medium, color: theme.pila.inkSecondary, tracking: 0.45)
-                Text(verbatim: preview.title).font(.system(size: 10.5)).foregroundStyle(theme.pila.inkSecondary)
+                monoText(preview.status, 8.5, weight: .medium,
+                         color: preview.urgent ? ink : theme.pila.inkSecondary, tracking: 0.45, tabular: true)
+                    .minimumScaleFactor(0.78)
+                Text(verbatim: preview.title).font(.system(size: 10.5))
+                    .foregroundStyle(preview.urgent ? theme.pila.inkPrimary : theme.pila.inkSecondary)
             }
             .lineLimit(1).truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if preview.urgent {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(ink.opacity(0.06)).padding(-5)
+                }
+            }
             .modifier(PilaLiveTap(label: "\(preview.status) · \(preview.title)", help: preview.title,
-                                  selected: input.snapshot.selectedRowKey == preview.key, highlightsRow: true) {
-                input.router.actions.onSelectRow(preview.key)
-                preview.activate()
+                                  selected: selected, highlightsRow: true) {
+                // A retained keyboard/AX callback must still match the latest
+                // visible route, including its immutable round and auth epoch.
+                guard currentRoute == preview.route else { return }
+                let actions = input.router.actions
+                switch preview.route {
+                case .reveal(let fingerprint, let parent):
+                    // The deck reducer selects, expands and scrolls atomically.
+                    actions.onRevealDelegation(fingerprint.key, parent)
+                case .activate(let fingerprint):
+                    actions.onSelectRow(preview.route.key)
+                    actions.onActivateDelegation(fingerprint)
+                case .root(let key):
+                    actions.onSelectRow(preview.route.key)
+                    actions.onActivateRoot(key)
+                }
             })
+            .onAppear { if !isStaticRender { currentRoute = preview.route } }
+            .onChange(of: preview.route) { if !isStaticRender { currentRoute = $0 } }
+            .onDisappear { currentRoute = nil }
         }
     }
 }
@@ -664,26 +630,20 @@ private struct PilaSendingCard: View {
     }
 
     private var childCue: (text: String, ink: Color)? {
-        if let child = group.allChildren.first(where: { $0.state.isFault || $0.urgency == .error }) {
-            return ("R\(child.round) \(loc("delegationStateError"))", theme.pila.waitChipFg)
-        }
-        if let child = group.allChildren.first(where: {
-            $0.state.needsParentInput || $0.kind == .needParentInput || $0.urgency == .waiting || $0.liveStatus == .waiting
-        }) {
-            return (String(format: loc("pilaWaitingInputChildFmt"), child.round), theme.pila.waitChipFg)
-        }
-        if let child = group.allChildren.first(where: { $0.urgency == .stalled }) {
-            return ("R\(child.round) \(loc("delegationStateStalled"))", theme.pila.waitChipFg)
-        }
-        return nil
+        guard let child = group.visibleChildren.first(where: { $0.urgency != .none }),
+              let alert = PilaLiveAlert.child(child) else { return nil }
+        let cue = alert == .input ? String(format: loc("pilaWaitingInputChildFmt"), child.round)
+            : "R\(child.round) · \(alert.label(loc.callAsFunction))"
+        return (cue, theme.pila.waitChipFg)
     }
 
     private var status: (text: String, alert: AlertPillKind?) {
-        if let alert = group.pilaAlert(loc) {
-            return own.hasError && own.status != .waiting ? (alert, .error) : ("\(alert) ↗", .waiting)
+        if let alert = PilaLiveAlert.own(own) {
+            let label = alert.label(loc.callAsFunction, origin: own.waitOrigin, visibleSince: input.visibleSince)
+            return alert == .error ? (label, .error) : ("\(label) ↗", .waiting)
         }
         if let orphan = group.orphanDelegation {
-            let tag = orphan.pilaStatus(loc)
+            let tag = orphan.pilaStatus(loc, visibleSince: input.visibleSince)
             if tag.alert != nil { return tag }
         }
         if SessionLogic.dotKind(status: own.status, doneUnseen: group.isDoneUnseen) == .doneUnseen {
@@ -795,16 +755,10 @@ private struct PilaSendingCard: View {
 // MARK: - Relay and actions
 
 private extension DelegationItem {
-    func pilaStatus(_ loc: Localizer) -> (text: String, alert: AlertPillKind?) {
-        if urgency == .error || state.isFault { return (loc("delegationStateError"), .error) }
-        if urgency == .stalled { return (loc("delegationStateStalled"), .waiting) }
-        if kind == .needParentInput || state.needsParentInput { return (loc("badgeInput"), .waiting) }
-        if urgency == .waiting || liveStatus == .waiting {
-            return (loc(waitReason == .needsConfirmation ? "badgeConfirm" : "delegationStateWaiting"), .waiting)
-        }
-        if state == .starting { return (loc("delegationStateStarting"), nil) }
-        if state == .done { return (loc("badgeDone"), nil) }
-        return (loc("delegationStateRunning"), nil)
+    func pilaStatus(_ loc: Localizer, visibleSince: TimeInterval?) -> (text: String, alert: AlertPillKind?) {
+        guard let alert = PilaLiveAlert.child(self) else { return (pilaOrdinaryStatus(loc.callAsFunction), nil) }
+        let label = alert.label(loc.callAsFunction, origin: waitOrigin, visibleSince: visibleSince)
+        return (label, alert == .error ? .error : .waiting)
     }
 }
 
@@ -826,7 +780,7 @@ private struct PilaRelayRow: View {
 
     var body: some View {
         let selected = input.snapshot.selectedRowKey == rowKey || expanded
-        let tag = item.pilaStatus(loc)
+        let tag = item.pilaStatus(loc, visibleSince: input.visibleSince)
         let via = viaSource.map { String(format: loc("pilaViaFormat"), $0.shortLabel) }
         let display = input.labels.delegationDisplay(for: item)
         let suffix = display.detail.map { " · \($0)" } ?? ""
@@ -1023,12 +977,18 @@ private struct PilaContactDetails: View {
                     let source = item.parentSessionKey?.source ?? input.snapshot.projection.parentKeyByRowKey[rowKey]?.source
                     let route = [source, item.childSource].compactMap { $0?.shortLabel }.joined(separator: " → ")
                     monoText("R\(item.round) · \(route)", 9, weight: .medium, color: theme.pila.inkSecondary)
-                    Spacer()
+                    Spacer(minLength: 0)
+                    if let duration = item.timings?.pilaBootDuration {
+                        monoText(String(format: loc("pilaBootLatencyFmt"), duration), 8.5, weight: .medium,
+                                 color: theme.pila.inkSecondary, tabular: true)
+                            .lineLimit(1).padding(.horizontal, 6).frame(height: 16)
+                            .background(theme.pila.cardElevated, in: Capsule())
+                    }
                 }
                 .frame(height: 36)
             }
             field("STATE") {
-                monoText(item.pilaStatus(loc).text, 9, weight: .medium, color: theme.pila.inkPrimary)
+                monoText(item.pilaStatus(loc, visibleSince: input.visibleSince).text, 9, weight: .medium, color: theme.pila.inkPrimary)
                 Spacer(minLength: 0)
                 if item.isWorktree || item.managedWorktree { PilaOvalBadge(text: loc("delegationDetailWorktreeTag")) }
                 if item.backend == "app-server" { PilaOvalBadge(text: loc("delegationServerTag")) }

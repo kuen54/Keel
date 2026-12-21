@@ -138,6 +138,7 @@ public enum DelegationActionCapability: Equatable, Hashable, Sendable {
 }
 
 public struct OriginalParentState: Equatable, Sendable {
+    var waitOrigin: EvidencedWaitOrigin?
     public let status: SessionStatus
     public let liveActivity: String?
     public let waitingFor: String?
@@ -178,6 +179,7 @@ public struct OriginalParentState: Equatable, Sendable {
             faultReason: session.faultReason,
             isStalled: session.isStalled
         )
+        waitOrigin = session.waitOrigin
     }
 }
 
@@ -282,6 +284,7 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
 }
 
 public struct DelegationItem: Equatable, Hashable, Sendable {
+    var waitOrigin: EvidencedWaitOrigin?
     public let key: DelegationKey
     public let parentSessionKey: SessionKey?
     public let rootSessionKey: SessionKey?
@@ -557,6 +560,7 @@ extension ReplayLogic {
 }
 
 public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
+    var waitOrigin: EvidencedWaitOrigin?
     public let pid: Int
     public let sessionId, cwd: String
     public let status: SessionStatus
@@ -645,7 +649,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt
+        case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt, waitOrigin
         case version, kind, entrypoint, surface, title, isInternal, parentSessionId
         case waitingToolName, hasError, faultReason, swarmWorkerCount, source
         case liveActivity, isStalled, delegationJobId, delegationRound, delegationHarness, delegationTakeoverCommand, delegatedChildSummary
@@ -688,6 +692,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sid, opt(.cwd) ?? "", opt(.status) ?? .unknown, opt(.waitingFor))
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (opt(.startedAt), opt(.updatedAt), opt(.statusUpdatedAt), opt(.version), opt(.kind))
         (self.entrypoint, self.surface, self.title, self.isInternal, self.parentSessionId) = (opt(.entrypoint), opt(.surface), opt(.title), opt(.isInternal) ?? false, opt(.parentSessionId))
+        self.waitOrigin = opt(.waitOrigin)
         self.waitingToolName = (opt(.waitingToolName) as String?).flatMap(CoreKit.nonEmpty)
         self.hasError = opt(.hasError) ?? false
         self.faultReason = (opt(.faultReason) as String?).flatMap(CoreKit.nonEmpty)
@@ -1394,6 +1399,7 @@ public enum SessionLogic {
         public let cwd: String?
         public let model: String?
         public let rawStatus: SessionStatus
+        var waitStep: LiveWaitStep?
         public let waitingFor: String?
         public let waitingToolName: String?
         public let title: String?
@@ -3198,6 +3204,7 @@ public enum SessionLogic {
         var firstPrompt: String?
         var latestPrompt: String?
         var rawStatus: SessionStatus = .idle
+        var waitStep: LiveWaitStep?
         var waitingFor: String?
         var waitingToolName: String?
         var lastEventTs: Double?
@@ -3357,21 +3364,17 @@ public enum SessionLogic {
                     hasError = false
                     faultReason = nil
                     liveActivity = "Thinking…"
-                case "exec_approval_request":
+                case "exec_approval_request", "apply_patch_approval_request", "request_user_input":
                     rawStatus = .waiting
                     sawTerminalEvent = false
-                    waitingFor = "tool confirmation"
-                    waitingToolName = "exec"
-                case "apply_patch_approval_request":
-                    rawStatus = .waiting
-                    sawTerminalEvent = false
-                    waitingFor = "tool confirmation"
-                    waitingToolName = "apply_patch"
-                case "request_user_input":
-                    rawStatus = .waiting
-                    sawTerminalEvent = false
-                    waitingFor = "input needed"
-                    waitingToolName = "request_user_input"
+                    waitStep = .request(id: CoreKit.nonEmptyStr(pl, "call_id", "request_id", "id"), timestamp: ts)
+                    if evType == "request_user_input" {
+                        waitingFor = "input needed"
+                        waitingToolName = evType
+                    } else {
+                        waitingFor = "tool confirmation"
+                        waitingToolName = evType == "exec_approval_request" ? "exec" : "apply_patch"
+                    }
                 case "task_complete":
                     rawStatus = .idle
                     sawTerminalEvent = true
@@ -3467,7 +3470,7 @@ public enum SessionLogic {
         }
         let effectiveActivity = [lastEventTs, fileMtime].compactMap { $0 }.max()
 
-        return CodexLiveSessionSummary(
+        var summary = CodexLiveSessionSummary(
             sessionId: sessionId,
             cwd: cwd,
             model: model,
@@ -3488,6 +3491,8 @@ public enum SessionLogic {
             hasError: hasError,
             faultReason: faultReason
         )
+        if rawStatus == .waiting { summary.waitStep = waitStep }
+        return summary
     }
 
     // MARK: - Pure Claude Code Live Transcript Parser
@@ -4114,5 +4119,146 @@ extension SessionLogic {
         }
         flush()
         return Array((structured.isEmpty ? deltas : structured).suffix(maxEntries))
+    }
+}
+
+// MARK: - Pila LIVE alert semantics and primary row
+
+enum PilaLiveAlert: Equatable, Sendable {
+    case confirm, input, waiting(String?), stalled, error
+
+    private static func wait(reason: SessionWaitReason?, tool: String?) -> Self {
+        if reason == .needsInput { return .input }
+        // Codex approval events explicitly request confirmation. Generic
+        // tool gates carry a useful short name (e.g. WAIT · CMD).
+        if reason == .needsConfirmation, tool == nil || tool == "exec" || tool == "apply_patch" {
+            return .confirm
+        }
+        return .waiting(tool.map(LiveWaitingToolGate.abbreviateToolName))
+    }
+
+    static func own(_ state: OriginalParentState) -> Self? {
+        if state.status == .waiting { return wait(reason: state.waitReason, tool: state.waitingToolName) }
+        if state.hasError { return .error }
+        if state.isStalled { return .stalled }
+        return nil
+    }
+
+    static func child(_ item: DelegationItem) -> Self? {
+        if item.urgency == .error || item.state.isFault { return .error }
+        if item.urgency == .stalled { return .stalled }
+        if item.kind == .needParentInput || item.state.needsParentInput { return .input }
+        if item.urgency == .waiting || item.liveStatus == .waiting {
+            return wait(reason: item.waitReason, tool: item.waitingToolName)
+        }
+        return nil
+    }
+
+    func label(_ loc: (String) -> String, origin: EvidencedWaitOrigin? = nil,
+               visibleSince: TimeInterval? = nil) -> String {
+        var parts: [String]
+        switch self {
+        case .error: return loc("delegationStateError")
+        case .stalled: return loc("delegationStateStalled")
+        case .confirm: parts = [loc("badgeConfirm")]
+        case .input: parts = [loc("badgeInput")]
+        case .waiting(let tool):
+            parts = [loc("delegationStateWaiting")]
+            if let tool { parts.append(tool) }
+        }
+        if let age = origin?.ageLabel(observedFormat: loc("pilaWaitObservedFmt"), visibleSince: visibleSince) {
+            parts.append(age)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct PilaPreviewTarget: Equatable, Sendable {
+    enum Route: Equatable, Sendable {
+        case root(SessionKey)
+        case reveal(DelegationActionFingerprint, parent: SessionKey?)
+        case activate(DelegationActionFingerprint)
+
+        var key: LiveRowKey {
+            switch self {
+            case .root(let key): return .root(key)
+            case .reveal(let fingerprint, _), .activate(let fingerprint): return .delegation(fingerprint.key)
+            }
+        }
+    }
+
+    let route: Route
+    let title: String
+    let status: String
+    let urgent: Bool
+}
+
+extension PilaLivePathInput {
+    func primaryPreview(sourceAuthEpoch: UInt64, activeSources: Set<AgentSource>,
+                        visibleSince: TimeInterval?, loc: (String) -> String) -> PilaPreviewTarget? {
+        func child(_ item: DelegationItem, parent: SessionKey?) -> PilaPreviewTarget? {
+            let row = LiveRowKey.delegation(item.key)
+            let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: sourceAuthEpoch)
+            // A selected parent owns its whole tree, including manifest-only
+            // children. Standalone relay rows require a selected child source.
+            guard activeSources.contains(parent?.source ?? item.childSource),
+                  item.childSource == item.key.childSource, item.round == item.key.round,
+                  projection.visibleDelegationKeys.contains(item.key),
+                  projection.parentKeyByRowKey[row] == item.parentSessionKey,
+                  item.parentSessionKey == (parent ?? projection.passthroughByKey[item.key]?.parentSessionKey),
+                  let current = projection.delegationByKey[item.key], fingerprint.matches(current) else { return nil }
+            let alert = PilaLiveAlert.child(item)
+            let tag = alert?.label(loc, origin: item.waitOrigin, visibleSince: visibleSince) ?? item.pilaOrdinaryStatus(loc)
+            return .init(route: alert == nil ? .activate(fingerprint) : .reveal(fingerprint, parent: parent),
+                         title: delegationTitle(for: item), status: "R\(item.round) · \(tag)", urgent: alert != nil)
+        }
+
+        func root(_ group: LiveRootGroupProjection) -> PilaPreviewTarget? {
+            guard activeSources.contains(group.id.source), projection.visibleRootKeys.contains(group.id) else { return nil }
+            let own = group.originalParentState
+            let alert = PilaLiveAlert.own(own) ?? group.orphanDelegation.flatMap(PilaLiveAlert.child)
+            let status: String
+            if let alert {
+                status = alert.label(loc, origin: own.waitOrigin ?? group.orphanDelegation?.waitOrigin, visibleSince: visibleSince)
+            } else if let orphan = group.orphanDelegation {
+                status = orphan.pilaOrdinaryStatus(loc)
+            } else if let urgent = group.visibleChildren.first(where: { $0.urgency != .none }) {
+                return child(urgent, parent: group.id)
+            } else if own.status == .busy {
+                status = loc("delegationStateRunning")
+            } else if let running = group.allChildren.first(where: \.isRunningOrStalled) {
+                status = "R\(running.round) · \(running.pilaOrdinaryStatus(loc))"
+            } else if group.isDoneUnseen {
+                status = loc("badgeDone")
+            } else {
+                status = String(format: loc("liveTagFmt"), projection.filteredLiveCount)
+            }
+            return .init(route: .root(group.id), title: CoreKit.nonEmpty(title(for: group)) ?? loc("sessionUntitled"),
+                         status: status, urgent: alert != nil)
+        }
+
+        if let group = projection.attentionGroups.first { return root(group) }
+        if let row = projection.attentionPassthroughRows.first { return child(row.item, parent: nil) }
+        for section in projection.workspaceSections {
+            if let group = section.groups.first(where: { group in
+                group.orphanDelegation?.isRunningOrStalled ??
+                    (group.originalParentState.status == .busy || group.allChildren.contains(where: \.isRunningOrStalled))
+            }) { return root(group) }
+            if let row = section.passthroughRows.first(where: { $0.item.isRunningOrStalled }) {
+                return child(row.item, parent: nil)
+            }
+        }
+        for section in projection.workspaceSections {
+            if let group = section.groups.first { return root(group) }
+            if let row = section.passthroughRows.first { return child(row.item, parent: nil) }
+        }
+        return nil
+    }
+}
+
+extension DelegationItem {
+    func pilaOrdinaryStatus(_ loc: (String) -> String) -> String {
+        if state == .starting { return loc("delegationStateStarting") }
+        return loc(state == .done ? "badgeDone" : "delegationStateRunning")
     }
 }
