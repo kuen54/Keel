@@ -25,3 +25,7 @@ class AgentSourceStyleTests(unittest.TestCase):
                 "Tests/Fixtures/AgentSourceStyleTests.swift", "-o", binary,
             ], cwd=root, env=env, check=True)
             subprocess.run([binary], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,143 @@ import Testing
 @Suite("Core_UIState")
 struct UIStateTests {
 
+    @Test("Pila budgets include expanded relays and use the available list height after banners")
+    func liveStyleHeights() {
+        let instrument = LiveLayoutHeightMetrics.forVisualMode(.instrument)
+        let classic = LiveLayoutHeightMetrics.forVisualMode(.classic)
+        let pila = LiveLayoutHeightMetrics.forVisualMode(.pila)
+        #expect([instrument.filterStripPt, instrument.topDeckPt, instrument.parentRowPt] == [30, 190, 42])
+        #expect([classic.filterStripPt, classic.topDeckPt, classic.parentRowPt] == [30, 0, 42])
+        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [34, 144, 62, 34])
+        #expect(PilaLiveGeometry.topDeckHeight(hasTopology: false) == 144)
+        #expect(PilaLiveGeometry.topDeckHeight(hasTopology: true) == pila.topDeckPt)
+        #expect([pila.tallChildRowPt, pila.moreRowPt, pila.detailDrawerPt] == [38, 28, 96])
+        #expect([instrument.chromePt, classic.chromePt, pila.chromePt] == [220, 30, 178])
+        let roots = (1...2).map { SessionInfo(pid: $0, sessionId: String($0), cwd: "/workspace", status: .busy) }
+        let parent = roots[0].sessionKey
+        let children = [1, 100, 101].map { round in
+            DelegationItem(key: .init(childSource: .codex, jobId: "child", round: round),
+                           parentSessionKey: parent, childSource: .codex, round: round,
+                           state: .running, kind: .syntheticActive, urgency: .none)
+        }
+        let resolution = DelegationResolution(sessions: roots, delegationsByParent: [parent: children])
+        func layout(_ mode: TelemetryVisualMode, height: Double, expanded: Bool = false) -> LiveLayoutSignature {
+            LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .all,
+                                 expandedMoreParents: expanded ? [parent] : [], expandedDetailKey: children[0].key,
+                                 availableListHeightPt: height, visualMode: mode).layoutSignature
+        }
+        let original = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .all,
+                                            expandedDetailKey: children[0].key, availableListHeightPt: 319)
+        #expect(original.layoutSignature == layout(.instrument, height: 319))
+        for mode in TelemetryVisualMode.allCases {
+            let threshold: Double = mode == .pila ? 402 : 318
+            #expect(layout(mode, height: threshold).isOverflow)
+            #expect(!layout(mode, height: threshold + 1).isOverflow)
+            #expect(layout(mode, height: threshold + 1, expanded: true).isOverflow)
+            if mode == .pila {
+                #expect(layout(mode, height: 412, expanded: true).isOverflow)
+                #expect(!layout(mode, height: 413, expanded: true).isOverflow)
+            } else {
+                #expect(!layout(mode, height: 520, expanded: true).isOverflow)
+            }
+            #expect(layout(mode, height: threshold - 32) == layout(mode, height: threshold))
+        }
+    }
+
+    @Test("Transient week measurements resize the current panel without seeding another visit")
+    func transientWeekHeight() {
+        var state = PanelHeightState(initialKey: "week")
+        _ = state.recordMeasurement(for: "week", height: 480, remember: false)
+        #expect(state.currentHeight == 480 && state.memory["week"] == nil)
+        _ = state.switchKey(to: "month")
+        _ = state.recordMeasurement(for: "month", height: 550)
+        #expect(state.switchKey(to: "week") == nil)
+    }
+
+    @Test("Pila root height is fixed, branches share a bottom inset and pass-through rows retain both insets")
+    func pilaLiveGeometry() {
+        let roots = (1...3).map { SessionInfo(pid: $0, sessionId: "r\($0)", cwd: "/w\($0)", status: .busy) }
+        let parent = roots[0].sessionKey
+        let contexts = Set(roots.map(\.sessionKey))
+        let viewport = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: false) - PilaLiveGeometry.metrics.chromePt
+        #expect(viewport == 510)
+        func projection(round: Int, tagged: Bool = true, expanded: Bool = false,
+                        sources: Set<AgentSource> = [.antigravity, .codex]) -> LiveProjection {
+            let child = DelegationItem(key: .init(childSource: .codex, jobId: "relay", round: round),
+                parentSessionKey: parent, childSource: .codex, round: round, state: .running,
+                kind: .syntheticActive, urgency: .none, model: "model", workDir: "/workspace",
+                harness: "agy2codex", actionCapability: .copyTakeover(command: "example"), backend: "app-server", activeTurnId: "turn")
+            return LiveProjection.build(resolution: .init(sessions: roots, delegationsByParent: [parent: [child]]),
+                labels: [:], doneUnseenKeys: [], filter: .all, expandedDetailKey: expanded ? child.key : nil,
+                availableListHeightPt: viewport, activeSources: sources, visualMode: .pila, contextKeys: tagged ? contexts : [])
+        }
+        // Three sections and three 62pt cards, one 34pt child with a 6pt bottom inset, plus gaps and hint.
+        let normal = projection(round: 1)
+        #expect(normal.layoutSignature.pilaListHeightPt == 362)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) + Double(normal.layoutSignature.pilaListHeightPt) == 540)
+        #expect(projection(round: 1, tagged: false).layoutSignature == normal.layoutSignature)
+        #expect(projection(round: 100).layoutSignature.pilaListHeightPt == 366)
+        #expect(!projection(round: 100).layoutSignature.isOverflow)
+        #expect(projection(round: 1, expanded: true).layoutSignature.isOverflow)
+        let relay = projection(round: 1, sources: [.codex])
+        #expect(relay.layoutSignature.pilaListHeightPt == 114)
+        #expect(projection(round: 1, expanded: true, sources: [.codex]).layoutSignature.pilaListHeightPt == 114 + 186)
+
+        var deck = SessionDeckState()
+        let key = DelegationKey(childSource: .codex, jobId: "relay", round: 1)
+        let effects = SessionDeckMachine.reduce(&deck, event: .revealDelegation(key, parentKey: parent, isCurrentlyVisible: true))
+        #expect(effects == [.revealRow(.delegation(key))])
+        #expect(deck.pendingScrollTarget == .delegation(key))
+        #expect(deck.expandedDetailKey == key && deck.selectedRowKey == .delegation(key))
+        SessionDeckMachine.reduce(&deck, event: .toggleDetail(key, projection: normal))
+        #expect(deck.expandedDetailKey == nil)
+    }
+
+    @Test("Pila list budgets track host chrome, banners and short relay-only viewports")
+    func pilaLiveViewport() {
+        let root = SessionInfo(pid: 1, sessionId: "root", cwd: "/workspace", status: .busy)
+        let child = DelegationItem(key: .init(childSource: .codex, jobId: "relay", round: 1),
+            parentSessionKey: root.sessionKey, childSource: .codex, round: 1, state: .running,
+            kind: .syntheticActive, urgency: .none)
+        let resolution = DelegationResolution(sessions: [root], delegationsByParent: [root.sessionKey: [child]])
+        func relay(budget: Double) -> LiveLayoutSignature {
+            LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .all,
+                                 activeSources: [.codex], visualMode: .pila, pilaContentBudget: budget).layoutSignature
+        }
+        for notch in [false, true] {
+            for banner in [false, true] {
+                let budget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: notch,
+                    notchClosedHeight: 32, hasUpdateBanner: banner)
+                let viewport = (notch ? 538.0 : 510.0) - (banner ? 36 : 0)
+                #expect(PilaLiveGeometry.listHeight(budget: budget, hasTopology: true) == viewport)
+                #expect(PilaLiveGeometry.listHeight(budget: budget, hasTopology: false) == viewport)
+                #expect(relay(budget: budget).viewportHeightBucket == (viewport >= 520 ? 2 : 1))
+            }
+        }
+        let noSpace = relay(budget: 178)
+        #expect(noSpace.isOverflow && noSpace.viewportHeightBucket == 0)
+        #expect(relay(budget: PanelHeightBudget.minContentHeight).isOverflow)
+        #expect(relay(budget: 292).isOverflow)
+        #expect(relay(budget: 293).pilaListHeightPt == 114)
+    }
+
+    @Test("Pila refresh and paired Path lights resume only when motion is allowed")
+    func pilaMotion() {
+        for tone in [PilaLiveStatusTone.running, .waiting, .error, .idle, .done] {
+            let active = tone == .running || tone == .waiting
+            #expect(tone.breathes == active)
+            for visible in [true, false, true] {
+                for reduce in [true, false] {
+                    for render in [true, false] {
+                        let allowed = TelemetryAnimationGate.shouldAnimate(active: tone.breathes, panelVisible: visible,
+                            reduceMotion: reduce, staticRender: render)
+                        #expect(allowed == (active && visible && !reduce && !render))
+                    }
+                }
+            }
+        }
+    }
+
     @Test("SessionDeckMachine clears stale selection on filter/list change so Return never jumps to hidden session")
     func sessionDeckReconcilesStaleSelection() {
         var deck = SessionDeckState()
@@ -1146,6 +1283,11 @@ struct UIStateTests {
         #expect(projOrphOpen.layoutSignature.hasExpandedOrphanDetail)
         #expect(projOrphOpen.layoutSignature.hasTransientLayoutState)
         #expect(!projOrphOpen.layoutSignature.shouldPersistSharedHeight)
+
+        let orphan = try #require(resOrph.orphanBySessionKey[orphKey])
+        let pilaOrphan = LiveProjection.build(resolution: resOrph, labels: [:], doneUnseenKeys: [], filter: .all,
+                                              expandedOrphanKey: orphKey, visualMode: .pila)
+        #expect(pilaOrphan.layoutSignature.pilaListHeightPt == 130 + 6 + Int(orphan.pilaDetailHeight(codexAvailable: false)))
     }
 }
 

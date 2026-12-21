@@ -120,6 +120,91 @@ enum AgentSourceStyleTests {
         }
     }
 
+    private static func luminance(_ color: Color) -> Double {
+        let rgb = NSColor(color).usingColorSpace(.sRGB)!
+        precondition(rgb.alphaComponent == 1, "Contrast requires opaque colors")
+        func linear(_ component: CGFloat) -> Double {
+            let c = Double(component)
+            return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
+             + 0.0722 * linear(rgb.blueComponent)
+    }
+
+    static func checkPilaPalettes() {
+        precondition(TelemetryThemePreset.allCases.count == 7)
+        var surfaces = Set<AGYTheme.CacheKey>()
+        for (scheme, notch) in [(ColorScheme.light, false), (.dark, false), (.dark, true)] {
+            let canonical = AGYTheme(preset: .monolith, visualMode: .pila, colorScheme: scheme, isNotch: notch)
+            precondition(surfaces.insert(canonical.cacheKey).inserted)
+            for preset in TelemetryThemePreset.allCases {
+                let theme = AGYTheme(preset: preset, visualMode: .pila, colorScheme: scheme, isNotch: notch)
+                let context = "\(preset) \(scheme) notch=\(notch)"
+                let p = theme.pila
+                precondition(theme == canonical && theme.cacheKey == canonical.cacheKey, context)
+                precondition(theme.preset == .monolith && p == canonical.pila && !theme.isMultiColorSpectrum, context)
+                precondition(theme.presentation.persistedPreset == preset && !theme.presentation.showsThemeShortcutHint
+                             && !theme.presentation.usesArchivalGrain, context)
+                for mode in [TelemetryVisualMode.instrument, .classic] {
+                    let studio = AGYTheme(preset: preset, visualMode: mode, colorScheme: scheme, isNotch: notch)
+                    precondition(theme.cacheKey != studio.cacheKey, context)
+                }
+                for bucket in ExternalModelBucket.allCases {
+                    let id = bucket.rawValue
+                    precondition(theme.bucketColor(id: id) == canonical.bucketColor(id: id), context)
+                    precondition(theme.bucketPattern(id: id) == canonical.bucketPattern(id: id), context)
+                }
+                for source in AgentSource.allCases {
+                    precondition(theme.sourceAccent(for: source) == canonical.sourceAccent(for: source), context)
+                    precondition(theme.replayHarnessAccent(for: source) == canonical.replayHarnessAccent(for: source), context)
+                }
+                // The production heatmap exposes five discrete levels from zero to full intensity.
+                for intensity in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let level = Int(intensity * 4)
+                    precondition(theme.heatmapColor(level: level) == canonical.heatmapColor(level: level), context)
+                }
+                let codex = theme.forUsageFilter(.codex, hasFable: false)
+                let fable = theme.forUsageFilter(.claudeCode, hasFable: true)
+                let opus = theme.forUsageFilter(.claudeCode, hasFable: false)
+                precondition(Set([theme, codex, fable, opus].map(\.cacheKey)).count == 4, context)
+                precondition(codex == theme.forActiveSources([.codex], hasFable: false), context)
+                precondition(fable == theme.forActiveSources([.claudeCode], hasFable: true), context)
+                precondition(opus == theme.forActiveSources([.claudeCode], hasFable: false), context)
+                precondition(codex.bucketColor(id: ExternalModelBucket.gptAstra.rawValue) == theme.accent, context)
+                precondition(fable.bucketColor(id: ExternalModelBucket.claudeFable.rawValue) == theme.accent, context)
+                precondition(opus.bucketColor(id: ExternalModelBucket.claudeOpus.rawValue) == theme.accent, context)
+                precondition(codex.forActiveSources([.codex, .claudeCode], hasFable: true) == theme, context)
+                precondition(opus.forActiveSources([.antigravity], hasFable: false) == theme, context)
+
+                func checkContrast(_ foreground: Color, _ background: Color) {
+                    let a = luminance(foreground), b = luminance(background)
+                    let ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+                    precondition(ratio >= 4.5, "\(context) \(foreground) on \(background): \(ratio)")
+                }
+                let canvas: UInt32 = notch ? 0x000000 : scheme == .dark ? 0x090A0C : 0xFDFDFD
+                precondition(theme.canvas == p.canvas && p.canvas == Color(rgb: canvas), context)
+                precondition(theme.inkMuted == p.readableMetaInk, context)
+                precondition(theme.signalRed == p.signalTextRed && theme.signalGreen == p.signalTextMint
+                             && theme.signalAmber == p.signalTextAmber && theme.accent == p.signalTextBlue, context)
+                let inks = [p.inkPrimary, p.inkSecondary, p.readableMetaInk]
+                for ink in inks {
+                    checkContrast(ink, p.canvas)
+                    checkContrast(ink, p.cardElevated)
+                }
+                for ink in inks + [p.signalTextBlue, p.signalTextMint, p.signalTextAmber, p.signalTextRed] {
+                    checkContrast(ink, p.cardWarm)
+                    checkContrast(ink, p.cardCool)
+                }
+                for kind in [AlertPillKind.error, .waiting, .done] {
+                    let style = theme.alertPillStyle(for: kind)
+                    precondition(style == canonical.alertPillStyle(for: kind), context)
+                    checkContrast(style.fg, style.bg)
+                }
+                if notch { checkContrast(theme.signalRed, p.canvas) }
+            }
+        }
+    }
+
     static func checkKeelLogo() {
         let invalid: [CGRect] = [.zero, .null, .infinite,
             CGRect(x: 0, y: 0, width: -1, height: 1),
@@ -360,5 +445,6 @@ enum AgentSourceStyleTests {
         checkMotionEngine()
         checkGlyphs()
         checkPalettes()
+        checkPilaPalettes()
     }
 }

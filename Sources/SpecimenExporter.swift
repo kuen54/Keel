@@ -29,7 +29,7 @@ final class SpecimenExporterModel: ObservableObject {
     var saveSink: ((_ pngData: Data, _ suggestedFilename: String) -> Bool)? = nil
     private var coordinator = SpecimenExportCoordinator<SpecimenCardSnapshot>()
     private var activeYearFetchGeneration: UInt64?
-    private var activePresentation: (themePreset: TelemetryThemePreset, language: AppLanguage)?
+    fileprivate private(set) var activePresentation: (themePreset: TelemetryThemePreset, visualMode: TelemetryVisualMode, language: AppLanguage)?
     private var feedbackClearWork: DispatchWorkItem?
     private var pendingSave: (snapshot: SpecimenCardSnapshot, haptics: Bool)?
     static let cursorTokens = ["specimen-aspect", "specimen-appearance", "specimen-copy", "specimen-save", "specimen-close"]
@@ -59,7 +59,7 @@ final class SpecimenExporterModel: ObservableObject {
         let coordGen = coordinator.begin(request: syncedReq)
         exportState = coordinator.state
         activeYearFetchGeneration = yearGen
-        activePresentation = (store.themePreset, store.language)
+        activePresentation = (store.themePreset, store.visualMode, store.language)
         pendingSave = nil
 
         tryPinSnapshotIfReady(from: store, expectedGeneration: coordGen, systemIsDark: systemIsDark)
@@ -130,10 +130,11 @@ final class SpecimenExporterModel: ObservableObject {
         }
 
         let resolvedDark = state.appearance.resolvedIsDark(systemIsDark: systemIsDark)
-        let pres = activePresentation ?? (store.themePreset, store.language)
+        let pres = activePresentation ?? (store.themePreset, store.visualMode, store.language)
         let built = SpecimenCardSnapshot.from(
             data: data,
             themePreset: pres.themePreset,
+            visualMode: pres.visualMode,
             isDark: resolvedDark,
             language: pres.language
         )
@@ -394,11 +395,15 @@ private struct SpecimenExporterHostView: View {
     @Environment(\.colorScheme) private var systemScheme
 
     private var systemIsDark: Bool { systemScheme == .dark }
-    private var loc: Localizer { Localizer(language: model.pinnedSnapshot?.language ?? store.language) }
+    private var loc: Localizer { Localizer(language: model.pinnedSnapshot?.language ?? model.activePresentation?.language ?? store.language) }
     private var aspect: SpecimenAspect { model.state.aspect }
     private var isDark: Bool { model.pinnedSnapshot?.isDark ?? model.state.appearance.resolvedIsDark(systemIsDark: systemIsDark) }
-    private var haptics: Bool { store.visualMode == .instrument && store.craftPreferences.hapticsEnabled }
-    private var theme: AGYTheme { AGYTheme(preset: model.pinnedSnapshot?.themePreset ?? store.themePreset, colorScheme: isDark ? .dark : .light, isNotch: false) }
+    private var haptics: Bool { store.visualMode.supportsTactileHaptics && store.craftPreferences.hapticsEnabled }
+    private var theme: AGYTheme {
+        AGYTheme(preset: model.pinnedSnapshot?.themePreset ?? model.activePresentation?.themePreset ?? store.themePreset,
+                 visualMode: model.pinnedSnapshot?.visualMode ?? model.activePresentation?.visualMode ?? store.visualMode,
+                 colorScheme: isDark ? .dark : .light)
+    }
 
     /// Independent Specimen readiness token — NEVER reads foreground `viewingTimeYear` or `yearLoadPhase`.
     private var watchToken: SpecimenWatchToken { SpecimenWatchToken.capture(from: store) }
@@ -434,7 +439,7 @@ private struct SpecimenExporterHostView: View {
             HStack(spacing: 10) {
                 Spacer().frame(width: 62)
                 HStack(spacing: 6) {
-                    KeelLogoShape().fill(theme.accent).frame(width: 11, height: 11)
+                    KeelLogoShape().fill(theme.specimenLogoInk).frame(width: 11, height: 11)
                     mono(loc("specimenWindowTitle"), size: 10, weight: .semibold, tracking: 1.3, color: theme.inkPrimary)
                 }
                 Spacer(minLength: 8)
@@ -451,22 +456,33 @@ private struct SpecimenExporterHostView: View {
 
             ZStack {
                 theme.surface
-                if let snapshot = snapshot {
-                    ArchivalSpecimenCardView(snapshot: snapshot, aspect: aspect)
+                if let snapshot {
+                    let card = ArchivalSpecimenCardView(snapshot: snapshot, aspect: aspect)
                         .environment(\.telemetryStaticRender, true)
                         .scaleEffect(scale).frame(width: scaledW, height: scaledH)
-                        .shadow(color: .black.opacity(isDark ? 0.55 : 0.16), radius: 18, x: 0, y: 8)
-                } else {
-                    VStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        HStack(spacing: 6) {
-                            Rectangle().fill(theme.accent).frame(width: 4, height: 4)
-                            mono(loc("timeLoadingYear"), size: 8.5, weight: .medium, tracking: 0.9, color: theme.inkSecondary)
-                        }
+                    switch theme.visualMode {
+                    case .pila: card
+                    case .classic, .instrument:
+                        card.shadow(color: .black.opacity(isDark ? 0.55 : 0.16), radius: 18, x: 0, y: 8)
                     }
-                    .frame(width: scaledW, height: scaledH).background(theme.canvas)
-                    .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.85))
-                    .shadow(color: .black.opacity(isDark ? 0.40 : 0.10), radius: 14, x: 0, y: 6)
+                } else {
+                    switch theme.visualMode {
+                    case .pila:
+                        PilaSkeletonCard(title: loc("timeLoadingYear"))
+                            .frame(width: scaledW)
+                            .environment(\.agyTheme, theme)
+                    case .classic, .instrument:
+                        VStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            HStack(spacing: 6) {
+                                Rectangle().fill(theme.accent).frame(width: 4, height: 4)
+                                mono(loc("timeLoadingYear"), size: 8.5, weight: .medium, tracking: 0.9, color: theme.inkSecondary)
+                            }
+                        }
+                        .frame(width: scaledW, height: scaledH).background(theme.canvas)
+                        .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.85))
+                        .shadow(color: .black.opacity(isDark ? 0.40 : 0.10), radius: 14, x: 0, y: 6)
+                    }
                 }
             }
             .frame(maxWidth: .infinity).frame(height: 556)
@@ -526,14 +542,14 @@ private struct SpecimenExporterHostView: View {
                     .onTapGesture { if !item.1 { item.2() } }
             }
         }
-        .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 0.75))
+        .modifier(SpecimenControlFrame(theme: theme, stroke: theme.hairlineStrong, width: 0.75))
         .onHover { PointingCursorCoordinator.shared.setPointing($0, token: token) }
     }
 
     private func actionBtn(_ title: String, primary: Bool, enabled: Bool, token: String, action: @escaping () -> Void) -> some View {
         mono(title, size: 9.2, weight: .bold, tracking: 0.7, color: primary ? theme.invertedInk : theme.inkPrimary)
             .padding(.horizontal, 14).padding(.vertical, 7).background(primary ? theme.accent : theme.surfaceRaised)
-            .overlay(Rectangle().stroke(primary ? theme.accent : theme.hairlineStrong, lineWidth: 0.85))
+            .modifier(SpecimenControlFrame(theme: theme, stroke: primary ? theme.accent : theme.hairlineStrong, width: 0.85))
             .opacity(enabled ? 1.0 : 0.55).contentShape(Rectangle())
             .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityAddTraits(.isButton)
             .onHover { PointingCursorCoordinator.shared.setPointing($0 && enabled, token: token) }
@@ -542,5 +558,18 @@ private struct SpecimenExporterHostView: View {
 
     private func shortcut(_ title: String, _ key: KeyEquivalent, _ mods: EventModifiers, action: @escaping () -> Void) -> some View {
         Button(title, action: action).accessibilityLabel(title).accessibilityAddTraits(.isButton).keyboardShortcut(key, modifiers: mods)
+    }
+}
+
+private struct SpecimenControlFrame: ViewModifier {
+    let theme: AGYTheme
+    let stroke: Color
+    let width: CGFloat
+
+    func body(content: Content) -> some View {
+        switch theme.visualMode {
+        case .pila: content.clipShape(Capsule())
+        case .classic, .instrument: content.overlay(Rectangle().stroke(stroke, lineWidth: width))
+        }
     }
 }

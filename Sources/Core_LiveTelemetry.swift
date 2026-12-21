@@ -704,6 +704,29 @@ public struct LiveTPSSnapshot: Equatable, Sendable {
     public let currentTPS: Double, peakTPS: Double, perSessionTPS: [String: Double], sparkline: [Double]
     public let isWorking: Bool, shouldShowInNotch: Bool, shouldShowInMenuBar: Bool, activeSubagentCount: Int
     public let activeGeneratingCount: Int, thinkingSessionCount: Int
+    public let isStale: Bool
+
+    fileprivate struct FreshRates: Equatable, Sendable {
+        let current: Double
+        let perSession: [String: Double]
+        let sparkline: [Double]
+        let showInNotch, showInMenuBar: Bool
+    }
+
+    // Only the tracker carries a second set of rates. Fixtures and already
+    // projected snapshots use their own fields, so projection is idempotent.
+    fileprivate var freshRates: FreshRates?
+
+    var pilaPresentation: Self {
+        guard !isStale else { return .idle }
+        guard let rates = freshRates else { return self }
+        return Self(currentTPS: rates.current, peakTPS: rates.sparkline.max() ?? rates.current,
+                    perSessionTPS: rates.perSession, sparkline: rates.sparkline, isWorking: isWorking,
+                    shouldShowInNotch: rates.showInNotch, shouldShowInMenuBar: rates.showInMenuBar,
+                    activeSubagentCount: activeSubagentCount, activeGeneratingCount: activeGeneratingCount,
+                    thinkingSessionCount: thinkingSessionCount)
+    }
+
     public var isPrefillThinking: Bool {
         isWorking && !shouldShowInNotch && (thinkingSessionCount > 0 || (activeGeneratingCount > 0 && currentTPS < LiveTPSTracker.notchHideThreshold))
     }
@@ -715,8 +738,10 @@ public struct LiveTPSSnapshot: Equatable, Sendable {
     public init(
         currentTPS: Double, peakTPS: Double, perSessionTPS: [String: Double], sparkline: [Double],
         isWorking: Bool, shouldShowInNotch: Bool? = nil, shouldShowInMenuBar: Bool? = nil,
-        activeSubagentCount: Int = 0, activeGeneratingCount: Int = 0, thinkingSessionCount: Int = 0
+        activeSubagentCount: Int = 0, activeGeneratingCount: Int = 0, thinkingSessionCount: Int = 0,
+        isStale: Bool = false
     ) {
+        self.isStale = isStale
         self.currentTPS = currentTPS; self.peakTPS = peakTPS; self.perSessionTPS = perSessionTPS; self.sparkline = sparkline; self.isWorking = isWorking
         self.shouldShowInNotch = shouldShowInNotch ?? (isWorking && currentTPS >= LiveTPSTracker.notchShowThreshold)
         self.shouldShowInMenuBar = shouldShowInMenuBar ?? (isWorking && currentTPS >= LiveTPSTracker.menuBarShowThreshold)
@@ -727,7 +752,13 @@ public struct LiveTPSSnapshot: Equatable, Sendable {
 }
 
 public struct LiveTPSTracker: Equatable, Sendable {
-    private struct SeenStepSignature: Equatable, Sendable { let stepIndex: Int, outputTokens: Int }
+    private struct SeenStepSignature: Equatable, Sendable {
+        let stepIndex: Int, outputTokens: Int
+
+        func hasProgress(to sample: OutputTokenSample) -> Bool {
+            sample.stepIndex > stepIndex || (sample.stepIndex == stepIndex && sample.outputTokens > outputTokens)
+        }
+    }
     private struct GeneratingObservation: Equatable, Sendable { let stepIndex: Int, streamedBytes: Int, observedAt: Double, lastLiveByteRate: Double? }
     private struct SessionState: Equatable, Sendable {
         var lastTPS: Double? = nil, lastSeenStep: SeenStepSignature? = nil, lastUpdateAt: Double? = nil, generatingObs: GeneratingObservation? = nil
@@ -737,8 +768,30 @@ public struct LiveTPSTracker: Equatable, Sendable {
     public static let decayPerSecond: Double = pow(0.88, 0.5), sparklineMinAppendInterval = 1.5
     public static let notchShowThreshold = 0.8, notchHideThreshold = 0.35, menuBarShowThreshold = 1.0, menuBarHideThreshold = 0.5
 
-    private var sparkline: [Double] = [], lastSparklineAppendAt: Double? = nil, sessionStates: [String: SessionState] = [:]
-    private var isShowingInNotch = false, isShowingInMenuBar = false
+    // Apply identical throttling and hysteresis independently to the legacy
+    // aggregate and the aggregate of sessions with fresh output.
+    private struct RateHistory: Equatable, Sendable {
+        var sparkline: [Double] = []
+        var lastAppendAt: Double?
+        var showInNotch = false
+        var showInMenuBar = false
+
+        mutating func record(_ rate: Double, now: Double, capacity: Int) {
+            if now.isFinite, let lastAppendAt, now - lastAppendAt < sparklineMinAppendInterval {
+                sparkline[sparkline.count - 1] = rate
+            } else {
+                sparkline.append(rate)
+                if now.isFinite { lastAppendAt = now }
+                if sparkline.count > capacity { sparkline.removeFirst() }
+            }
+            showInNotch = rate >= (showInNotch ? notchHideThreshold : notchShowThreshold)
+            showInMenuBar = rate >= (showInMenuBar ? menuBarHideThreshold : menuBarShowThreshold)
+        }
+    }
+
+    private var history = RateHistory(), freshHistory = RateHistory()
+    private var freshContributors: Set<String> = []
+    private var sessionStates: [String: SessionState] = [:]
 
     private static let maxSaneSessionTPS = 1200.0, minLiveByteTPS = 10.0, bytesPerTokenEstimate = 3.6
     private static let minByteDeltaForRate = 120, minDtForByteRate = 0.5, bytePlateauGraceSeconds = 6.0
@@ -754,11 +807,10 @@ public struct LiveTPSTracker: Equatable, Sendable {
     /// Resets aggregate sparkline, per-session states, and hysteresis flags (R3 P1-1: called on source auth change
     /// so disabled external source TPS peaks/curves never resurface on subsequent AGY scans).
     public mutating func reset() {
-        sparkline.removeAll(keepingCapacity: false)
-        lastSparklineAppendAt = nil
+        history = RateHistory()
+        freshHistory = RateHistory()
+        freshContributors.removeAll()
         sessionStates.removeAll(keepingCapacity: false)
-        isShowingInNotch = false
-        isShowingInMenuBar = false
     }
 
     public static func mergeSamples(transcript: [OutputTokenSample], db: [OutputTokenSample]) -> [OutputTokenSample] {
@@ -798,11 +850,13 @@ public struct LiveTPSTracker: Equatable, Sendable {
         generatingBySession: [String: LiveGeneratingStep] = [:], modelHintBySession: [String: String] = [:], now: Double
     ) -> LiveTPSSnapshot {
         guard !busySessionIds.isEmpty else {
-            sparkline.removeAll(keepingCapacity: false); lastSparklineAppendAt = nil; sessionStates.removeAll(keepingCapacity: false)
-            isShowingInNotch = false; isShowingInMenuBar = false; return .idle
+            reset()
+            return .idle
         }
         let hasGen = !generatingBySession.isEmpty, hasHint = !modelHintBySession.isEmpty, finiteNow = now.isFinite, winSec = windowSeconds
         var perSession: [String: Double] = [:]; perSession.reserveCapacity(busySessionIds.count)
+        var freshPerSession = [String: Double]()
+        var freshTPS = 0.0
         var currentTPS = 0.0, activeGenerating = 0, thinkingSessions = 0
 
         for sid in busySessionIds {
@@ -810,12 +864,17 @@ public struct LiveTPSTracker: Equatable, Sendable {
             let valid = Self.isSortedAndValid(raw) ? raw : raw.filter { $0.outputTokens > 0 && $0.timestamp.isFinite }
                 .sorted { $0.stepIndex != $1.stepIndex ? $0.stepIndex < $1.stepIndex : $0.timestamp < $1.timestamp }
             let genStep = hasGen ? generatingBySession[sid] : nil
+            var hasFreshOutput = false
             let tps = Self.updateSessionEntry(
                 state: &sessionStates[sid, default: SessionState()], sortedSamples: valid,
                 generatingStep: genStep, modelHint: hasHint ? modelHintBySession[sid] : nil,
-                now: now, finiteNow: finiteNow, windowSeconds: winSec
+                now: now, finiteNow: finiteNow, windowSeconds: winSec, hasFreshOutput: &hasFreshOutput
             )
             perSession[sid] = tps; currentTPS += tps
+            if hasFreshOutput {
+                freshPerSession[sid] = tps
+                freshTPS += tps
+            }
             if let gen = genStep, !Self.isGeneratingStepHung(gen, now: now) {
                 activeGenerating &+= 1
                 if gen.isPrefillThinking || (gen.streamedBytes == 0 && tps < Self.notchHideThreshold) {
@@ -826,40 +885,49 @@ public struct LiveTPSTracker: Equatable, Sendable {
         if sessionStates.count > busySessionIds.count {
             for k in Array(sessionStates.keys) where !busySessionIds.contains(k) { sessionStates.removeValue(forKey: k) }
         }
-        if sparkline.isEmpty { sparkline.append(currentTPS); lastSparklineAppendAt = finiteNow ? now : nil }
-        else if finiteNow, let la = lastSparklineAppendAt, (now - la) < Self.sparklineMinAppendInterval { sparkline[sparkline.count &- 1] = currentTPS }
-        else {
-            sparkline.append(currentTPS); if finiteNow { lastSparklineAppendAt = now }
-            if sparkline.count > sparklineCapacity { sparkline.removeFirst(sparkline.count - sparklineCapacity) }
+        history.record(currentTPS, now: now, capacity: sparklineCapacity)
+        let isStale = activeGenerating == 0 && freshPerSession.isEmpty
+        // Aggregate samples cannot separate a departed contributor's peak or
+        // hysteresis. Start a new Pila history on dropout, but keep it on joins.
+        let contributors = Set(freshPerSession.keys)
+        if isStale || !freshContributors.isSubset(of: contributors) {
+            freshHistory = RateHistory()
         }
-        var peakTPS = currentTPS; for v in sparkline where v > peakTPS { peakTPS = v }
-        isShowingInNotch = currentTPS >= (isShowingInNotch ? Self.notchHideThreshold : Self.notchShowThreshold)
-        isShowingInMenuBar = currentTPS >= (isShowingInMenuBar ? Self.menuBarHideThreshold : Self.menuBarShowThreshold)
+        freshContributors = contributors
+        if !isStale {
+            freshHistory.record(freshTPS, now: now, capacity: sparklineCapacity)
+        }
         var activeSubs = 0
         if !subagentIds.isEmpty {
             if busySessionIds.count <= subagentIds.count { for sid in busySessionIds where subagentIds.contains(sid) { activeSubs &+= 1 } }
             else { for sid in subagentIds where busySessionIds.contains(sid) { activeSubs &+= 1 } }
         }
-        return LiveTPSSnapshot(
-            currentTPS: currentTPS, peakTPS: peakTPS, perSessionTPS: perSession, sparkline: sparkline,
-            isWorking: true, shouldShowInNotch: isShowingInNotch, shouldShowInMenuBar: isShowingInMenuBar,
-            activeSubagentCount: activeSubs, activeGeneratingCount: activeGenerating, thinkingSessionCount: thinkingSessions
+        var snapshot = LiveTPSSnapshot(
+            currentTPS: currentTPS, peakTPS: history.sparkline.max() ?? currentTPS,
+            perSessionTPS: perSession, sparkline: history.sparkline,
+            isWorking: true, shouldShowInNotch: history.showInNotch, shouldShowInMenuBar: history.showInMenuBar,
+            activeSubagentCount: activeSubs, activeGeneratingCount: activeGenerating, thinkingSessionCount: thinkingSessions,
+            isStale: isStale
         )
+        snapshot.freshRates = .init(current: freshTPS, perSession: freshPerSession, sparkline: freshHistory.sparkline,
+                                    showInNotch: freshHistory.showInNotch, showInMenuBar: freshHistory.showInMenuBar)
+        return snapshot
     }
 
     private static func updateSessionEntry(
         state: inout SessionState, sortedSamples: [OutputTokenSample], generatingStep: LiveGeneratingStep?,
-        modelHint: String?, now: Double, finiteNow: Bool, windowSeconds: Double
+        modelHint: String?, now: Double, finiteNow: Bool, windowSeconds: Double, hasFreshOutput: inout Bool
     ) -> Double {
         let dt = (finiteNow && state.lastUpdateAt != nil) ? max(0.0, now - state.lastUpdateAt!) : 0.0
         let tps = computeSessionTPS(state: &state, sortedSamples: sortedSamples, generatingStep: generatingStep,
-                                    modelHint: modelHint, now: now, dtSinceLastUpdate: dt, windowSeconds: windowSeconds)
+                                    modelHint: modelHint, now: now, dtSinceLastUpdate: dt, windowSeconds: windowSeconds,
+                                    hasFreshOutput: &hasFreshOutput)
         state.lastTPS = tps; if finiteNow { state.lastUpdateAt = now }; return tps
     }
 
     private static func computeSessionTPS(
         state: inout SessionState, sortedSamples: [OutputTokenSample], generatingStep: LiveGeneratingStep?,
-        modelHint: String?, now: Double, dtSinceLastUpdate: Double, windowSeconds: Double
+        modelHint: String?, now: Double, dtSinceLastUpdate: Double, windowSeconds: Double, hasFreshOutput: inout Bool
     ) -> Double {
         let prevTPS = state.lastTPS, prevStep = state.lastSeenStep, windowStart = now - windowSeconds, windowEnd = now + Self.futureSkewAllowance
 
@@ -870,6 +938,8 @@ public struct LiveTPSTracker: Equatable, Sendable {
                 state.generatingObs = nil; return (prevTPS != nil && prevTPS! > 0) ? decayed(prevTPS!, dt: dtSinceLastUpdate) : 0.0
             }
             if gen.streamStartedAt != nil || gen.streamedBytes > 0 {
+                // Prefill without streaming stays active, but must not revive a decaying rate.
+                hasFreshOutput = true
                 var bTok = 0.0, bDur = 0.0, bCnt = 0
                 for s in sortedSamples.reversed() where s.durationSeconds != nil && s.timestamp <= windowEnd {
                     bTok += Double(s.outputTokens); bDur += s.durationSeconds!; bCnt &+= 1; if bCnt == 3 { break }
@@ -901,6 +971,9 @@ public struct LiveTPSTracker: Equatable, Sendable {
         for idx in 0..<sortedSamples.count {
             let s = sortedSamples[idx]
             if s.timestamp <= windowEnd {
+                // Use the same age and clock-skew limits as the rate calculation.
+                // Hung streams return above, before their old baseline is considered.
+                if now - s.timestamp <= Self.singleSampleDecayThreshold { hasFreshOutput = true }
                 recPrev = recLast; recLast = idx; recCnt &+= 1
                 if s.timestamp >= windowStart {
                     if inWinFirst < 0 { inWinFirst = idx }
@@ -909,10 +982,7 @@ public struct LiveTPSTracker: Equatable, Sendable {
                 }
             }
         }
-        let hasFresh: Bool = recLast >= 0 && {
-            let l = sortedSamples[recLast]
-            return prevStep.map { l.stepIndex > $0.stepIndex || (l.stepIndex == $0.stepIndex && l.outputTokens > $0.outputTokens) } ?? true
-        }()
+        let hasFresh = recLast >= 0 && (prevStep?.hasProgress(to: sortedSamples[recLast]) ?? true)
 
         if inWinCnt >= 2 {
             let earliest = sortedSamples[inWinFirst], latest = sortedSamples[inWinLast], age = max(0.0, now - latest.timestamp)
@@ -925,6 +995,9 @@ public struct LiveTPSTracker: Equatable, Sendable {
             }
             var rate = clampTPS(rawRate)
             if prevTPS == nil && age > Self.singleSampleDecayThreshold { rate *= pow(Self.decayPerSecond, age - Self.singleSampleDecayThreshold) }
+            // Require progress in the step used by this rate. A higher step
+            // outside the window or a cold observation cannot establish it.
+            if prevStep?.hasProgress(to: latest) == true && rate >= Self.decayFloor { hasFreshOutput = true }
             state.lastSeenStep = SeenStepSignature(stepIndex: latest.stepIndex, outputTokens: latest.outputTokens)
             return rate < Self.decayFloor ? 0.0 : rate
         }
@@ -941,6 +1014,8 @@ public struct LiveTPSTracker: Equatable, Sendable {
                 if !hasFresh, let prev = prevTPS, inWinCnt == 0 || lastAge > Self.singleSampleDecayThreshold { return decayed(prev, dt: dtSinceLastUpdate) }
                 var rate = clampTPS(Double(last.outputTokens) / max(1.0, dur))
                 if (prevTPS == nil || !isStreaming) && lastAge > Self.singleSampleDecayThreshold { rate *= pow(Self.decayPerSecond, lastAge - Self.singleSampleDecayThreshold) }
+                // Only same-step growth bypasses the fallback's age penalty.
+                if isStreaming && rate >= Self.decayFloor { hasFreshOutput = true }
                 state.lastSeenStep = SeenStepSignature(stepIndex: last.stepIndex, outputTokens: last.outputTokens)
                 return rate < Self.decayFloor ? 0.0 : rate
             }
@@ -948,8 +1023,14 @@ public struct LiveTPSTracker: Equatable, Sendable {
             if age <= max(windowSeconds, Self.singleSampleMaxAge) {
                 var rate = Double(sample.outputTokens) / max(2.0, min(15.0, age + 2.0))
                 if age > Self.singleSampleDecayThreshold { rate *= pow(Self.decayPerSecond, (age - Self.singleSampleDecayThreshold) * 0.5) }
+                let cl = clampTPS(rate)
+                if inWinCnt == 1, age > Self.singleSampleDecayThreshold,
+                   let prevStep, prevStep.stepIndex == sample.stepIndex,
+                   sample.outputTokens > prevStep.outputTokens, cl >= Self.decayFloor {
+                    hasFreshOutput = true
+                }
                 state.lastSeenStep = SeenStepSignature(stepIndex: sample.stepIndex, outputTokens: sample.outputTokens)
-                let cl = clampTPS(rate); return cl < Self.decayFloor ? 0.0 : cl
+                return cl < Self.decayFloor ? 0.0 : cl
             }
         }
         return (prevTPS != nil && prevTPS! > 0) ? decayed(prevTPS!, dt: dtSinceLastUpdate) : 0.0

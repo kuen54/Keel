@@ -19,6 +19,17 @@ private func makeToolbarButton(width: CGFloat, target: AnyObject, action: Select
     return btn
 }
 
+extension NSMenu {
+    /// Omit the submenu entirely while locked so it has no reachable preset actions.
+    func addLockedThemeItems(_ loc: Localizer) {
+        for title in [loc("themeHeader"), loc("themeLockedByPilaNote")] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            addItem(item)
+        }
+    }
+}
+
 // MARK: - Language Switcher
 
 struct LanguageSwitcher: NSViewRepresentable {
@@ -168,12 +179,11 @@ struct OptionsMenu: NSViewRepresentable {
         }
 
         private func makeChoiceSubmenu<T: Equatable>(
-            _ cases: [T], current: T, label: (T) -> String, keyFor: ((T) -> String)? = nil, onPick: @escaping (T) -> Void
+            _ cases: [T], current: T, label: (T) -> String, onPick: @escaping (T) -> Void
         ) -> NSMenu {
             let menu = NSMenu()
             for c in cases {
-                let key = keyFor?(c) ?? ""
-                menu.addItem(makeItem(label(c), checked: c == current, key: key, mods: key.isEmpty ? [] : .command) { onPick(c) })
+                menu.addItem(makeItem(label(c), checked: c == current) { onPick(c) })
             }
             return menu
         }
@@ -185,11 +195,14 @@ struct OptionsMenu: NSViewRepresentable {
                 menu.addItem(makeItem(mode.label(loc), checked: store.displayMode == mode) { [self] in store.setDisplayMode(mode) })
             }
             menu.addItem(.separator())
-            menu.addItem(makeSubmenuItem(loc("themeHeader"),
-                makeChoiceSubmenu(TelemetryThemePreset.allCases, current: store.themePreset, label: { $0.label(loc) }) { [self] in store.setThemePreset($0) }))
+            if store.visualMode.locksThemePreset {
+                menu.addLockedThemeItems(loc)
+            } else {
+                menu.addItem(makeSubmenuItem(loc("themeHeader"),
+                    makeChoiceSubmenu(TelemetryThemePreset.allCases, current: store.themePreset, label: { $0.label(loc) }) { [self] in store.setThemePreset($0) }))
+            }
             menu.addItem(makeSubmenuItem(loc("visualModeHeader"),
-                makeChoiceSubmenu(TelemetryVisualMode.allCases, current: store.visualMode, label: { $0.label(loc) },
-                                  keyFor: { $0 == .instrument ? "i" : "" }) { [self] in store.setVisualMode($0) }))
+                makeChoiceSubmenu(TelemetryVisualMode.allCases, current: store.visualMode, label: { $0.label(loc) }) { [self] in store.setVisualMode($0) }))
             menu.addItem(makeSubmenuItem(loc("metricHeader"),
                 makeChoiceSubmenu(MenuBarMetricPreference.allCases, current: store.menuBarMetric, label: { $0.label(loc) }) { [self] in store.setMenuBarMetric($0) }))
             return menu
@@ -202,11 +215,11 @@ struct OptionsMenu: NSViewRepresentable {
                 let next = !store.craftPreferences.hapticsEnabled
                 store.setHapticsEnabled(next)
                 Task { @MainActor in
-                    if next && store.visualMode == .instrument { CraftEngine.shared.tickDetent(enabled: true) }
+                    if next && store.visualMode.supportsTactileHaptics { CraftEngine.shared.tickDetent(enabled: true) }
                     else if !next { CraftEngine.shared.cancelPendingHapticCadence() }
                 }
             })
-            if store.visualMode != .instrument { menu.addItem(makeItem(loc("craftHapticsInstrumentNote"), enabled: false)) }
+            if !store.visualMode.supportsTactileHaptics { menu.addItem(makeItem(loc("craftHapticsInstrumentNote"), enabled: false)) }
             menu.addItem(makeItem(loc("craftChimesToggle"), checked: prefs.acousticChimesEnabled) { [self] in
                 let next = !store.craftPreferences.acousticChimesEnabled
                 store.setAcousticChimesEnabled(next)

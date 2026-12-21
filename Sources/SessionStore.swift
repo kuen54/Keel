@@ -48,6 +48,22 @@ struct PendingLiveReveal: Equatable {
     let delegationKey: DelegationKey
 }
 
+/// Forward only replay and source-selection changes. Live TPS has its own channel.
+final class ReplayDeckChannel: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private var subscription: AnyCancellable?
+    private(set) var missions: [ReplayMissionSummary] = []
+
+    init(store: SessionStore) {
+        subscription = store.$replayState.removeDuplicates()
+            .combineLatest(store.$activeSources.removeDuplicates())
+            .sink { [weak self] state, sources in
+                self?.objectWillChange.send()
+                self?.missions = ReplayLogic.filterMissions(state.missions, activeSources: sources)
+            }
+    }
+}
+
 /// Live multi-source session & Black Box replay store.
 final class SessionStore: ObservableObject {
     // Stage 2 atomic structural snapshot (excludes liveTPS for 120Hz isolation!)
@@ -82,11 +98,9 @@ final class SessionStore: ObservableObject {
         }
     }
     @Published var replayState = ReplayStoreState()
+    private(set) lazy var replayDeckChannel = ReplayDeckChannel(store: self)
 
     var replayMissions: [ReplayMissionSummary] { replayState.missions }
-    var filteredReplayMissions: [ReplayMissionSummary] {
-        ReplayLogic.filterMissions(replayState.missions, activeSources: activeSources)
-    }
     var alertSnapshotsForNotch: [NotchWingSessionSnapshot] {
         NotchLiveWingMachine.alertSnapshots(from: liveSnapshot.resolution, labels: liveSnapshot.labels,
                                             doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources)

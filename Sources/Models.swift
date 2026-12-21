@@ -184,5 +184,11 @@ extension TelemetryThemePreset {
 }
 
 extension TelemetryVisualMode {
-    func label(_ loc: Localizer) -> String { loc(self == .instrument ? "visualModeInstrument" : "visualModeClassic") }
+    func label(_ loc: Localizer) -> String {
+        switch self {
+        case .instrument: return loc("visualModeInstrument")
+        case .pila: return loc("visualModePila")
+        case .classic: return loc("visualModeClassic")
+        }
+    }
 }

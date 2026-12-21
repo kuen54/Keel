@@ -10,6 +10,12 @@ struct UsageFocusScope: Equatable, Sendable {
 @MainActor
 final class ModelFocusObservable: ObservableObject {
     static let inert = ModelFocusObservable()
+    // Explicit export selection only. Never export the current pointer hover.
+    let staticTarget: ModelFocusTarget?
+
+    init(staticTarget: ModelFocusTarget? = nil) {
+        self.staticTarget = staticTarget
+    }
 
     @Published private(set) var focusedModelId: String? = nil
     @Published private(set) var focusedTarget: ModelFocusTarget? = nil
@@ -68,6 +74,24 @@ final class ModelFocusBox: ObservableObject {
     let observable = ModelFocusObservable()
 }
 
+@MainActor
+private final class PilaUsageRoutes: ObservableObject {
+    private var router: PilaUsageRouter?
+
+    func bind(actions: PilaUsageActions, scope: Binding<UsagePeriodScope>?, focus: ModelFocusObservable) -> PilaUsageRouter {
+        let select: (UsagePeriodScope) -> Void = { scope?.wrappedValue = $0 }
+        if let router {
+            router.actions = actions
+            router.onSelectScope = select
+            router.onFocus = focus.setFocusedTarget
+            return router
+        }
+        let route = PilaUsageRouter(actions: actions, onSelectScope: select, onFocus: focus.setFocusedTarget)
+        router = route
+        return route
+    }
+}
+
 struct UsageOverviewSection: View {
     @ObservedObject var store: UsageStore
     var metricOverride: DisplayTab? = nil
@@ -80,6 +104,9 @@ struct UsageOverviewSection: View {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryPanelVisible) private var isPanelVisible
+    var staticFocus: ModelFocusObservable? = nil
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @StateObject private var pilaRoutes = PilaUsageRoutes()
     @StateObject private var modelFocusBox = ModelFocusBox()
 
     private var activeMetric: DisplayTab { metricOverride ?? store.selectedTab }
@@ -119,15 +146,15 @@ struct UsageOverviewSection: View {
                 // Live scans always carry an identified result; reject stale mismatched identities.
                 if identified != nil && !compatible { return .loading }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .loading(cached: .some(let b)):
                 guard compatible else { return .loading }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .failed(_, cached: .some(let b)):
                 guard compatible else { return .failed }
                 let sc = store.selectedPeriodScope
-                return .ready(usage: sc == .today ? b.today : (sc == .week ? b.week : b.month), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
+                return .ready(usage: b.usage(for: sc), bundle: b, daily: b.dailyBreakdown, scope: sc, selectable: true)
             case .loading(cached: nil), .idle: return .loading
             case .empty: return .empty
             case .failed(_, cached: nil): return .failed
@@ -195,7 +222,8 @@ struct UsageOverviewSection: View {
                         icon: "tray",
                         tint: theme.inkSecondary,
                         text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130
+                        height: 130,
+                        pilaTitle: loc("noData")
                     )
                 case .incompleteSourceWarning(let src):
                     TelemetryStateBox(
@@ -203,7 +231,8 @@ struct UsageOverviewSection: View {
                         tint: theme.signalAmber,
                         text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
                         height: 130,
-                        invertedRetry: true
+                        invertedRetry: true,
+                        pilaTitle: loc("sourcePartialTag")
                     ) {
                         store.refresh(force: true)
                     }
@@ -229,7 +258,8 @@ struct UsageOverviewSection: View {
                         icon: "tray",
                         tint: theme.inkSecondary,
                         text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130
+                        height: 130,
+                        pilaTitle: loc("noData")
                     )
                 case .incompleteSourceWarning(let src):
                     TelemetryStateBox(
@@ -237,7 +267,8 @@ struct UsageOverviewSection: View {
                         tint: theme.signalAmber,
                         text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
                         height: 130,
-                        invertedRetry: true
+                        invertedRetry: true,
+                        pilaTitle: loc("sourcePartialTag")
                     ) {
                         store.refresh(force: true)
                     }
@@ -273,7 +304,35 @@ struct UsageOverviewSection: View {
         let localWsIncomplete = attribution.localWorkspaceCostIsIncomplete
         let chartScopeKey = "\(usageFilter.rawValue)-m\(effectiveSourcesMask)-d\(deviceScopeRev)"
         let focusObs = modelFocusBox.observable
-        if store.visualMode == .instrument && (activeMetric == .cost || activeMetric == .tokens) {
+        switch store.visualMode {
+        case .pila:
+            let focus = isStaticRender ? staticFocus ?? focusObs : focusObs
+            let actions = PilaUsageActions(onToggleDay: onToggleDay, onToggleWorkspace: onToggleWorkspace,
+                                           onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay)
+            let router = pilaRoutes.bind(actions: actions, scope: selectedScope, focus: focus)
+            let context = PilaRenderContext(
+                revision: store.monthDataRevision, effectiveUsageSources: effectiveSources, usageFilter: usageFilter,
+                deviceScopeRevision: deviceScopeRev, theme: theme.forActiveSources(store.dataSources.activeSources,
+                    hasFable: usage.models.contains { $0.id == ExternalModelBucket.claudeFable.rawValue }).cacheKey,
+                language: loc.language)
+            let snapshot = PilaUsageRenderSnapshot(
+                context: context, metric: activeMetric, usage: usage, bundle: bundle,
+                daily: daily ?? bundle?.dailyBreakdown, selectedScope: selectedScope?.wrappedValue,
+                year: store.viewingYear, month: store.viewingMonth,
+                todayKey: store.currentCalendarIdentity().localDayKey, sourceBreakdown: attribution,
+                splitSummary: showSourceBadges ? UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution) : nil,
+                dailyModelSources: dailyModelSources, gitOutcomes: gitOutcomes,
+                drillDownPhase: drillDownPhase, focusedModel: nil, showSourceBadge: showSourceBadges,
+                canToggleDay: onToggleDay != nil, canToggleWorkspace: onToggleWorkspace != nil,
+                canCollapseDrillDown: onCollapseDrillDown != nil, canOpenReplay: onOpenReplay != nil)
+            switch activeMetric {
+            case .cost:
+                PilaCostRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
+            case .tokens:
+                PilaTokensRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
+            case .time, .subscription, .session: EmptyView()
+            }
+        case .instrument where activeMetric == .cost || activeMetric == .tokens:
             if activeMetric == .cost {
                 CostInstrumentView(
                     usage: usage,
@@ -321,7 +380,7 @@ struct UsageOverviewSection: View {
                 )
                 .equatable()
             }
-        } else {
+        case .classic, .instrument:
             let effectiveWorkspaces = activeMetric == .cost ? resolveEffectiveWorkspaces(usage: usage, scope: scope, daily: daily) : []
             VStack(spacing: 0) {
                 UsageHeroHeader(
@@ -1135,6 +1194,16 @@ private struct ModelLedgerRowsView: View {
                         }
                     }
             }
+        }
+    }
+}
+
+extension CurrentMonthBundle {
+    func usage(for scope: UsagePeriodScope) -> PeriodUsage {
+        switch scope {
+        case .today: return today
+        case .week: return week
+        case .month: return month
         }
     }
 }

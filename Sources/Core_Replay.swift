@@ -113,6 +113,32 @@ public struct ReplayBeamEvent: Equatable, Identifiable, Sendable {
     public let delegationRound: Int?
     public let hasVerifiableRoundDispatch: Bool
 
+    /// Native spawns carry dispatch evidence. Only job-qualified messages are returns.
+    public var isDelegationConnector: Bool {
+        guard timestampSec.isFinite, timestampSec >= 0, fromTrackId != toTrackId,
+              !id.hasPrefix("wf-synth-"), !Self.syntheticEndpoint(fromTrackId),
+              !Self.syntheticEndpoint(toTrackId) else { return false }
+        switch kind {
+        case .spawn: return hasVerifiableRoundDispatch
+        case .subagentMessage:
+            return delegationChildSource != nil && delegationJobId != nil && delegationRound != nil
+        case .workflowStage, .boardPost: return false
+        }
+    }
+
+    private static func syntheticEndpoint(_ id: String) -> Bool {
+        if id.hasPrefix("wf-synth-") || id.hasPrefix("deleg-job:") { return true }
+        // buildTimeline names synthetic stages <mission>::wf-<index>.
+        if let marker = id.range(of: "::wf-", options: .backwards),
+           Int(id[marker.upperBound...]) != nil { return true }
+        return ReplayLogic.isTemporaryReplayThreadId(ReplayLogic.decodeReplayMissionKey(id)?.rawId ?? id)
+    }
+
+    func isDelegationConnector(from: ReplayTrack, to: ReplayTrack) -> Bool {
+        from.id == fromTrackId && to.id == toTrackId &&
+            from.kind != .workflowStage && to.kind != .workflowStage && isDelegationConnector
+    }
+
     public init(
         id: String,
         timestampSec: Double,
@@ -147,6 +173,22 @@ public struct SessionKey: Codable, Hashable, Equatable, Sendable {
     /// Canonical Black Box Replay mission ID at the Replay boundary (`bare`, `cdx:`, `cc:`).
     public var replayMissionId: String {
         ReplayLogic.replaySessionKey(source: source, sessionId: rawId)
+    }
+}
+
+/// Live session history belongs to one selection and authorization epoch.
+/// Keep only the curve, never the previous rate or session metadata.
+struct PilaSparklineHistory<Scope: Equatable & Sendable>: Equatable, Sendable {
+    private var scopeKey: Scope?
+    private var samples: [Double] = []
+
+    mutating func update(_ incoming: [Double], isWorking: Bool, scopeKey: Scope) -> [Double] {
+        if self.scopeKey != scopeKey {
+            self.scopeKey = scopeKey
+            samples = []
+        }
+        if !incoming.isEmpty { samples = incoming }
+        return isWorking ? incoming : samples
     }
 }
 
@@ -705,7 +747,7 @@ public enum ReplayLogic {
         return delegatedJobTrackKey(source: source, jobId: jobId)
     }
 
-    private static func isTemporaryReplayThreadId(_ id: String) -> Bool {
+    fileprivate static func isTemporaryReplayThreadId(_ id: String) -> Bool {
         id.hasPrefix("__agy_synth__\u{001F}")
             || id.hasPrefix("proc-")
             || id.hasPrefix("codex-proc-")
@@ -4578,10 +4620,55 @@ public enum ReplaySpeed: Double, CaseIterable, Equatable, Sendable {
 }
 public enum ReplayPlayPhase: Equatable, Sendable { case paused, playing, scrubbing(wasPlaying: Bool) }
 public enum ReplayHapticCue: Equatable, Sendable { case playToggle, scrubDetent, anomalyEnter, stepEvent, speedChange }
+// First element after a closed interval endpoint.
+func replayUpperBound<T>(_ array: [T], at seconds: Double, start: (T) -> Double) -> Int {
+    var low = 0, high = array.count
+    while low < high {
+        let mid = (low + high) / 2
+        if start(array[mid]) <= seconds { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+/// A sorted union of closed wait/retry ranges, shared by the scrubber and haptic reducer.
+public struct ReplayScrubIndex: Equatable, Sendable {
+    let duration: Double
+    let waits, retries: [ReplaySegment]
+    private let ranges: [ClosedRange<Double>]
+
+    public init(_ timeline: ReplayTimeline) {
+        duration = CoreKit.nonNeg(timeline.totalDurationSec)
+        let segments = timeline.tracks.lazy.flatMap(\.segments)
+        waits = segments.filter { $0.kind == .humanWait }
+        retries = segments.filter { $0.kind == .retryLoop }
+        var merged: [ClosedRange<Double>] = []
+        for span in (waits + retries).sorted(by: { $0.startSec < $1.startSec })
+            where span.startSec <= span.endSec {
+            if let last = merged.last, span.startSec <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, span.endSec)
+            } else {
+                merged.append(span.startSec...span.endSec)
+            }
+        }
+        ranges = merged
+    }
+
+    func contains(_ seconds: Double) -> Bool {
+        let end = replayUpperBound(ranges, at: seconds) { $0.lowerBound }
+        return end > 0 && ranges[end - 1].contains(seconds)
+    }
+}
+
 public enum ReplayPlaybackEvent: Equatable, Sendable {
     case syncTimeline(id: String, durationSec: Double, suggestedProgress: Double, pinnedMissionId: String? = nil)
     case seekToProgress(Double, timelineId: String, durationSec: Double)
-    case togglePlay(durationSec: Double, isActive: Bool, reduceMotion: Bool), beginScrub, scrub(progress: Double, timeline: ReplayTimeline)
+    case togglePlay(durationSec: Double, isActive: Bool, reduceMotion: Bool), beginScrub
+    case scrub(progress: Double, index: ReplayScrubIndex)
+
+    public static func scrub(progress: Double, timeline: ReplayTimeline) -> Self {
+        .scrub(progress: progress, index: ReplayScrubIndex(timeline))
+    }
+
     case endScrub(isActive: Bool, reduceMotion: Bool), tick(dt: Double, timeline: ReplayTimeline, isActive: Bool, reduceMotion: Bool)
     case stepPrev(timeline: ReplayTimeline), stepNext(timeline: ReplayTimeline), cycleSpeed, setSpeed(ReplaySpeed), setActive(Bool, reduceMotion: Bool)
 }
@@ -4729,13 +4816,13 @@ public enum ReplayPlaybackMachine {
             if case .scrubbing = state.playPhase { return [] }
             (state.playPhase, state.isSkippingIdle) = (.scrubbing(wasPlaying: state.playPhase == .playing), false)
             return stopTimerIfRunning(&state)
-        case .scrub(let raw, let timeline):
+        case .scrub(let raw, let index):
             guard raw.isFinite else { return [] }
-            let (clamped, dur) = (CoreKit.clamp01(raw), CoreKit.nonNeg(timeline.totalDurationSec))
+            let (clamped, dur) = (CoreKit.clamp01(raw), index.duration)
             (state.loadedDurationSec, state.progress, state.isSkippingIdle) = (dur, clamped, false)
             var effects = (clamped >= 1.0 && state.playPhase == .playing) ? pauseAndStopTimer(&state) : []
             let (bucket, sec) = (Int((clamped * 20.0).rounded(.down)), clamped * dur)
-            let inAnomaly = dur > 0 && timeline.tracks.contains { $0.segments.contains { ($0.kind == .retryLoop || $0.kind == .humanWait) && sec >= $0.startSec && sec <= $0.endSec } }
+            let inAnomaly = dur > 0 && index.contains(sec)
             if inAnomaly && !state.wasInsideAnomaly {
                 (state.wasInsideAnomaly, state.lastScrubBucket) = (true, bucket)
                 effects.append(.haptic(.anomalyEnter))

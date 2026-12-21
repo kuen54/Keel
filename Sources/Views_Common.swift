@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import QuartzCore
 
@@ -126,11 +127,57 @@ struct LogoShape: Shape {
     func path(in rect: CGRect) -> SwiftUI.Path { AGYLogo.swiftUIPath(in: rect) }
 }
 
+// Keep router ownership one level below the shell whose methods the actions
+// capture. Otherwise the router retains a copy of its own @StateObject.
+struct PilaRouteHost<Lifetime: ObservableObject, Content: View>: View {
+    @StateObject private var lifetime: Lifetime
+    private let content: (Lifetime) -> Content
+
+    init(_ lifetime: @autoclosure @escaping () -> Lifetime, @ViewBuilder content: @escaping (Lifetime) -> Content) {
+        _lifetime = StateObject(wrappedValue: lifetime())
+        self.content = content
+    }
+
+    var body: some View { content(lifetime) }
+}
+
 // MARK: - Source command strip
+
+// Chrome reads the structural snapshot (including relay counts) and source
+// selection. Subscribing to the entire SessionStore would also deliver TPS.
+@propertyWrapper
+struct SessionChrome: DynamicProperty {
+    let wrappedValue: SessionStore
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @StateObject private var changes = Changes()
+
+    init(wrappedValue: SessionStore) { self.wrappedValue = wrappedValue }
+
+    mutating func update() { changes.observe(staticRender ? nil : wrappedValue) }
+
+    private final class Changes: ObservableObject {
+        let objectWillChange = ObservableObjectPublisher()
+        private weak var store: SessionStore?
+        private var subscription: AnyCancellable?
+
+        func observe(_ next: SessionStore?) {
+            guard next !== store else { return }
+            store = next
+            subscription = nil
+            guard let next else { return }
+            subscription = Publishers.Merge4(
+                next.$liveSnapshot.dropFirst().map { _ in () },
+                next.$activeSources.dropFirst().map { _ in () },
+                next.$keelLiveStatus.dropFirst().map { _ in () },
+                next.$filteredLiveCount.dropFirst().map { _ in () }
+            ).sink { [weak self] in self?.objectWillChange.send() }
+        }
+    }
+}
 
 struct AgentCommandStrip: View {
     @ObservedObject var store: UsageStore
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     var iconSize: CGFloat = 13.5
     var bridgeWidth: CGFloat = 10
     @Environment(\.agyTheme) private var theme
@@ -150,7 +197,8 @@ struct AgentCommandStrip: View {
                 let selected = store.dataSources.isActive(source)
                 let ink = selected ? theme.inkPrimary : (hovered == source ? theme.inkSecondary : theme.inkMuted.opacity(0.42))
                 let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, statusLabel(status, summary: summary))
-                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+                // Reduced motion still breathes. Pila reserves continuous motion for the page.
+                AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
                                      isActive: selected, size: iconSize, color: ink, dotSize: 4.5)
                     .frame(height: 20)
                     .modifier(TelemetryStaticSafeActionModifier(
@@ -225,13 +273,13 @@ struct AgentCommandStrip: View {
 
 struct SingleSourceHeader: View {
     let source: AgentSource
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
         let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
         HStack(spacing: 6) {
-            AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
+            AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
                                  size: 13.5, color: theme.inkPrimary, dotSize: 4.5)
             monoText("KEEL", 10.5, weight: .medium, color: theme.inkPrimary, tracking: 1.6)
         }
@@ -248,7 +296,7 @@ struct RelayMicroBridgeView: View {
 
     var body: some View {
         let chevron = RelayChevron(forward: forward)
-        if visible && !isStatic && !reduced && !systemReduced {
+        if theme.visualMode != .pila && visible && !isStatic && !reduced && !systemReduced {
             AnimatedRelayChevron(chevron: chevron, ink: theme.inkSecondary)
         } else {
             chevron.stroke(theme.inkSecondary.opacity(0.55), style: RelayChevron.strokeStyle)
@@ -384,6 +432,16 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
             breathe.isRemovedOnCompletion = false
             breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             stroke.add(breathe, forKey: "relay")
+        }
+    }
+}
+
+extension AGYTheme {
+    func collapsedLogoInk(isBusy: Bool) -> Color {
+        switch visualMode {
+        case .pila: return isBusy ? pila.glowBlue : inkPrimary
+        case .classic, .instrument:
+            return isNotch ? accent : Color(rgb: isDark ? 0x4F7CFF : 0x2648FF)
         }
     }
 }
@@ -1224,6 +1282,17 @@ struct TelemetrySkeleton: View {
     @Environment(\.telemetryReduceMotion) private var reduceMotion
 
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            PilaSkeletonCard()
+                .padding(.horizontal, 12).padding(.vertical, 8)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         if TelemetryAnimationGate.shouldAnimate(panelVisible: isPanelVisible, reduceMotion: reduceMotion, staticRender: isStaticRender) {
             TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { content(opacity: 0.45 + 0.45 * ((sin($0.date.timeIntervalSinceReferenceDate * 3.5) + 1) * 0.5)) }
         } else { content(opacity: 0.85) }
@@ -1277,10 +1346,25 @@ struct SpecimenColophon: View {
 
 struct TelemetryStateBox: View {
     let icon: String, tint: Color, text: String
-    var height: CGFloat = 120, invertedRetry: Bool = false, retryAction: (() -> Void)? = nil
+    var height: CGFloat = 120, invertedRetry: Bool = false
+    var pilaTitle: String? = nil
+    var retryAction: (() -> Void)? = nil
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            let warning = icon == "exclamationmark.triangle"
+            PilaStateCard(glyph: warning ? .flag : .directory, title: pilaTitle ?? text,
+                          description: pilaTitle == nil ? nil : text, onRetry: retryAction)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         VStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 17, weight: .light)).foregroundColor(tint)
             monoText(text, 10, color: theme.inkSecondary).multilineTextAlignment(.center)
@@ -1439,7 +1523,15 @@ struct ToolbarIconButton: View {
             }
         }
         .frame(width: 24, height: 22)
-        .background(RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(hovering ? theme.surfaceRaised : .clear))
+        .background {
+            if hovering {
+                switch theme.visualMode {
+                case .pila: Capsule().fill(theme.pila.cardWarm)
+                case .classic, .instrument:
+                    RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(theme.surfaceRaised)
+                }
+            }
+        }
         .contentShape(Rectangle()).help(helpText)
         .accessibilityElement(children: .ignore).accessibilityLabel(helpText).accessibilityAddTraits(.isButton)
         .onHover { hovering = $0 }.onTapGesture(perform: action)
@@ -1525,11 +1617,23 @@ private struct HairlineSelectionStrip<Value: Hashable, Cell: View>: View {
 struct TelemetryTabBar: View {
     let items: [DisplayTab]
     @Binding var selection: DisplayTab
-    @ObservedObject var sessionStore: SessionStore
+    @SessionChrome var sessionStore: SessionStore
     let loc: Localizer
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
+        switch theme.visualMode {
+        case .pila:
+            PilaTabStrip(items: items, selection: $selection,
+                         statuses: sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] },
+                         count: sessionStore.filteredLiveCount, loc: loc)
+        case .classic, .instrument:
+            legacyBody
+        }
+    }
+
+    @ViewBuilder
+    private var legacyBody: some View {
         let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
         let waiting = statuses.contains { $0.isWaiting || $0.hasError }
         let busy = statuses.contains(where: \.isBusy)
@@ -1557,6 +1661,80 @@ struct TelemetryTabBar: View {
             }
             Rectangle().fill(theme.hairline).frame(height: 1)
         }
+    }
+}
+
+private struct PilaTabStrip: View {
+    let items: [DisplayTab]
+    @Binding var selection: DisplayTab
+    let statuses: [AgentLiveIndicatorState]
+    let count: Int
+    let loc: Localizer
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Namespace private var selectionPlate
+    var motion = PilaMotionGate()
+    @State private var hovered: DisplayTab?
+
+    private var liveIndicator: (alert: AlertPillKind?, running: Bool, label: String) {
+        if statuses.contains(where: \.hasError) { return (.error, false, loc("sourceError")) }
+        if statuses.contains(where: \.isWaiting) { return (.waiting, false, loc("sourceWaiting")) }
+        if statuses.contains(where: \.hasDoneUnseen) { return (.done, false, loc("badgeDone")) }
+        let busy = statuses.contains(where: \.isBusy)
+        return (nil, busy, loc(busy ? "sourceBusy" : "sourceIdle"))
+    }
+
+    var body: some View {
+        let indicator = liveIndicator
+        let colors = theme.pila
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element) { index, tab in
+                let selected = selection == tab
+                let ink = selected ? colors.inkPrimary : colors.readableMetaInk
+                let title = tab.accessibilityTitle(loc)
+                let label = tab == .session ? "\(title), \(count), \(indicator.label)" : title
+                HStack(spacing: 3) {
+                    monoText(String(format: "%02d", index + 1), 8.5, color: ink)
+                    monoText(tab.shortLabel(loc), 9.5, weight: selected ? .semibold : .medium, color: ink)
+                    if tab == .session {
+                        if let alert = indicator.alert {
+                            let style = theme.alertPillStyle(for: alert)
+                            let tag = alert == .error ? "ERR" : (alert == .waiting ? "WAIT" : "DONE")
+                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
+                            monoText(tag, 8.5, weight: .semibold, color: style.fg)
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                .background(style.bg, in: Capsule())
+                        } else if indicator.running || count > 0 {
+                            if indicator.running {
+                                Circle().fill(colors.signalTextBlue).frame(width: 4, height: 4)
+                            }
+                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
+                        }
+                    }
+                }
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, minHeight: 27)
+                .background {
+                    if selected {
+                        Capsule().fill(colors.cardWarm)
+                            .matchedGeometryEffect(id: "pilaTab", in: selectionPlate)
+                    } else if hovered == tab {
+                        Capsule().fill(colors.cardElevated)
+                    }
+                }
+                .modifier(TelemetryStaticSafeActionModifier(
+                    isStaticRender: isStaticRender, cursorToken: "pila-tab-\(tab.rawValue)", enabled: true,
+                    helpText: label, a11yLabel: label, isSelected: selected,
+                    onHoverChanged: { inside in
+                        if inside { hovered = tab } else if hovered == tab { hovered = nil }
+                    },
+                    onActivate: { if !selected { selection = tab } }
+                ))
+            }
+        }
+        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
+        .padding(.horizontal, 12)
     }
 }
 

@@ -40,6 +40,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
         presentation = AppPresentationState(surface: store.displayMode == .notch ? .notch : .menubar, hotkeyEnabled: store.globalHotkeyEnabled)
+        menuBarModel.preset = store.themePreset
+        menuBarModel.visualMode = store.visualMode
         menuBarModel.isVisible = presentation.isMenuBarLogoActive
 
         statusItem = NSStatusBar.system.statusItem(withLength: CGFloat(menuBarAnchor.appliedWidth))
@@ -184,6 +186,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             store.$themePreset.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.menuBarModel.preset = $0 },
+            store.$visualMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.menuBarModel.visualMode = $0 },
             store.$displayMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.displaySurfaceChanged($0 == .notch ? .notch : .menubar)) },
             store.$globalHotkeyEnabled.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.hotkeyPreferenceChanged($0)) },
             store.$dataSources.map(\.enabledSourcesMask).removeDuplicates().dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
@@ -601,6 +604,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard decision != .unavailable else { return }
 
         let loc = Localizer(language: store.language), menu = NSMenu()
+        menu.autoenablesItems = false
         @discardableResult
         func addItem(to target: NSMenu = menu, _ title: String, key: String = "", on: Bool = false, enabled: Bool = true, action: (() -> Void)? = nil) -> NSMenuItem {
             let active = enabled && action != nil
@@ -633,7 +637,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         addItem(loc("displayModeHeader"), enabled: false)
         for mode in DisplayMode.allCases { addItem(mode.label(loc), on: store.displayMode == mode) { [weak self] in self?.store.setDisplayMode(mode) } }
         menu.addItem(.separator())
-        addSub(loc("themeHeader"), current: store.themePreset, label: { $0.label(loc) }) { [weak self] in self?.store.setThemePreset($0) }
+        if store.visualMode.locksThemePreset {
+            menu.addLockedThemeItems(loc)
+        } else {
+            addSub(loc("themeHeader"), current: store.themePreset, label: { $0.label(loc) }) { [weak self] in self?.store.setThemePreset($0) }
+        }
         addSub(loc("visualModeHeader"), current: store.visualMode, label: { $0.label(loc) }) { [weak self] in self?.store.setVisualMode($0) }
         addSub(loc("metricHeader"), current: store.menuBarMetric, label: { $0.label(loc) }) { [weak self] in self?.store.setMenuBarMetric($0) }
         menu.addItem(.separator())
@@ -692,10 +700,16 @@ private struct MenuBarPanelRootView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let dark = AGYTheme(preset: store.themePreset, colorScheme: colorScheme, isNotch: false).isDark
+        let presentation = EffectiveVisualPresentation(visualMode: store.visualMode, persistedPreset: store.themePreset,
+                                                       isDark: colorScheme == .dark, isNotch: false)
+        let shape = RoundedRectangle(cornerRadius: presentation.popoverCornerRadius, style: .continuous)
+        let border: Color = switch presentation.visualMode {
+        case .pila: presentation.isDark ? .white.opacity(0.10) : .black.opacity(0.08)
+        case .classic, .instrument: presentation.isDark ? .white.opacity(0.14) : .black.opacity(0.12)
+        }
         PopoverView(store: store, onQuit: onQuit, onClose: onClose)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(dark ? .white.opacity(0.14) : .black.opacity(0.12), lineWidth: 1))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(border, lineWidth: 1))
             .background(GeometryReader { geo in Color.clear.onAppear { onHeightChange(geo.size.height) }.onChange(of: geo.size.height) { onHeightChange($0) } })
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .environment(\.popoverHostScreenHeight, hostMetrics.screenVisibleHeight)
@@ -705,6 +719,7 @@ private struct MenuBarPanelRootView: View {
 final class MenuBarModel: ObservableObject {
     @Published var text: String
     @Published var preset: TelemetryThemePreset = .monolith
+    @Published var visualMode: TelemetryVisualMode = .instrument
     @Published var scopeBadge: CollapsedScopeBadge = .none
     @Published var isVisible: Bool
     init(text: String, isVisible: Bool = true) {
@@ -729,17 +744,23 @@ struct MenuBarContentView: View {
     @State private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     var body: some View {
-        let brand = colorScheme == .dark ? Color(red: 0x4F / 255.0, green: 0x7C / 255.0, blue: 1.0) : Color(red: 0x26 / 255.0, green: 0x48 / 255.0, blue: 1.0)
         let status = sessionStore.keelLiveStatus
-        let theme = AGYTheme(preset: model.preset, colorScheme: colorScheme)
+        let theme = AGYTheme(preset: model.preset, visualMode: model.visualMode, colorScheme: colorScheme)
+        let readout: Color = switch model.visualMode {
+        case .pila:
+            status.anyError ? theme.signalRed : (status.anyWaiting ? theme.signalAmber : theme.inkPrimary)
+        case .classic, .instrument:
+            status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)
+        }
         HStack(spacing: 5) {
             AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
                                  dot: status.keelDot, isActive: true,
-                                 size: 17, color: brand, dotSize: 5, isVisible: model.isVisible)
+                                 size: 17, color: theme.collapsedLogoInk(isBusy: status.anyBusy),
+                                 dotSize: 5, isVisible: model.isVisible)
             HStack(spacing: 0) {
                 CollapsedScopeBadgeView(badge: model.scopeBadge)
                 Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                    .foregroundColor(status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)).fixedSize()
+                    .foregroundColor(readout).fixedSize()
             }
         }
         .environment(\.agyTheme, theme)

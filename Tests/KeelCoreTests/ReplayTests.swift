@@ -41,6 +41,41 @@ struct ReplayTests {
         #expect(inverted.durationSec == 0)
     }
 
+    @Test("Only dispatches and job-qualified returns connect waterfall tracks")
+    func delegationConnectors() {
+        func beam(_ kind: ReplayBeamKind, _ id: String = "event", job: Bool = false, verified: Bool = true) -> ReplayBeamEvent {
+            ReplayBeamEvent(id: id, timestampSec: 1, fromTrackId: "a", toTrackId: "b", kind: kind,
+                summary: "done", delegationChildSource: job ? .codex : nil,
+                delegationJobId: job ? "work" : nil, delegationRound: job ? 1 : nil,
+                hasVerifiableRoundDispatch: verified)
+        }
+        #expect(beam(.spawn).isDelegationConnector)
+        #expect(!beam(.spawn, verified: false).isDelegationConnector)
+        #expect(!beam(.spawn, "wf-synth-1").isDelegationConnector)
+        #expect(!beam(.workflowStage).isDelegationConnector)
+        #expect(!beam(.boardPost, job: true).isDelegationConnector)
+        #expect(!beam(.subagentMessage).isDelegationConnector)
+        #expect(beam(.subagentMessage, "deleg-return-work", job: true).isDelegationConnector)
+    }
+
+    @Test("Indexed scrub preserves closed endpoints and haptics in both directions")
+    func indexedScrub() {
+        let tl = makeSimpleTimeline(id: "mission")
+        let index = ReplayScrubIndex(tl)
+        var state = ReplayPlaybackState()
+        for second in Array(0...100) + Array((0...100).reversed()) {
+            let time = Double(second)
+            let expected = tl.tracks.contains { track in
+                track.segments.contains {
+                    ($0.kind == .retryLoop || $0.kind == .humanWait) && $0.startSec <= time && time <= $0.endSec
+                }
+            }
+            #expect(index.contains(time) == expected)
+            ReplayPlaybackMachine.reduce(&state, event: .scrub(progress: time / 100, index: index))
+            #expect(state.wasInsideAnomaly == index.contains(state.progress * 100))
+        }
+    }
+
     // MARK: - 2. Parsers
 
     @Test("parseTranscriptSteps extracts steps, tokens, workflow descriptions, subagent targets, and skips sentinels")
@@ -310,8 +345,30 @@ struct ReplayTests {
         #expect(timeline.beams.filter { $0.kind == .workflowStage }.count == 2)
     }
 
+    @Test("A named invoke can resolve to a synthetic stage but never connects it to a real track")
+    func workflowInvokeConnectors() throws {
+        let t0 = baseEpoch()
+        let meta = ReplayMissionMeta(conversationId: "root", title: "Mixed", workspaceLabel: "Keel")
+        let step = ReplayRawStep(stepIndex: 0, timestamp: t0, type: "PLANNER_RESPONSE", status: "DONE",
+            toolNames: ["run_workflow", "invoke_subagent"], workflowDescriptions: ["lint"], subagentTargets: ["lint"])
+        let worker = ReplayChildInput(conversationId: "worker", name: "builder", roleLabel: "Worker",
+            kind: .subagent, parentId: "root", depth: 1, steps: [
+                ReplayRawStep(stepIndex: 0, timestamp: t0 + 1, type: "PLANNER_RESPONSE", status: "DONE")
+            ])
+        let timeline = ReplayLogic.buildTimeline(meta: meta, rootSteps: [step], children: [worker], boardEvents: [])
+        let tracks = Dictionary(uniqueKeysWithValues: timeline.tracks.map { ($0.id, $0) })
+        let invoke = try #require(timeline.beams.first { $0.id.hasPrefix("invoke-") })
+        #expect(invoke.kind == .spawn && tracks[invoke.toTrackId]?.kind == .workflowStage)
+        #expect(!invoke.isDelegationConnector)
+        let connectors = timeline.beams.filter { beam in
+            guard let from = tracks[beam.fromTrackId], let to = tracks[beam.toTrackId] else { return false }
+            return beam.isDelegationConnector(from: from, to: to)
+        }
+        #expect(connectors.map(\.toTrackId) == ["worker"])
+    }
+
     @Test("buildTimeline attaches explicit workflowStage children without duplicating synthetic tracks")
-    func explicitWorkflowChildrenNoDuplication() {
+    func explicitWorkflowChildrenNoDuplication() throws {
         let t0 = baseEpoch()
         let meta = ReplayMissionMeta(conversationId: "wf-root", title: "Explicit WF", workspaceLabel: "Keel")
         let rootSteps = [
@@ -331,6 +388,14 @@ struct ReplayTests {
         #expect(timeline.topology == .dynamicWorkflow)
         #expect(timeline.tracks.count == 2)
         #expect(timeline.tracks.filter { $0.kind == .workflowStage }.count == 1)
+        let root = try #require(timeline.tracks.first { $0.kind == .root })
+        let stage = try #require(timeline.tracks.first { $0.kind == .workflowStage })
+        for (from, to) in [(root, stage), (stage, root)] {
+            let beam = ReplayBeamEvent(id: "invoke", timestampSec: 1, fromTrackId: from.id,
+                                       toTrackId: to.id, kind: .spawn, summary: "Invoke")
+            #expect(beam.isDelegationConnector)
+            #expect(!beam.isDelegationConnector(from: from, to: to))
+        }
     }
 
     @Test("buildTimeline handles multi-depth subagent tree and send_message beams")

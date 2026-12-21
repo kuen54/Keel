@@ -66,7 +66,11 @@ class UsageStore: ObservableObject {
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
     @Published var themePreset: TelemetryThemePreset = .monolith
-    @Published var visualMode: TelemetryVisualMode = .instrument
+    @Published var visualMode: TelemetryVisualMode = .instrument {
+        didSet {
+            if oldValue != visualMode && !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+        }
+    }
     @Published var craftPreferences: CraftPreferences = .default
     @Published var isPanelVisible = false {
         didSet {
@@ -91,7 +95,13 @@ class UsageStore: ObservableObject {
     }
     @Published var costDrillDown = CostDrillDownState()
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
-    @Published private(set) var dataSources: DataSourceSelectionState
+    @Published private(set) var dataSources: DataSourceSelectionState {
+        didSet {
+            if !expandedPlanSources.isSubset(of: dataSources.activeSources) {
+                expandedPlanSources.formIntersection(dataSources.activeSources)
+            }
+        }
+    }
     @Published private(set) var detectedLocalSources: Set<AgentSource> = []
     @Published private(set) var legacyImportState = LegacyImportState()
     @Published private(set) var sourceHasLocalData: [AgentSource: Bool] = [:]
@@ -1279,7 +1289,9 @@ class UsageStore: ObservableObject {
 
     var activePlanUpdatedAt: Date? {
         // A single footer timestamp must not overstate the freshness of older sources.
-        planSourceSummaries().compactMap { $0.isSampleTimestampFallback ? nil : $0.updatedAt }.min()
+        let now = Date()
+        return dataSources.orderedActiveSources.map { planPresentationSummary(for: $0, now: now) }
+            .compactMap { $0.isSampleTimestampFallback ? nil : $0.updatedAt }.min()
     }
 
     func quotaBurnProjector(for source: AgentSource) -> QuotaBurnProjector {
@@ -1299,14 +1311,68 @@ class UsageStore: ObservableObject {
         dataSources.orderedActiveSources.map { planSourceSummary(for: $0, now: now) }
     }
 
+    @Published private(set) var expandedPlanSources: Set<AgentSource> = []
+
+    func togglePlanOverflow(for source: AgentSource) {
+        guard visualMode == .pila, dataSources.activeSources.contains(source) else { return }
+        expandedPlanSources.formSymmetricDifference([source])
+    }
+
+    // Share structural snapshots until data changes or a time boundary invalidates them.
+    private struct PlanPresentation {
+        let phase: QuotaPhase<OAuthUsage>
+        let burn: QuotaBurnProjector
+        let now: Date
+        let summary: PlanSourceSummary
+        let deadline: Date?
+    }
+    private var planPresentations = [AgentSource: PlanPresentation]()
+
+    func planPresentationSummary(for source: AgentSource, now: Date = Date()) -> PlanSourceSummary {
+        guard visualMode == .pila else { return planSourceSummary(for: source, now: now) }
+        let phase = effectiveQuotaPhase(for: source)
+        let burn = quotaBurnProjector(for: source)
+        if let entry = planPresentations[source], entry.phase == phase, entry.burn == burn,
+           now >= entry.now, entry.deadline.map({ now < $0 }) ?? true {
+            return entry.summary
+        }
+        let summary = PlanSummaryBuilder.buildSourceSummary(
+            source: source, phase: phase.mapSnapshot { $0.asPlanQuotaSnapshot() }, burnProjector: burn, now: now)
+        // Burn estimates use evaluation time + ETA. Invalidate when that stops beating reset.
+        let deadline = summary.activeWindows.compactMap { window -> Date? in
+            guard let reset = window.resetAt, reset > now else { return nil }
+            if let eta = window.secondsToExhaustion, reset.timeIntervalSince(now) > eta {
+                return reset.addingTimeInterval(-eta)
+            }
+            return reset
+        }.min()
+        planPresentations[source] = PlanPresentation(phase: phase, burn: burn, now: now,
+                                                     summary: summary, deadline: deadline)
+        return summary
+    }
+
+    func nextPlanBoundary(at now: Date) -> Date? {
+        let deadlines = dataSources.orderedActiveSources.compactMap { source -> Date? in
+            _ = planPresentationSummary(for: source, now: now)
+            return planPresentations[source]?.deadline
+        }
+        return (deadlines + [activePlanRetryAt].compactMap { $0 }).min()
+    }
+
+    func reconcilePlanBoundary(at now: Date) {
+        if let retry = activePlanRetryAt, retry <= now { reconcileQuotaCooldown(now: now) }
+        quotaClockRevision &+= 1
+    }
+
     var activePlanLayoutBucket: PlanFlatLayoutBucket {
         let now = Date()
+        let isSingleSource = dataSources.orderedActiveSources.count == 1
         return PlanFlatLayoutBucket(selection: dataSources) { source in
-            let phase = effectiveQuotaPhase(for: source).mapSnapshot { $0.asPlanQuotaSnapshot() }
-            let summary = PlanSummaryBuilder.buildSourceSummary(
-                source: source, phase: phase, burnProjector: quotaBurnProjector(for: source), now: now
-            )
-            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: phase.snapshot, visualMode: visualMode)
+            let summary = planPresentationSummary(for: source, now: now)
+            return PlanSummaryBuilder.detailLayoutBucket(
+                for: summary, snapshot: effectiveQuotaPhase(for: source).snapshot?.asPlanQuotaSnapshot(),
+                visualMode: visualMode, isOverflowExpanded: expandedPlanSources.contains(source),
+                isSingleSource: isSingleSource)
         }
     }
 
@@ -2048,6 +2114,7 @@ class UsageStore: ObservableObject {
         }
         yearTimeIntervalCache.purgeDisabledSources(enabledSources: enabled)
         quotaBurnStore.pruneDisabledSources(enabled)
+        planPresentations = planPresentations.filter { enabled.contains($0.key) }
         scheduleCodexExpiryCheckIfNeeded(forceFlushPastDeadline: false)
         for src in dataSources.orderedEnabledSources where sourceQuotaStates[src] == nil {
             applyQuotaEvent(.tokenPresenceChanged(svc.hasQuotaCredential(for: src)), for: src)
@@ -2181,6 +2248,7 @@ class UsageStore: ObservableObject {
             }
         }
         if sourceQuotaStates[source] != next {
+            planPresentations.removeValue(forKey: source)
             sourceQuotaStates[source] = next
         }
         if source == .codex && next != original {
@@ -2304,10 +2372,19 @@ class UsageStore: ObservableObject {
     func setLanguage(_ lang: AppLanguage) { setRaw(\.language, lang, key: "appLanguage", force: true) }
     func setDisplayMode(_ mode: DisplayMode) { setRaw(\.displayMode, mode, key: "displayMode") }
     func setMenuBarMetric(_ metric: MenuBarMetricPreference) { setRaw(\.menuBarMetric, metric, key: "menuBarMetric") }
-    func setThemePreset(_ preset: TelemetryThemePreset) { setRaw(\.themePreset, preset, key: "themePreset") }
-    func cycleThemePreset() { setThemePreset(themePreset.next) }
+    func setThemePreset(_ preset: TelemetryThemePreset) {
+        guard !visualMode.locksThemePreset else { return }
+        setRaw(\.themePreset, preset, key: "themePreset")
+    }
+
+    func cycleThemePreset() {
+        guard !visualMode.locksThemePreset else { return }
+        setThemePreset(themePreset.next)
+    }
+
     func setVisualMode(_ mode: TelemetryVisualMode) { setRaw(\.visualMode, mode, key: "visualMode") }
-    func toggleVisualMode() { setVisualMode(visualMode.toggled) }
+    func cycleVisualMode() { setVisualMode(visualMode.next) }
+    func toggleVisualMode() { cycleVisualMode() }
 
     func setGlobalHotkeyEnabled(_ enabled: Bool) {
         guard globalHotkeyEnabled != enabled else { return }

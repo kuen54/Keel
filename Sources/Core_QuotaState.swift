@@ -1486,6 +1486,68 @@ public struct PlanWindowSummary: Identifiable, Equatable, Sendable {
     }
 }
 
+struct PilaPlanDepletion: Equatable, Sendable {
+    let time: Date
+    let secondsEarly: TimeInterval
+}
+
+extension PlanWindowSummary {
+    var pilaExhausted: Bool { (remainingPercent ?? (100 - usedPercent)) <= 0 }
+
+    func pilaPace(at now: Date) -> QuotaPaceSnapshot? {
+        guard observation == .observed, let durationSeconds else { return nil }
+        return QuotaPaceLogic.compute(usedPercent: usedPercent, resetAt: resetAt,
+                                      windowDurationSeconds: durationSeconds, now: now)
+    }
+
+    func pilaDepletion(updatedAt: Date?, now: Date? = nil) -> PilaPlanDepletion? {
+        // Structural ordering compares absolute estimates across samples. A live
+        // readout uses the same evaluation time + ETA as QuotaBurnProjector.
+        guard !pilaExhausted, willExhaustBeforeReset, let resetAt, let eta = secondsToExhaustion, eta > 0,
+              let time = now?.addingTimeInterval(eta) ?? burnProjection?.projectedExhaustionAt
+                ?? (sampledAt ?? updatedAt)?.addingTimeInterval(eta)
+        else { return nil }
+        let early = resetAt.timeIntervalSince(time)
+        guard early.isFinite, early > 0 else { return nil }
+        return PilaPlanDepletion(time: time, secondsEarly: early)
+    }
+}
+
+/// All overflow pools participate, including collapsed rows.
+struct PilaPlanWindows: Equatable, Sendable {
+    let primary, secondary: [PlanWindowSummary]
+    let riskBanner: PlanWindowSummary?
+    let updatedAt: Date?
+
+    init(_ summary: PlanSourceSummary, isSingleSource: Bool) {
+        updatedAt = summary.updatedAt
+        var windows = summary.activeWindows
+        let limit = isSingleSource && windows.count <= 4 ? 4 : 2
+        // Pair Claude 5h and Sonnet only in the two-dial layout. Focus,
+        // rendering and height estimation must use this same partition.
+        if summary.source == .claudeCode, limit == 2,
+           windows.prefix(3).map(\.poolKind) == [.claudeAccount5h, .claudeAccount7d, .claudeSonnet7d] {
+            windows.swapAt(1, 2)
+        }
+        primary = Array(windows.prefix(limit))
+        secondary = Array(windows.dropFirst(limit))
+        func earliest(_ group: [PlanWindowSummary]) -> (window: PlanWindowSummary, time: Date)? {
+            // Exhaustion is immediate even though the projector emits no ETA at zero.
+            if let exhausted = group.first(where: \.pilaExhausted) {
+                return (exhausted, Date(timeIntervalSince1970: 0))
+            }
+            return group.compactMap { window in
+                window.pilaDepletion(updatedAt: summary.updatedAt).map { (window, $0.time) }
+            }.min { $0.1 < $1.1 }
+        }
+        if let risk = earliest(secondary), earliest(primary).map({ risk.time < $0.time }) ?? true {
+            riskBanner = risk.window
+        } else {
+            riskBanner = nil
+        }
+    }
+}
+
 public enum PlanSourceRowStatus: Equatable, Sendable {
     case ready
     case loading
@@ -1561,6 +1623,11 @@ public struct PlanSourceSummary: Identifiable, Equatable, Sendable {
         self.hasOtherPoolRisk = overflow.contains { $0.willExhaustBeforeReset || $0.isLowRisk }
         self.isOtherPoolRiskCritical = overflow.contains { $0.isUrgentExhaustion || (($0.remainingPercent ?? 100) < 10) }
     }
+}
+
+public enum PilaPlanConstants {
+    public static let maxCollapsedWindows = 6
+    public static let maxExpandedWindowsBeforeScrolling = 8
 }
 
 public struct PlanDetailLayoutBucket: Hashable, Equatable, Sendable {
@@ -2132,7 +2199,9 @@ public enum PlanSummaryBuilder {
     public static func detailLayoutBucket(
         for summary: PlanSourceSummary,
         snapshot: PlanQuotaSnapshot?,
-        visualMode: TelemetryVisualMode
+        visualMode: TelemetryVisualMode,
+        isOverflowExpanded: Bool = false,
+        isSingleSource: Bool = false
     ) -> PlanDetailLayoutBucket {
         let phaseCode: Int
         switch summary.status {
@@ -2149,6 +2218,7 @@ public enum PlanSummaryBuilder {
             return PlanDetailLayoutBucket(detailPhase: phaseCode, dialRows: 0, vernierRows: 0, extrasMask: 0)
         }
 
+        var extras = 0
         let dialRows: Int
         let vernierRows: Int
         switch visualMode {
@@ -2170,17 +2240,31 @@ public enum PlanSummaryBuilder {
                 let rest = summary.activeWindows.filter { $0.poolKind == .claudeAccount7d || $0.poolKind == .claudeCustomScoped }.count
                 vernierRows = min(3, rest > 0 ? (rest + 1) / 2 : 0)
             }
+        case .pila:
+            let windows = PilaPlanWindows(summary, isSingleSource: isSingleSource)
+            dialRows = (windows.primary.count + 1) / 2
+            vernierRows = min(4, windows.secondary.count)
+            // Bits 7...11 encode overflow count.
+            if phaseCode == 0, windows.presentationRisk(isOverflowExpanded: isOverflowExpanded) != nil {
+                extras |= 1 << 12
+            }
         case .classic:
             dialRows = 0
             vernierRows = min(4, summary.activeWindows.count)
         }
 
-        var extras = 0
         if snapshot?.hasCredits == true || snapshot?.codex?.credits != nil { extras |= 1 << 0 }
         if snapshot?.hasExtraUsageEnabled == true { extras |= 1 << 1 }
         if summary.notice != .none { extras |= 1 << 2 }
         if !summary.expiredWindows.isEmpty { extras |= 1 << 3 }
         if snapshot?.codex?.limitReasons.isEmpty == false { extras |= 1 << 4 }
+
+        if visualMode == .pila, summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows {
+            extras |= 1 << 5
+            if isOverflowExpanded { extras |= 1 << 6 }
+            // Keep overflow counts bounded even when the expanded list scrolls.
+            extras |= min(31, summary.activeWindows.count - PilaPlanConstants.maxCollapsedWindows) << 7
+        }
 
         return PlanDetailLayoutBucket(
             // Keep visible rows during a refresh or a stale-data notice, but don't persist them.

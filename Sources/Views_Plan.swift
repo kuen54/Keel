@@ -76,7 +76,26 @@ func formatQuotaBurnTooltip(
 
 // MARK: - Plan Tab View
 
+@MainActor private final class PilaPlanRoutes: ObservableObject {
+    private var routers = [AgentSource: PilaPlanSourceRouter]()
+
+    func bind(_ source: AgentSource, store: UsageStore) -> PilaPlanSourceRouter {
+        let actions = PilaPlanSourceActions(
+            onRetry: { store.refreshQuota(for: source, force: true) },
+            onToggleOverflow: { store.togglePlanOverflow(for: source) },
+            onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() })
+        if let router = routers[source] {
+            router.actions = actions
+            return router
+        }
+        let router = PilaPlanSourceRouter(actions: actions)
+        routers[source] = router
+        return router
+    }
+}
+
 struct SubscriptionView: View {
+    @StateObject private var pilaRoutes = PilaPlanRoutes()
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -91,7 +110,20 @@ struct SubscriptionView: View {
     private var compact: Bool { store.dataSources.activeSources.count >= 2 }
 
     var body: some View {
-        if isPanelVisible && !isStaticRender {
+        if store.visualMode == .pila {
+            let now = Date()
+            let boundary = isPanelVisible && !isStaticRender ? store.nextPlanBoundary(at: now) : nil
+            planBody(now: now)
+                .task(id: boundary) {
+                    guard let boundary else { return }
+                    while boundary > Date() {
+                        do { try await Task.sleep(for: .seconds(min(604800, max(0, boundary.timeIntervalSinceNow)))) }
+                        catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    store.reconcilePlanBoundary(at: Date())
+                }
+        } else if isPanelVisible && !isStaticRender {
             let now = Date()
             let retry = store.activePlanRetryAt
             let resets = store.dataSources.isActive(.codex)
@@ -114,17 +146,26 @@ struct SubscriptionView: View {
         if let retry, retry <= Date() { store.reconcileQuotaCooldown() }
     }
 
+    @ViewBuilder
     private func planBody(now: Date) -> some View {
         let sources = store.dataSources.orderedActiveSources
-        return VStack(spacing: 0) {
-            ForEach(sources, id: \.self) { source in
-                sourceSection(source, isFirst: source == sources.first, now: now)
+        let sections = ForEach(Array(sources.enumerated()), id: \.element) { index, source in
+            sourceSection(source, index: index, now: now, isSingleSource: sources.count == 1)
+        }
+        switch store.visualMode {
+        case .pila:
+            VStack(spacing: 8) { sections }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+        case .classic, .instrument:
+            VStack(spacing: 0) {
+                sections
+                HairlineRule(showCrosshairs: false)
+                SpecimenColophon(
+                    note: sources != [.antigravity] ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
+                    figure: "FIG. 05"
+                )
             }
-            HairlineRule(showCrosshairs: false)
-            SpecimenColophon(
-                note: sources != [.antigravity] ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
-                figure: "FIG. 05"
-            )
         }
     }
 
@@ -133,9 +174,39 @@ struct SubscriptionView: View {
     }
 
     @ViewBuilder
-    private func sourceSection(_ source: AgentSource, isFirst: Bool, now: Date) -> some View {
+    private func sourceSection(_ source: AgentSource, index: Int, now: Date, isSingleSource: Bool) -> some View {
         let phase = store.effectiveQuotaPhase(for: source)
-        let summary = store.planSourceSummary(for: source, now: now)
+        let summary = store.planPresentationSummary(for: source, now: now)
+        let topologyDriver = store.activeTopologyDriver(for: source)
+        switch store.visualMode {
+        case .pila:
+            let context = PilaRenderContext(
+                revision: store.quotaClockRevision, effectiveUsageSources: store.dataSources.effectiveUsageSources,
+                usageFilter: store.dataSources.usageFilter, deviceScopeRevision: store.deviceScopeRevision,
+                theme: theme.cacheKey, language: loc.language)
+            let snapshot = PilaPlanSourceRenderSnapshot(
+                context: context, source: source, phase: phase, summary: summary,
+                isOverflowExpanded: store.expandedPlanSources.contains(source), isSingleSource: isSingleSource,
+                isAlternateCoolCard: !index.isMultiple(of: 2),
+                isAuthDisclosureExpanded: store.isPlanAuthDisclosureExpanded,
+                compact: !isSingleSource, topologyDriver: topologyDriver)
+            PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store))
+                .equatable()
+        case .classic:
+            legacySection(phase, summary: summary, isFirst: index == 0, now: now,
+                          topologyDriver: topologyDriver, usesDials: false)
+        case .instrument:
+            legacySection(phase, summary: summary, isFirst: index == 0, now: now,
+                          topologyDriver: topologyDriver, usesDials: true)
+        }
+    }
+
+    @ViewBuilder
+    private func legacySection(
+        _ phase: QuotaPhase<OAuthUsage>, summary: PlanSourceSummary, isFirst: Bool,
+        now: Date, topologyDriver: ActiveTopologyDriver, usesDials: Bool
+    ) -> some View {
+        let source = summary.source
         if compact {
             sourceIdentity(summary, quota: phase.snapshot, now: now)
                 .background(theme.surfaceRaised.opacity(theme.isDark ? 0.36 : 0.54))
@@ -151,11 +222,11 @@ struct SubscriptionView: View {
         case .ready(let quota, _, _, let notice, let refreshing):
             switch source {
             case .antigravity:
-                quotaSections(quota, summary: summary, now: now)
+                quotaSections(quota, summary: summary, now: now, topologyDriver: topologyDriver, usesDials: usesDials)
             case .codex:
-                codexQuotaSections(quota.codex, summary: summary, now: now)
+                codexQuotaSections(quota.codex, summary: summary, now: now, driver: topologyDriver, usesDials: usesDials)
             case .claudeCode:
-                claudeQuotaSections(quota, summary: summary, now: now)
+                claudeQuotaSections(quota, summary: summary, now: now, topologyDriver: topologyDriver, usesDials: usesDials)
             }
             if source != .codex && summary.activeWindows.isEmpty && !quota.hasCredits
                 && quota.extra_usage?.is_enabled != true && notice == .none {
@@ -245,9 +316,8 @@ struct SubscriptionView: View {
     private func quotaSections(
         _ q: OAuthUsage,
         summary: PlanSourceSummary,
-        now: Date
+        now: Date, topologyDriver: ActiveTopologyDriver, usesDials: Bool
     ) -> some View {
-        let topologyDriver = store.activeTopologyDriver(for: .antigravity)
         let gemini5hWin = summary.activeWindows.first { $0.poolKind == .agyGemini5h }
         let partner5hWin = summary.activeWindows.first { $0.poolKind == .agyPartner5h }
         let geminiWeeklyWins = summary.activeWindows.filter { $0.poolKind == .agyGemini7d }
@@ -262,7 +332,7 @@ struct SubscriptionView: View {
             HairlineRule(showCrosshairs: true)
         }
 
-        if store.visualMode == .instrument {
+        if usesDials {
             if hasPrimary {
                 OrbitalPlanDeck(
                     gemini5h: gemini5hWin,
@@ -362,10 +432,9 @@ struct SubscriptionView: View {
     private func codexQuotaSections(
         _ log: CodexQuotaUsage?,
         summary: PlanSourceSummary,
-        now: Date
+        now: Date, driver: ActiveTopologyDriver, usesDials: Bool
     ) -> some View {
         let active = summary.activeWindows
-        let driver = store.activeTopologyDriver(for: .codex)
         let groups = PlanSummaryBuilder.partitionCodexInstrumentWindows(active)
         let expired = summary.expiredWindows
         let hasExtras = log?.credits != nil || !expired.isEmpty || log?.limitReasons.isEmpty == false
@@ -375,7 +444,7 @@ struct SubscriptionView: View {
                     .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity, minHeight: hasExtras ? 26 : 48, alignment: .leading)
             }
-        } else if store.visualMode == .instrument {
+        } else if usesDials {
             if !groups.primaryDials.isEmpty {
                 DividedRow(items: groups.primaryDials, dividerOpacity: 0.85) { _, dial in
                     if let duration = dial.durationSeconds {
@@ -453,9 +522,8 @@ struct SubscriptionView: View {
     private func claudeQuotaSections(
         _ q: OAuthUsage,
         summary: PlanSourceSummary,
-        now: Date
+        now: Date, topologyDriver: ActiveTopologyDriver, usesDials: Bool
     ) -> some View {
-        let topologyDriver = store.activeTopologyDriver(for: .claudeCode)
         let cc5hWin = summary.activeWindows.first { $0.poolKind == .claudeAccount5h }
         let cc7dWindows = summary.activeWindows.filter { $0.poolKind == .claudeAccount7d }
         let sonnetWin = summary.activeWindows.first { $0.poolKind == .claudeSonnet7d }
@@ -475,7 +543,7 @@ struct SubscriptionView: View {
             return out
         }()
 
-        if store.visualMode == .instrument {
+        if usesDials {
             if cc5hWin != nil || sonnetWin != nil {
                 HStack(spacing: 0) {
                     if let w5h = cc5hWin {

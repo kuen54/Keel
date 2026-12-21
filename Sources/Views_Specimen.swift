@@ -39,6 +39,7 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
     let observedAt: Date
     let timeZoneId: String
     let themePreset: TelemetryThemePreset
+    let visualMode: TelemetryVisualMode
     let isDark: Bool
     let language: AppLanguage
 
@@ -142,6 +143,7 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
             observedAt: observedAt,
             timeZoneId: timeZoneId,
             themePreset: themePreset,
+            visualMode: visualMode,
             isDark: nextIsDark,
             language: language,
             usageFilter: usageFilter,
@@ -185,6 +187,7 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
     static func from(
         data: SpecimenSourceData,
         themePreset: TelemetryThemePreset,
+        visualMode: TelemetryVisualMode,
         isDark: Bool,
         language: AppLanguage
     ) -> SpecimenCardSnapshot {
@@ -309,6 +312,7 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
             observedAt: now,
             timeZoneId: data.timeZoneId,
             themePreset: themePreset,
+            visualMode: visualMode,
             isDark: isDark,
             language: language,
             usageFilter: data.usageFilter,
@@ -349,7 +353,7 @@ struct SpecimenCardSnapshot: Equatable, Sendable {
     static func from(store: UsageStore, isDark: Bool, now: Date = Date()) -> SpecimenCardSnapshot {
         let req = store.captureSpecimenRequest(year: store.viewingYear, month: store.viewingMonth, now: now)
         let data = store.specimenDataSnapshot(for: req, now: now)
-        return from(data: data, themePreset: store.themePreset, isDark: isDark, language: store.language)
+        return from(data: data, themePreset: store.themePreset, visualMode: store.visualMode, isDark: isDark, language: store.language)
     }
 }
 
@@ -371,6 +375,15 @@ extension SpecimenAspect {
     func label(_ loc: Localizer) -> String { loc(self == .portrait4x5 ? "specimenAspectPortrait" : "specimenAspectWide") }
 }
 
+extension AGYTheme {
+    var specimenLogoInk: Color {
+        switch visualMode {
+        case .pila: return inkPrimary
+        case .classic, .instrument: return accent
+        }
+    }
+}
+
 // MARK: - Archival Specimen Card View (ImageRenderer-Safe: ZERO SwiftUI Buttons)
 
 struct ArchivalSpecimenCardView: View {
@@ -378,12 +391,13 @@ struct ArchivalSpecimenCardView: View {
     let aspect: SpecimenAspect
 
     private var theme: AGYTheme {
-        AGYTheme(preset: snapshot.themePreset, colorScheme: snapshot.isDark ? .dark : .light)
+        AGYTheme(preset: snapshot.themePreset, visualMode: snapshot.visualMode, colorScheme: snapshot.isDark ? .dark : .light)
             .forUsageFilter(snapshot.usageFilter, hasFable: snapshot.topModels.contains {
                 $0.id == ExternalModelBucket.claudeFable.rawValue
             })
     }
     private var loc: Localizer { Localizer(language: snapshot.language) }
+    private var presentation: EffectiveVisualPresentation { theme.presentation }
     private var specimenRule: some View { Rectangle().fill(theme.hairline).frame(height: 1) }
 
     private var polarRightTag: String {
@@ -424,16 +438,18 @@ struct ArchivalSpecimenCardView: View {
         let size = aspect.logicalSize, compact = (aspect == .landscape16x9)
         ZStack {
             theme.canvas
-            ArchivalGrainOverlay().environment(\.agyTheme, theme)
-            Canvas { ctx, sz in
-                var marks = Path()
-                for pt in [CGPoint(x: 12, y: 12), CGPoint(x: sz.width - 12, y: 12),
-                           CGPoint(x: 12, y: sz.height - 12), CGPoint(x: sz.width - 12, y: sz.height - 12)] {
-                    marks.addCross(at: pt, arm: 5.5)
+            if presentation.usesArchivalGrain {
+                ArchivalGrainOverlay().environment(\.agyTheme, theme)
+                Canvas { ctx, sz in
+                    var marks = Path()
+                    for pt in [CGPoint(x: 12, y: 12), CGPoint(x: sz.width - 12, y: 12),
+                               CGPoint(x: 12, y: sz.height - 12), CGPoint(x: sz.width - 12, y: sz.height - 12)] {
+                        marks.addCross(at: pt, arm: 5.5)
+                    }
+                    ctx.stroke(marks, with: .color(theme.reticle.opacity(0.85)), lineWidth: 0.9)
                 }
-                ctx.stroke(marks, with: .color(theme.reticle.opacity(0.85)), lineWidth: 0.9)
+                .allowsHitTesting(false)
             }
-            .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 masthead(compact: compact)
@@ -467,8 +483,20 @@ struct ArchivalSpecimenCardView: View {
                 specimenRule
                 colophonBar(compact: compact)
             }
-            .background(theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35))
-            .overlay(Rectangle().stroke(theme.hairlineStrong, lineWidth: 1))
+            .background {
+                switch snapshot.visualMode {
+                case .pila:
+                    RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.pila.cardWarm)
+                case .classic, .instrument:
+                    theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35)
+                }
+            }
+            .overlay {
+                switch snapshot.visualMode {
+                case .pila: EmptyView()
+                case .classic, .instrument: Rectangle().stroke(theme.hairlineStrong, lineWidth: 1)
+                }
+            }
             .padding(24)
         }
         .frame(width: size.width, height: size.height).clipped()
@@ -502,7 +530,7 @@ struct ArchivalSpecimenCardView: View {
 
         return HStack(spacing: 12) {
             HStack(spacing: 9) {
-                KeelLogoShape().fill(theme.accent).frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
+                KeelLogoShape().fill(theme.specimenLogoInk).frame(width: compact ? 16 : 19, height: compact ? 16 : 19)
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
                         monoText("KEEL // TELEMETRY SPECIMEN", compact ? 9.5 : 10.5, weight: .bold, color: theme.inkPrimary, tracking: 1.4)
@@ -634,7 +662,7 @@ struct ArchivalSpecimenCardView: View {
                     }
                 }
                 .fixedSize()
-                monoText("\(snapshot.scopeDisplayLabel(loc).uppercased()) · \(snapshot.themePreset.rawValue.uppercased()) · KEEL",
+                monoText("\(snapshot.scopeDisplayLabel(loc).uppercased()) · \(presentation.specimenColophonStyleTag) · KEEL",
                          7.4, weight: .medium, color: theme.inkMuted, tracking: 0.65)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
@@ -697,6 +725,14 @@ struct ArchivalSpecimenCardView: View {
         .allowsHitTesting(false)
     }
 
+    private func drawContourFrame(in ctx: inout GraphicsContext, rect: CGRect) {
+        switch snapshot.visualMode {
+        case .pila: break
+        case .classic, .instrument:
+            ctx.strokeRect(rect, color: theme.hairlineStrong.opacity(0.75), lineWidth: 0.75)
+        }
+    }
+
     private func drawContour(in ctx: inout GraphicsContext, size: CGSize) {
         let stripH: CGFloat = 34, gapH: CGFloat = 8, topoH = max(44, size.height - stripH - gapH)
         let topoRect = CGRect(x: 0, y: 0, width: size.width, height: topoH)
@@ -712,7 +748,11 @@ struct ArchivalSpecimenCardView: View {
 
         guard let field = snapshot.yearContourField, let monthly = snapshot.yearMonthlyHours else {
             // Honest missing-year state: NEVER fabricate topography from single-month data.
-            ctx.strokeRect(topoRect, color: theme.hairlineStrong.opacity(0.75), lineWidth: 0.75)
+            let labelInk: Color = switch snapshot.visualMode {
+            case .pila: theme.pila.readableMetaInk
+            case .classic, .instrument: theme.inkMuted.opacity(0.6)
+            }
+            drawContourFrame(in: &ctx, rect: topoRect)
             ctx.drawMono(
                 loc("specimenNoAnnualData").uppercased(),
                 size: 8.0,
@@ -725,7 +765,7 @@ struct ArchivalSpecimenCardView: View {
             for m in 0..<12 {
                 let x0 = monthRect.minX + CGFloat(m) * cellW
                 ctx.drawMono(String(shortMonthNames[m].prefix(1)), size: 7, weight: .regular,
-                             color: theme.inkMuted.opacity(0.6), at: CGPoint(x: x0 + cellW * 0.5, y: monthRect.maxY - 4.5))
+                             color: labelInk, at: CGPoint(x: x0 + cellW * 0.5, y: monthRect.maxY - 4.5))
             }
             return
         }
@@ -747,7 +787,7 @@ struct ArchivalSpecimenCardView: View {
             drawYearFutureHatch(in: &ctx, cutoffX: cutoffX, size: CGSize(width: topoRect.width, height: topoH), step: 6.0, theme: theme)
             ctx.strokeLine(CGPoint(x: cutoffX, y: 0), CGPoint(x: cutoffX, y: topoH), color: theme.accentSecondary.opacity(0.85), lineWidth: 0.9, dash: [2.5, 2.0])
         }
-        ctx.strokeRect(topoRect, color: theme.hairlineStrong.opacity(0.75), lineWidth: 0.75)
+        drawContourFrame(in: &ctx, rect: topoRect)
 
         let maxMo = max(1.0, monthly.max() ?? 0), peakMo = monthly.enumerated().max { $0.element < $1.element }?.offset
         let barZoneH = max(12, monthRect.height - 12), cellW = monthRect.width / 12

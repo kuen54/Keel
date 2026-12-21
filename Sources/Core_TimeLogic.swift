@@ -61,10 +61,25 @@ public enum TimeLogic {
         dayKeys.filter { $0.hasPrefix(monthPrefix) || days[$0] != nil }
     }
 
+    public enum WeekAverageDivisor: Equatable, Sendable {
+        case elapsed(Int)
+        case valid(Int)
+
+        public var count: Int {
+            switch self {
+            case .elapsed(let days), .valid(let days): return days
+            }
+        }
+    }
+
+    public static func weekAverageDivisor(dayKeys: [String], todayKey: String, renderedCount: Int) -> WeekAverageDivisor {
+        if let idx = dayKeys.firstIndex(of: todayKey) { return .elapsed(idx + 1) }
+        guard let first = dayKeys.first, first <= todayKey else { return .valid(1) }
+        return .valid(max(1, renderedCount))
+    }
+
     public static func avgDivisor(dayKeys: [String], todayKey: String, renderedCount: Int) -> Int {
-        if let idx = dayKeys.firstIndex(of: todayKey) { return idx + 1 }
-        guard let first = dayKeys.first, first <= todayKey else { return 1 }
-        return max(1, renderedCount)
+        weekAverageDivisor(dayKeys: dayKeys, todayKey: todayKey, renderedCount: renderedCount).count
     }
 
     // MARK: Year grid (53/54 cols x 7 rows, Monday-first — CE-01 safe)

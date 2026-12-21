@@ -1171,7 +1171,8 @@ struct MultiSourceStateTests {
     func flatCodexRows() {
         let now = Date(timeIntervalSince1970: 1_800_500_000)
         let reset = now.addingTimeInterval(300)
-        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument) -> PlanDetailLayoutBucket {
+        func layout(_ count: Int, at date: Date, mode: TelemetryVisualMode = .instrument,
+                    expanded: Bool = false, single: Bool = false) -> PlanDetailLayoutBucket {
             let windows = (0...count).map { index in
                 CodexQuotaUsage.Window(limitId: index == 0 ? "codex" : "other-\(index)", slot: 0,
                     displayName: "test", isMain: index == 0, usedPercent: 20,
@@ -1183,13 +1184,126 @@ struct MultiSourceStateTests {
             let summary = PlanSummaryBuilder.buildSourceSummary(source: .codex,
                 phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
                 burnProjector: QuotaBurnProjector(), now: date)
-            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode)
+            return PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: snapshot, visualMode: mode,
+                                                         isOverflowExpanded: expanded, isSingleSource: single)
         }
         #expect(layout(2, at: now) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 1, vernierRows: 1, extrasMask: 1))
         #expect(layout(2, at: reset) == PlanDetailLayoutBucket(detailPhase: 0, dialRows: 0, vernierRows: 1, extrasMask: 9))
         #expect(layout(0, at: reset).detailPhase != 0)
         #expect(layout(20, at: now).vernierRows == 3)
         #expect(layout(20, at: now, mode: .classic).vernierRows == 4)
+        for single in [false, true] {
+            var buckets = Set<PlanDetailLayoutBucket>()
+            for count in [0, 1, 2, 3, 4, 5, 6, 8, 9, 21] {
+                let date = count == 0 ? reset : now
+                let index = max(0, count - 1)
+                let collapsed = layout(index, at: date, mode: .pila, single: single)
+                let expanded = layout(index, at: date, mode: .pila, expanded: true, single: single)
+                #expect(collapsed.dialRows == (count == 0 ? 0 : single && (3...4).contains(count) ? 2 : 1))
+                #expect(collapsed.vernierRows == (single && count <= 4 ? 0 : min(4, max(0, count - 2))))
+                #expect(collapsed.extrasMask & 1 == 1)
+                #expect((collapsed.extrasMask & (1 << 5) != 0) == (count > 6))
+                #expect(collapsed.extrasMask & (1 << 6) == 0)
+                #expect(collapsed.extrasMask >> 7 == max(0, count - 6))
+                #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
+                #expect(expanded.dialRows == collapsed.dialRows && expanded.vernierRows == collapsed.vernierRows)
+                #expect(expanded.extrasMask & ~(1 << 6) == collapsed.extrasMask)
+                buckets.insert(collapsed)
+                buckets.insert(expanded)
+            }
+            #expect(buckets.count == (single ? 11 : 12))
+        }
+        #expect(layout(100, at: now, mode: .pila).extrasMask >> 7 == 31)
+        #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
+    }
+
+    @Test("Only credible earlier depletion changes Pila layout at a fixed window count")
+    func pilaEarlierRisk() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        func window(_ id: String, _ seconds: Double?, sampleAge: Double = 0) -> PlanWindowSummary {
+            let sample = now.addingTimeInterval(-sampleAge)
+            let burn = seconds.map {
+                QuotaBurnProjection(burnPctPerHour: 10, projectedExhaustionAt: sample.addingTimeInterval($0),
+                                    secondsToExhaustion: $0, willExhaustBeforeReset: true)
+            }
+            return PlanWindowSummary(id: id, source: .codex, poolKind: .codexScoped, poolId: id,
+                slot: 0, trackKey: id, label: id, durationSeconds: 86400, durationTag: nil,
+                isMain: false, observation: .observed, usedPercent: 98, remainingPercent: 2,
+                resetAt: now.addingTimeInterval(86400), sampledAt: sample, pace: nil, burnProjection: burn)
+        }
+        func summary(_ seconds: Double?, primary: Double? = 3900, overflow: [PlanWindowSummary] = []) -> PlanSourceSummary {
+            PlanSourceSummary(source: .codex, status: .ready, isRefreshing: false, isOfflineCached: false,
+                notice: .none, planTier: nil, updatedAt: now,
+                activeWindows: [window("a", nil), window("b", primary), window("c", 14400), window("d", seconds)] + overflow,
+                expiredWindows: [])
+        }
+        func layout(_ seconds: Double?) -> PlanDetailLayoutBucket {
+            PlanSummaryBuilder.detailLayoutBucket(for: summary(seconds), snapshot: nil, visualMode: .pila)
+        }
+        #expect(layout(nil) == layout(3900))
+        #expect(layout(nil) != layout(3899))
+        #expect(PilaPlanWindows(summary(nil), isSingleSource: false).riskBanner == nil)
+        #expect(PilaPlanWindows(summary(3899), isSingleSource: false).riskBanner?.id == "d")
+        #expect(PilaPlanWindows(summary(nil, primary: nil), isSingleSource: false).riskBanner?.id == "c")
+        #expect(PilaPlanWindows(summary(3899), isSingleSource: true).riskBanner == nil)
+        // The seventh (hidden) window has a longer ETA at its own sample but an earlier absolute depletion.
+        let hidden = summary(nil, overflow: [window("e", nil), window("f", 4000), window("g", 4100, sampleAge: 300)])
+        #expect(PilaPlanWindows(hidden, isSingleSource: false).riskBanner?.id == "g")
+        #expect(PilaPlanWindows(summary(0), isSingleSource: false).riskBanner == nil)
+        #expect(PilaPlanWindows(summary(86400), isSingleSource: false).riskBanner == nil)
+    }
+
+    @Test("Pila ranks an exhausted dial before a one-hour secondary even with no primary ETA")
+    func pilaExhaustedRiskAndLiveClock() throws {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let reset = now.addingTimeInterval(7200)
+        func window(_ id: String, remaining: Int, eta: TimeInterval? = nil) -> PlanWindowSummary {
+            let burn = eta.map {
+                QuotaBurnProjection(burnPctPerHour: 10, projectedExhaustionAt: now.addingTimeInterval($0),
+                                    secondsToExhaustion: $0, willExhaustBeforeReset: true)
+            }
+            return PlanWindowSummary(id: id, source: .codex, poolKind: .codexScoped, poolId: id,
+                slot: 0, trackKey: id, label: id, durationSeconds: 18000, durationTag: "5H",
+                isMain: false, observation: .observed, usedPercent: 100 - remaining, remainingPercent: remaining,
+                resetAt: reset, sampledAt: now, pace: nil, burnProjection: burn)
+        }
+        func risk(_ windows: [PlanWindowSummary]) -> String? {
+            let summary = PlanSourceSummary(source: .codex, status: .ready, isRefreshing: false,
+                isOfflineCached: false, notice: .none, planTier: nil, updatedAt: now,
+                activeWindows: windows, expiredWindows: [])
+            return PilaPlanWindows(summary, isSingleSource: false).riskBanner?.id
+        }
+        let exhausted = window("empty", remaining: 0)
+        let unknown = window("unknown", remaining: 50)
+        let future = window("future", remaining: 10, eta: 3600)
+        #expect(risk([exhausted, unknown, future]) == nil)
+        #expect(risk([unknown, exhausted, window("also-empty", remaining: 0)]) == nil)
+        #expect(risk([future, unknown, exhausted]) == "empty")
+
+        let tick = now.addingTimeInterval(1800)
+        let start = try #require(future.pilaPace(at: now))
+        let later = try #require(future.pilaPace(at: tick))
+        #expect(later.expectedRemainingFraction < start.expectedRemainingFraction)
+        #expect(later.paceDeltaPercent == start.paceDeltaPercent - 10)
+        #expect(future.pilaDepletion(updatedAt: now, now: tick)?.secondsEarly == 1800)
+        #expect(future.pilaDepletion(updatedAt: now, now: now.addingTimeInterval(3600)) == nil)
+        #expect(future.pilaPace(at: reset) == nil)
+    }
+
+    @Test("Pila non-ready plan phases cannot expand an empty list")
+    func pilaPlanPhases() {
+        let phases: [(PlanSourceRowStatus, Int)] = [
+            (.unobserved, 1), (.staleExpired, 1), (.loading, 2),
+            (.failed(error: .networkFailure, retryAt: nil), 3), (.noAccount, 3)
+        ]
+        for (status, code) in phases {
+            let summary = PlanSourceSummary(source: .codex, status: status, isRefreshing: false,
+                                            isOfflineCached: false, notice: .none, planTier: nil, updatedAt: nil,
+                                            activeWindows: [], expiredWindows: [])
+            let bucket = PlanSummaryBuilder.detailLayoutBucket(for: summary, snapshot: nil, visualMode: .pila,
+                                                               isOverflowExpanded: true)
+            #expect(bucket == PlanDetailLayoutBucket(detailPhase: code, dialRows: 0, vernierRows: 0, extrasMask: 0))
+        }
     }
 
     @Test("Claude Code summary separates 5H, 7D, Sonnet 7D & custom scoped limits, backfills missing 7D with Sonnet, and produces finite layout buckets")
