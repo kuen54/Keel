@@ -1634,50 +1634,53 @@ private struct ReplayWaterfallSection: View, Equatable {
         let episodesByTrack: [String: [ReplayEpisode]] = isEpisodeMode ? index.episodesByTrack : [:]
         // A hovered row or an explicit focus (including static exports) owns
         // its gaps. Don't borrow another row's active segment in those gaps.
-        let pilaTarget = theme.usesPilaReplay
-            ? (effHoverTrack ?? (isScrubbing ? nil : focusedTrackId)).flatMap { index.trackById[$0] }
-            : nil
+        let explicitID = theme.usesPilaReplay ? (effHoverTrack ?? focusedTrackId) : nil
 
         let inspected: (track: ReplayTrack, segment: ReplaySegment)? = {
             guard !isEpisodeMode else { return nil }
+            if let hover = activeHover, hover.isOverBar, let track = index.trackById[hover.trackId] {
+                return hover.segmentId.flatMap { sid in track.segments.first { $0.id == sid }.map { (track, $0) } }
+            }
             if let frame {
-                if let hover = activeHover, hover.isOverBar, let track = index.trackById[hover.trackId] {
-                    return hover.segmentId.flatMap { sid in track.segments.first { $0.id == sid }.map { (track, $0) } }
-                }
                 let preferred = effHoverTrack ?? focusedTrackId
                 if let id = preferred, let track = index.trackById[id], let segment = frame.samples[id]?.inspected {
                     return (track, segment)
                 }
-                if pilaTarget != nil { return nil }
-                guard let id = frame.preferredTrack, let track = index.trackById[id],
+                guard explicitID == nil, let id = frame.preferredTrack, let track = index.trackById[id],
                       let segment = frame.samples[id]?.inspected else { return nil }
                 return (track, segment)
             }
-            if let hov = activeHover, let track = index.trackById[hov.trackId] {
-                if hov.isOverBar {
-                    return hov.segmentId.flatMap { sid in track.segments.first(where: { $0.id == sid }).map { (track, $0) } }
-                }
-                return ReplayLogic.inspectedSegment(in: tl, currentSec: currentSec, hoveredTrackId: track.id, hoveredSec: nil)
+            if let explicitID {
+                guard index.trackById[explicitID] != nil else { return nil }
+                return ReplayLogic.inspectedSegment(in: tl, currentSec: currentSec,
+                                                     hoveredTrackId: explicitID, hoveredSec: currentSec)
             }
-            return ReplayLogic.inspectedSegment(in: tl, currentSec: currentSec, hoveredTrackId: focusedTrackId, hoveredSec: nil)
+            let hover = effHoverTrack.flatMap { index.trackById[$0]?.id }
+            return ReplayLogic.inspectedSegment(in: tl, currentSec: currentSec,
+                                                 hoveredTrackId: hover ?? focusedTrackId, hoveredSec: nil)
         }()
 
         let inspectedEp: (track: ReplayTrack, episode: ReplayEpisode)? = {
             guard isEpisodeMode else { return nil }
-            if let track = pilaTarget, activeHover?.isOverBar != true, let episodes = episodesByTrack[track.id] {
+            if let hover = activeHover, hover.isOverBar, let track = index.trackById[hover.trackId],
+               let episodes = episodesByTrack[track.id] {
+                return hover.episodeId.flatMap { eid in episodes.first { $0.id == eid }.map { (track, $0) } }
+            }
+            if let explicitID {
+                guard let track = index.trackById[explicitID], let episodes = episodesByTrack[explicitID] else { return nil }
                 return replayBestOverlappingEpisode(in: episodes, at: currentSec).map { (track, $0) }
             }
-            if let hov = activeHover, let track = index.trackById[hov.trackId], let eps = episodesByTrack[track.id] {
-                if hov.isOverBar {
-                    return hov.episodeId.flatMap { eid in eps.first(where: { $0.id == eid }).map { (track, $0) } }
-                }
-                return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: currentSec, hoveredTrackId: track.id, hoveredSec: nil)
-            }
-            return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: currentSec, hoveredTrackId: focusedTrackId, hoveredSec: nil)
+            let hover = effHoverTrack.flatMap { episodesByTrack[$0] == nil ? nil : $0 }
+            return replayInspectedEpisode(in: tl, episodesByTrack: episodesByTrack, currentSec: currentSec,
+                                          hoveredTrackId: hover ?? focusedTrackId, hoveredSec: nil)
         }()
 
-        let inspectedTrack: ReplayTrack? = inspected?.track ?? inspectedEp?.track ?? pilaTarget
-            ?? effHoverTrack.flatMap { hid in index.trackById[hid] }
+        let hit = inspected?.track ?? inspectedEp?.track
+        let inspectedTrack: ReplayTrack? = {
+            guard theme.usesPilaReplay else { return hit ?? effHoverTrack.flatMap { index.trackById[$0] } }
+            let id = PilaReplayInspection.trackID(hover: effHoverTrack, focus: focusedTrackId, fallback: hit?.id)
+            return id.flatMap { index.trackById[$0] }
+        }()
         let inspectedSpan: ReplaySegment? = {
             if let seg = inspected?.segment { return seg }
             guard let track = inspectedTrack else { return nil }
@@ -1687,7 +1690,7 @@ private struct ReplayWaterfallSection: View, Equatable {
             if let frame { return frame.samples[track.id]?.span }
             return replayActiveSegment(in: track, at: currentSec)
         }()
-        let allowAggregate = isScrubbing && (!theme.usesPilaReplay || inspectedTrack == nil)
+        let allowAggregate = isScrubbing && (!theme.usesPilaReplay || (explicitID == nil && inspectedTrack == nil))
         let inspectedAnatomy = inspectedTrack?.anatomy ?? (allowAggregate ? tl.anatomy : nil)
         let showInlineAnatomy = !isStaticRender && (effHoverTrack != nil || isScrubbing)
             && ((inspectedAnatomy?.hasTelemetry == true)
@@ -1748,7 +1751,7 @@ private struct ReplayWaterfallSection: View, Equatable {
         VStack(alignment: .leading, spacing: 6) {
             switch theme.visualMode {
             case .pila:
-                let selecting = pilaTarget != nil || isScrubbing
+                let selecting = explicitID != nil || isScrubbing
                 let ruler = selecting ? inspectedTrack.flatMap { index.pilaRulers[$0.id] } : nil
                 HStack(spacing: 6) {
                     monoText(loc("replayWaterfallTitle"), 8.5, weight: .medium, color: theme.pila.readableMetaInk,

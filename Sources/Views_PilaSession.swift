@@ -30,12 +30,36 @@ struct PilaLiveDeckView: View {
     let input: PilaLiveDeckInput
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @State private var router: PilaLiveRouter
+    @State private var host: SnapshotHost
     @State private var channel: PilaLiveTPSChannel
+
+    // A retained action from the snapshot-only host must check its latest
+    // input too. Only forward the key after checking the complete request.
+    @MainActor private final class SnapshotHost {
+        let router: PilaLiveRouter
+        var latest: PilaLiveDeckInput {
+            didSet { router.actions = latest.actions }
+        }
+
+        init(_ input: PilaLiveDeckInput) {
+            latest = input
+            router = PilaLiveRouter(actions: input.actions)
+        }
+
+        func reveal(_ request: PilaPreviewReveal) {
+            let live = latest.snapshot
+            let visibility = LiveSourceVisibility(active: live.enabledSources)
+            guard latest.deckMode == .live, latest.filter == request.filter,
+                  request.event(in: latest.pathInput.projection, resolution: live.resolution,
+                                enabled: live.enabledSources, epoch: live.sourceAuthEpoch,
+                                current: visibility) != nil else { return }
+            latest.actions.onRevealDelegation(request.fingerprint.key, request.parent)
+        }
+    }
 
     init(input: PilaLiveDeckInput) {
         self.input = input
-        _router = State(initialValue: PilaLiveRouter(actions: input.actions))
+        _host = State(initialValue: SnapshotHost(input))
         // ImageRenderer doesn't run onAppear.
         _channel = State(initialValue: PilaLiveTPSChannel(snapshot: input.pathInput.liveTPS))
     }
@@ -54,16 +78,18 @@ struct PilaLiveDeckView: View {
             filter: input.filter, deckMode: input.deckMode, expandedDetailKey: input.expandedDetailKey,
             expandedOrphanKey: input.expandedOrphanKey, showSourceBadges: input.showSourceBadges,
             codexAvailable: input.codexHandlerAvailable && live.enabledSources.contains(.codex))
-        router.actions = input.actions
-        return PilaLiveRenderedView(snapshot: snapshot, router: router, tpsChannel: channel,
-                                    hoverBox: input.hoverBox, copyFeedbackBox: input.copyFeedbackBox)
+        host.latest = input
+        return PilaLiveRenderedView(snapshot: snapshot, router: host.router, tpsChannel: channel,
+                                    hoverBox: input.hoverBox, copyFeedbackBox: input.copyFeedbackBox,
+                                    onPreviewReveal: host.reveal)
             .equatable()
             .onChange(of: path.liveTPS) { channel.update($0, isFilteredScope: false) }
     }
 }
 
 private struct PilaLiveRows {
-    let visibleSince: TimeInterval?
+    let visibility: LiveSourceVisibility
+    let onPreviewReveal: (PilaPreviewReveal) -> Void
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let hoverBox: SessionHoverBox?
@@ -76,7 +102,8 @@ private struct PilaLiveRows {
 }
 
 struct PilaLiveRenderedView: View, Equatable {
-    @State private var visibleSince: TimeInterval?
+    let visibility: LiveSourceVisibility
+    let onPreviewReveal: (PilaPreviewReveal) -> Void
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let tpsChannel: PilaLiveTPSChannel
@@ -88,7 +115,11 @@ struct PilaLiveRenderedView: View, Equatable {
     @Environment(\.telemetryPanelVisible) private var panelVisible
 
     init(snapshot: PilaLiveRenderSnapshot, router: PilaLiveRouter, tpsChannel: PilaLiveTPSChannel,
-         hoverBox: SessionHoverBox? = nil, copyFeedbackBox: LiveCopyFeedbackBox? = nil) {
+         hoverBox: SessionHoverBox? = nil, copyFeedbackBox: LiveCopyFeedbackBox? = nil,
+         visibility: LiveSourceVisibility? = nil,
+         onPreviewReveal: @escaping (PilaPreviewReveal) -> Void) {
+        self.visibility = visibility ?? LiveSourceVisibility(active: snapshot.context.effectiveUsageSources)
+        self.onPreviewReveal = onPreviewReveal
         self.snapshot = snapshot
         self.router = router
         self.tpsChannel = tpsChannel
@@ -99,11 +130,12 @@ struct PilaLiveRenderedView: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.router === rhs.router && lhs.tpsChannel === rhs.tpsChannel &&
             lhs.hoverBox === rhs.hoverBox && lhs.copyFeedbackBox === rhs.copyFeedbackBox &&
-            lhs.snapshot == rhs.snapshot
+            lhs.visibility == rhs.visibility && lhs.snapshot == rhs.snapshot
     }
 
     private var input: PilaLiveRows {
-        .init(visibleSince: visibleSince, snapshot: snapshot, router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
+        .init(visibility: visibility, onPreviewReveal: onPreviewReveal, snapshot: snapshot,
+              router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
     }
 
     var body: some View {
@@ -138,9 +170,6 @@ struct PilaLiveRenderedView: View, Equatable {
         .padding(.horizontal, 12)
         .frame(width: 420)
         .allowsHitTesting(panelVisible && !isStaticRender)
-        .onChange(of: snapshot.context.effectiveUsageSources) { _ in
-            if !isStaticRender { visibleSince = Date().timeIntervalSince1970 }
-        }
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -464,7 +493,7 @@ private struct PilaPrimarySessionPreview: View {
         let snapshot = input.snapshot
         if let preview = input.labels.primaryPreview(
             sourceAuthEpoch: snapshot.sourceAuthEpoch, activeSources: snapshot.context.effectiveUsageSources,
-            visibleSince: input.visibleSince, loc: loc.callAsFunction
+            visibility: input.visibility, loc: loc.callAsFunction
         ) {
             let ink = theme.pila.waitChipFg
             let selected = snapshot.selectedRowKey == preview.route.key
@@ -492,7 +521,8 @@ private struct PilaPrimarySessionPreview: View {
                 switch preview.route {
                 case .reveal(let fingerprint, let parent):
                     // The deck reducer selects, expands and scrolls atomically.
-                    actions.onRevealDelegation(fingerprint.key, parent)
+                    input.onPreviewReveal(.init(fingerprint: fingerprint, parent: parent,
+                                                visibility: input.visibility, filter: snapshot.filter))
                 case .activate(let fingerprint):
                     actions.onSelectRow(preview.route.key)
                     actions.onActivateDelegation(fingerprint)
@@ -639,11 +669,11 @@ private struct PilaSendingCard: View {
 
     private var status: (text: String, alert: AlertPillKind?) {
         if let alert = PilaLiveAlert.own(own) {
-            let label = alert.label(loc.callAsFunction, origin: own.waitOrigin, visibleSince: input.visibleSince)
+            let label = alert.label(loc.callAsFunction, origin: input.visibility.origin(own.waitOrigin, for: group.id.source))
             return alert == .error ? (label, .error) : ("\(label) ↗", .waiting)
         }
         if let orphan = group.orphanDelegation {
-            let tag = orphan.pilaStatus(loc, visibleSince: input.visibleSince)
+            let tag = orphan.pilaStatus(loc, visibility: input.visibility)
             if tag.alert != nil { return tag }
         }
         if SessionLogic.dotKind(status: own.status, doneUnseen: group.isDoneUnseen) == .doneUnseen {
@@ -755,9 +785,10 @@ private struct PilaSendingCard: View {
 // MARK: - Relay and actions
 
 private extension DelegationItem {
-    func pilaStatus(_ loc: Localizer, visibleSince: TimeInterval?) -> (text: String, alert: AlertPillKind?) {
+    func pilaStatus(_ loc: Localizer, visibility: LiveSourceVisibility) -> (text: String, alert: AlertPillKind?) {
         guard let alert = PilaLiveAlert.child(self) else { return (pilaOrdinaryStatus(loc.callAsFunction), nil) }
-        let label = alert.label(loc.callAsFunction, origin: waitOrigin, visibleSince: visibleSince)
+        let origin = visibility.origin(waitOrigin, for: visibility.source(for: self))
+        let label = alert.label(loc.callAsFunction, origin: origin)
         return (label, alert == .error ? .error : .waiting)
     }
 }
@@ -780,7 +811,7 @@ private struct PilaRelayRow: View {
 
     var body: some View {
         let selected = input.snapshot.selectedRowKey == rowKey || expanded
-        let tag = item.pilaStatus(loc, visibleSince: input.visibleSince)
+        let tag = item.pilaStatus(loc, visibility: input.visibility)
         let via = viaSource.map { String(format: loc("pilaViaFormat"), $0.shortLabel) }
         let display = input.labels.delegationDisplay(for: item)
         let suffix = display.detail.map { " · \($0)" } ?? ""
@@ -988,7 +1019,7 @@ private struct PilaContactDetails: View {
                 .frame(height: 36)
             }
             field("STATE") {
-                monoText(item.pilaStatus(loc, visibleSince: input.visibleSince).text, 9, weight: .medium, color: theme.pila.inkPrimary)
+                monoText(item.pilaStatus(loc, visibility: input.visibility).text, 9, weight: .medium, color: theme.pila.inkPrimary)
                 Spacer(minLength: 0)
                 if item.isWorktree || item.managedWorktree { PilaOvalBadge(text: loc("delegationDetailWorktreeTag")) }
                 if item.backend == "app-server" { PilaOvalBadge(text: loc("delegationServerTag")) }

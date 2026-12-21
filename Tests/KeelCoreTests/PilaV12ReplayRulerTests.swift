@@ -55,6 +55,39 @@ struct PilaV12ReplayRulerTests {
         #expect(ruler(gap?.track) == nil)
     }
 
+    @Test func focusedGapOwnsScrubEvenWhenParentHasMeasuredPhases() throws {
+        let parent = ReplayTrack(id: "root", name: "root", roleLabel: "", kind: .root, parentTrackId: nil,
+                                 depth: 0, modelClass: .carbon,
+                                 segments: [.init(id: "work", kind: .work, startSec: 0, endSec: 120, stepCount: 28)],
+                                 totalTokens: 0, outputTokens: 0, estimatedCostUSD: 0, retryCount: 0, retryWasteUSD: 0,
+                                 anatomy: .init(ttftSec: 1, decodeSec: 2))
+        let child = ReplayTrack(id: "child", name: "child", roleLabel: "", kind: .subagent, parentTrackId: "root",
+                                depth: 1, modelClass: .carbon,
+                                segments: [.init(id: "span", kind: .work, startSec: 20, endSec: 95,
+                                                 stepCount: 0, isSyntheticManifestOnly: true)],
+                                totalTokens: 0, outputTokens: 0, estimatedCostUSD: 0, retryCount: 0, retryWasteUSD: 0,
+                                isSyntheticManifestOnly: true)
+        let tracks = [parent, child]
+        let timeline = ReplayTimeline(id: "root", title: "", workspaceLabel: "", topology: .subagentTree,
+                                      dateLabel: "", totalDurationSec: 120, tracks: tracks, beams: [], totalCostUSD: 0,
+                                      totalTokens: 0, retryWasteUSD: 0, retryWastePercent: 0, humanWaitSec: 0,
+                                      humanWaitPercent: 0, totalRetryLoops: 0)
+        let fallback = ReplayLogic.inspectedSegment(in: timeline, currentSec: 110, hoveredTrackId: nil, hoveredSec: nil)
+        let folded = tracks.first { track in
+            ReplayLogic.foldEpisodes(segments: track.segments).contains { $0.startSec <= 110 && $0.endSec >= 110 }
+        }
+        #expect(parent.shouldSuggestEpisodeFolding)
+        #expect(ruler(parent)?.recordedTotalSec == 3)
+        for preferred in [fallback?.track.id, folded?.id] {
+            #expect(preferred == parent.id)
+            let inspected = PilaReplayInspection.trackID(hover: nil, focus: child.id, fallback: preferred)
+            #expect(inspected == child.id)
+            #expect(ruler(tracks.first { $0.id == inspected }) == nil)
+            #expect(PilaReplayInspection.trackID(hover: parent.id, focus: child.id, fallback: nil) == parent.id)
+            #expect(PilaReplayInspection.trackID(hover: nil, focus: nil, fallback: preferred) == parent.id)
+        }
+    }
+
     @Test func scrubbingAcrossInferredHumanWaitKeepsRecordedGateSeparate() throws {
         let steps = [
             ReplayRawStep(stepIndex: 0, timestamp: 100, type: "USER_INPUT", status: "DONE"),

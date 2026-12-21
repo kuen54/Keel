@@ -497,6 +497,41 @@ public struct DelegationResolution: Equatable, Sendable {
         return OriginalParentState(from: session)
     }
 
+    /// Stamp every index from the same roots and children, both on a successful
+    /// poll and during the immediate authorization rebuild between polls.
+    func annotatingWaits(ordered: [SessionInfo], root: (SessionInfo) -> EvidencedWaitOrigin?,
+                         child: (DelegationItem) -> EvidencedWaitOrigin?) -> Self {
+        let items = itemByKey.mapValues { item in
+            var row = item
+            row.waitOrigin = child(item)
+            return row
+        }
+        func annotated(_ item: DelegationItem) -> DelegationItem { items[item.key] ?? item }
+
+        var originals = originalParentStates
+        var rows = ordered
+        for index in rows.indices {
+            let key = rows[index].sessionKey
+            if let item = itemByChildSessionKey[key] ?? orphanBySessionKey[key] {
+                rows[index].waitOrigin = items[item.key]?.waitOrigin
+            } else {
+                let origin = root(rows[index])
+                originals[key]?.waitOrigin = origin
+                rows[index].waitOrigin = origin
+            }
+        }
+        return Self(
+            sessions: rows, originalParentStates: originals,
+            originalParentActivities: originalParentActivities, originalParentWaitReasons: originalParentWaitReasons,
+            delegationsByParent: delegationsByParent.mapValues { $0.map(annotated) },
+            orphanDelegations: orphanDelegations.map(annotated), itemByKey: items,
+            itemByChildSessionKey: itemByChildSessionKey.mapValues(annotated),
+            orphanBySessionKey: orphanBySessionKey.mapValues(annotated),
+            drainingChildKeys: drainingChildKeys, observedSessionKeys: observedSessionKeys,
+            syntheticSessionKeys: syntheticSessionKeys
+        )
+    }
+
     public var hasAnyActiveDelegation: Bool {
         !orphanDelegations.isEmpty || delegationsByParent.values.contains { !$0.isEmpty }
     }
@@ -2958,13 +2993,29 @@ public enum SessionLogic {
                 )
             }
         }
-        return reconcileDelegationsDetailed(
+        let rebuilt = reconcileDelegationsDetailed(
             sessions: cleanAllowedBase,
             manifests: allowed.contains(.antigravity) ? manifests : [],
             alivePids: alivePids,
             authorizedOrphanSources: allowed.subtracting([.antigravity]),
             now: now
         )
+        // Only the same scan's raw observations prove continuity. A change of
+        // ownership, gate, or external authorization must not transfer an age.
+        guard rawObservedSessions != nil else { return rebuilt }
+        return rebuilt.annotatingWaits(ordered: rebuilt.sessions, root: { row in
+            let key = row.sessionKey
+            guard resolution.itemByChildSessionKey[key] == nil, resolution.orphanBySessionKey[key] == nil,
+                  !rebuilt.drainingChildKeys.contains(key), var old = resolution.originalParentStates[key] else { return nil }
+            let origin = old.waitOrigin
+            old.waitOrigin = nil
+            return old == rebuilt.rootState(for: row) ? origin : nil
+        }, child: { item in
+            guard allowed.contains(item.childSource), var old = resolution.itemByKey[item.key] else { return nil }
+            let origin = old.waitOrigin
+            old.waitOrigin = nil
+            return old == item ? origin : nil
+        })
     }
 
     /// Rebuilds workspace labels strictly for the `cwd`s of surviving sessions (R3 P1-1),
@@ -4154,8 +4205,7 @@ enum PilaLiveAlert: Equatable, Sendable {
         return nil
     }
 
-    func label(_ loc: (String) -> String, origin: EvidencedWaitOrigin? = nil,
-               visibleSince: TimeInterval? = nil) -> String {
+    func label(_ loc: (String) -> String, origin: EvidencedWaitOrigin? = nil) -> String {
         var parts: [String]
         switch self {
         case .error: return loc("delegationStateError")
@@ -4166,7 +4216,7 @@ enum PilaLiveAlert: Equatable, Sendable {
             parts = [loc("delegationStateWaiting")]
             if let tool { parts.append(tool) }
         }
-        if let age = origin?.ageLabel(observedFormat: loc("pilaWaitObservedFmt"), visibleSince: visibleSince) {
+        if let age = origin?.ageLabel(observedFormat: loc("pilaWaitObservedFmt")) {
             parts.append(age)
         }
         return parts.joined(separator: " · ")
@@ -4195,7 +4245,8 @@ struct PilaPreviewTarget: Equatable, Sendable {
 
 extension PilaLivePathInput {
     func primaryPreview(sourceAuthEpoch: UInt64, activeSources: Set<AgentSource>,
-                        visibleSince: TimeInterval?, loc: (String) -> String) -> PilaPreviewTarget? {
+                        visibility: LiveSourceVisibility? = nil, loc: (String) -> String) -> PilaPreviewTarget? {
+        let scope = visibility ?? LiveSourceVisibility(active: activeSources)
         func child(_ item: DelegationItem, parent: SessionKey?) -> PilaPreviewTarget? {
             let row = LiveRowKey.delegation(item.key)
             let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: sourceAuthEpoch)
@@ -4208,7 +4259,8 @@ extension PilaLivePathInput {
                   item.parentSessionKey == (parent ?? projection.passthroughByKey[item.key]?.parentSessionKey),
                   let current = projection.delegationByKey[item.key], fingerprint.matches(current) else { return nil }
             let alert = PilaLiveAlert.child(item)
-            let tag = alert?.label(loc, origin: item.waitOrigin, visibleSince: visibleSince) ?? item.pilaOrdinaryStatus(loc)
+            let origin = scope.origin(item.waitOrigin, for: parent?.source ?? item.childSource)
+            let tag = alert?.label(loc, origin: origin) ?? item.pilaOrdinaryStatus(loc)
             return .init(route: alert == nil ? .activate(fingerprint) : .reveal(fingerprint, parent: parent),
                          title: delegationTitle(for: item), status: "R\(item.round) · \(tag)", urgent: alert != nil)
         }
@@ -4219,7 +4271,8 @@ extension PilaLivePathInput {
             let alert = PilaLiveAlert.own(own) ?? group.orphanDelegation.flatMap(PilaLiveAlert.child)
             let status: String
             if let alert {
-                status = alert.label(loc, origin: own.waitOrigin ?? group.orphanDelegation?.waitOrigin, visibleSince: visibleSince)
+                let origin = scope.origin(own.waitOrigin ?? group.orphanDelegation?.waitOrigin, for: group.id.source)
+                status = alert.label(loc, origin: origin)
             } else if let orphan = group.orphanDelegation {
                 status = orphan.pilaOrdinaryStatus(loc)
             } else if let urgent = group.visibleChildren.first(where: { $0.urgency != .none }) {

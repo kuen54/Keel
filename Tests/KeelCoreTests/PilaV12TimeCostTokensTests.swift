@@ -44,6 +44,29 @@ struct PilaV12TimeCostTokensTests {
         #expect(after.clockLabel == "03:00")
     }
 
+    @Test func repeatedHourKeepsEarlierInkAndLaterGuidesBeyondNow() throws {
+        let zone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let day = "2026-11-01"
+        let utc = DateComponents(year: 2026, month: 11, day: 1, hour: 9, minute: 10)
+        let second = try #require(AppDate.utcGregorian.date(from: utc))
+        let now = try #require(marker(day: day, now: second, zone: zone))
+        let first = try #require(marker(day: day, now: second.addingTimeInterval(-30 * 60), zone: zone))
+        let tape = PilaDayTimelineLayout.build(dayKey: day, intervals: [.init(startSec: 6000, endSec: 6480)])
+        let mark = try #require(tape.segments.first?.tapeMark(width: 296))
+        #expect(first.clockLabel == "01:40")
+        #expect(now.clockLabel == "01:10")
+        #expect(mark.start == first.fraction * 296)
+        let highlight = try #require(PilaTapeOverlay.highlight(hour: 1, now: now, width: 296))
+        #expect(highlight.upperBound == now.fraction * 296)
+        #expect(highlight.upperBound < mark.start && mark.end > 22)
+        for hour in [6, 12, 18] {
+            #expect(PilaTapeOverlay.highlight(hour: hour, now: now, width: 296) == nil)
+            #expect(!now.hiddenFixedTicks.contains(hour))
+        }
+        #expect(PilaTapeOverlay.highlight(hour: 18, now: nil, width: 240) == 180..<190)
+        #expect(PilaTapeOverlay.highlight(hour: 24, now: now, width: 240) == nil)
+    }
+
     @Test func pinnedMinuteIsStableAndCollisionUsesActualWidth() throws {
         let zone = AppDate.utcGregorian.timeZone
         let components = DateComponents(year: 2026, month: 12, day: 21, hour: 16, minute: 29)

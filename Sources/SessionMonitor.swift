@@ -1,3 +1,4 @@
+import Combine
 import CoreServices
 import Darwin
 import Foundation
@@ -38,6 +39,48 @@ struct SessionScan: Equatable {
     static let empty = SessionScan(sessions: [], labels: [:])
 }
 
+/// Application-wide selection, independent of the lifetime of any panel.
+/// UsageStore persists changes even before the first Sessions host exists.
+/// Once attached, follow the store synchronously through all tab changes.
+final class LiveVisibilityMonitor {
+    static let shared = LiveVisibilityMonitor()
+    private let lock = NSLock()
+    private var visibility = LiveSourceVisibility(active: Set(AgentSource.allCases))
+    private var selection: AnyCancellable?
+    private weak var store: SessionStore?
+
+    private init() {
+        selection = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.keel)
+            .sink { [weak self] _ in self?.readSelection() }
+        readSelection()
+    }
+
+    private func readSelection() {
+        let defaults = UserDefaults.keel
+        let saved = DataSourceSelectionState.initial(
+            savedEnabledRaw: defaults.stringArray(forKey: "enabledDataSources"),
+            savedActiveRaw: defaults.stringArray(forKey: "activeDataSources"),
+            detectedLocalSources: Set(AgentSource.allCases)
+        )
+        select(saved.activeSources)
+    }
+
+    @MainActor func bind(_ sessionStore: SessionStore) {
+        guard store !== sessionStore else { return }
+        store = sessionStore
+        selection?.cancel()
+        selection = sessionStore.$activeSources.removeDuplicates().sink { [weak self] in self?.select($0) }
+    }
+
+    private func select(_ active: Set<AgentSource>) {
+        lock.withLock { visibility.select(active, at: Date().timeIntervalSince1970) }
+    }
+
+    func snapshot(enabled: Set<AgentSource>) -> LiveSourceVisibility {
+        lock.withLock { visibility.authorized(by: enabled) }
+    }
+}
+
 /// Live Antigravity session monitor across CLI (`agy`), Desktop, and IDE.
 final class SessionMonitor {
     private typealias ConvMeta = SessionLogic.SurfaceConversationSummary
@@ -58,6 +101,7 @@ final class SessionMonitor {
 
     private var lastScan: SessionScan?
     private var waitTracker = LiveWaitTracker()
+    private let waitVisibility = LiveVisibilityMonitor.shared
     private var sourceAuth = SourceAuthSnapshot(enabledSources: [.antigravity], epoch: 0)
     /// Optional diagnostic/test hooks (nil in production; zero overhead when unset).
     var onAfterAGYPhaseBeforeExternal: (() -> Void)?
@@ -221,7 +265,7 @@ final class SessionMonitor {
                 // R3 P1-1: Reset aggregate TPS tracker & cwd label cache on source auth change so
                 // disabled external TPS peaks/sparklines & cwd paths never resurface on the next AGY scan.
                 self.tpsTracker.reset()
-                self.waitTracker = LiveWaitTracker()
+                self.waitTracker.authorize(normalized, epoch: nextEpoch)
                 self.labelCache.removeAll(keepingCapacity: false)
             }
             guard self.lifecycle.isStarted, self.currentAuthEpoch() == nextEpoch else { return }
@@ -544,6 +588,7 @@ final class SessionMonitor {
         // Resolve status, titles, instructions, context & TPS telemetry (keyed strictly by SessionKey!)
         var built: [SessionInfo] = []
         var waitSteps: [SessionKey: LiveWaitStep] = [:]
+        var ownStates: [SessionKey: LiveSessionResolution] = [:]
         var titlesByKey: [SessionKey: String] = [:]
         var instructionsByKey: [SessionKey: String] = [:]
         var contextSnapsByKey: [SessionKey: SessionContextSnapshot] = [:]
@@ -577,23 +622,18 @@ final class SessionMonitor {
                 dbTelemetry: rootDB,
                 now: now
             )
-            let own = SessionLogic.resolveLiveSessionStatus(
-                swarmWorkerBusy: false,
-                rawStatus: c.meta?.rawStatus,
-                notFullyIdle: c.meta?.notFullyIdle ?? false,
-                transcriptSummary: tx?.tailSummary,
-                transcriptFileMtime: tx?.mtime,
-                now: now,
-                waitingToolGate: rootDB?.activeWaitingToolGate,
-                trailingFault: rootDB?.trailingFault
-            )
+            // Swarm activity changes the display but cannot prove a transition on the coordinator.
+            let own = hasWorkers ? SessionLogic.resolveLiveSessionDetail(
+                swarmWorkerBusy: false, rawStatus: c.meta?.rawStatus,
+                notFullyIdle: c.meta?.notFullyIdle ?? false, transcriptSummary: tx?.tailSummary,
+                transcriptFileMtime: tx?.mtime, dbTelemetry: rootDB, now: now
+            ) : resolved
+            ownStates[agyKey] = own
             let status = resolved.status, waitFor = resolved.waitingFor
-            if status == .waiting {
-                if let gate = rootDB?.activeWaitingToolGate {
-                    waitSteps[agyKey] = .gate(gate.stepIndex)
-                } else if let index = tx?.tailSummary.lastStepIndex ?? rootDB?.latestStepIndex {
-                    waitSteps[agyKey] = .transcript(index)
-                }
+            if own.status == .waiting {
+                waitSteps[agyKey] = .agy(gate: rootDB?.activeWaitingToolGate?.stepIndex,
+                                         transcript: tx?.tailSummary.lastStepIndex,
+                                         database: rootDB?.latestStepIndex)
             }
             let freshGen = rootDB?.activeGeneratingStep != nil && Self.isFresh(rootDB?.lastObservedActivityAt, now: now, maxAge: 120.0)
             if let used = tx?.tailSummary.latestContextUsedTokens ?? rootDB?.latestContextUsedTokens {
@@ -792,7 +832,8 @@ final class SessionMonitor {
         }
         let orderedResolution = waitTracker.update(
             rawResolution, orderedSessions: sortedSessions, steps: waitSteps, now: now,
-            sourceAuthEpoch: authSnapshot.epoch, enabledSources: authSnapshot.enabledSources
+            sourceAuthEpoch: authSnapshot.epoch, enabledSources: authSnapshot.enabledSources,
+            visibility: waitVisibility.snapshot(enabled: authSnapshot.enabledSources), ownStates: ownStates
         )
         let ordered = orderedResolution.sessions
         // R3 P0-2: Only gather interactive OS/TTY targets for real observed pre-reconciliation sessions

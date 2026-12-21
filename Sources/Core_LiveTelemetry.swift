@@ -144,17 +144,10 @@ struct EvidencedWaitOrigin: Codable, Hashable, Sendable {
         return measured
     }
 
-    func ageLabel(observedFormat: String, visibleSince: TimeInterval? = nil) -> String? {
-        var age = self
-        if let visibleSince, visibleSince > startedAt {
-            // An active-source change can occur without a monitor auth change.
-            let observed = Self(startedAt: visibleSince, evidence: .observed)
-            guard let clipped = observed.measured(at: startedAt + Double(minutes) * 60) else { return nil }
-            age = clipped
-        }
-        guard age.minutes >= 1 else { return nil }
-        let value = "\(age.minutes)m"
-        return age.evidence == .observed ? String(format: observedFormat, value) : value
+    func ageLabel(observedFormat: String) -> String? {
+        guard minutes >= 1 else { return nil }
+        let value = "\(minutes)m"
+        return evidence == .observed ? String(format: observedFormat, value) : value
     }
 }
 

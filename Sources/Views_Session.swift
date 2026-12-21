@@ -492,6 +492,24 @@ struct SessionTabView: View {
         dispatchDeck(.revealDelegation(reveal.delegationKey, parentKey: reveal.ownerSessionKey, isCurrentlyVisible: isVis))
     }
 
+    private func handlePreviewReveal(_ request: PilaPreviewReveal) {
+        guard !isStaticRender, sessionStore.deckMode == .live, deck.mode == .live,
+              monitorState.isActiveTab, monitorState.isPanelVisible else { return }
+        let latest = sessionStore.liveSnapshot
+        let visibility = LiveVisibilityMonitor.shared.snapshot(enabled: latest.enabledSources)
+        guard visibility.active == sessionStore.activeSources else { return }
+        let projection = computeCurrentProjection(for: latest)
+        let path = PilaLivePathInput(projection: projection)
+        let preview = path.primaryPreview(sourceAuthEpoch: latest.sourceAuthEpoch,
+                                          activeSources: visibility.active, visibility: visibility,
+                                          loc: loc.callAsFunction)
+        guard preview?.route == .reveal(request.fingerprint, parent: request.parent),
+              let event = request.event(in: projection, resolution: latest.resolution,
+                                        enabled: latest.enabledSources, epoch: latest.sourceAuthEpoch,
+                                        current: visibility) else { return }
+        dispatchDeck(event)
+    }
+
     private func handleRadarDelegationSelect(_ dk: DelegationKey, parentKey: SessionKey?) {
         let proj = cachedProjection
         let isVis = proj.visibleDelegationKeys.contains(dk)
@@ -609,6 +627,7 @@ struct SessionTabView: View {
                 monitorState.isActiveTab = active
             },
             onAppearLive: {
+                if previewSnapshot == nil { LiveVisibilityMonitor.shared.bind(sessionStore) }
                 if isPanelVisible { refreshCodexHandler() }
                 snapshot = sessionStore.liveSnapshot
                 deckMode = sessionStore.deckMode
@@ -793,7 +812,9 @@ struct SessionTabView: View {
         if isStaticRender { channel.update(sessionStore.liveTPS, scopeKey: scopeKey) }
         return PilaLiveRenderedView(snapshot: render, router: router, tpsChannel: channel,
                                     hoverBox: isStaticRender ? nil : hoverBox,
-                                    copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox)
+                                    copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox,
+                                    visibility: isStaticRender ? nil : LiveVisibilityMonitor.shared.snapshot(enabled: snapshot.enabledSources),
+                                    onPreviewReveal: handlePreviewReveal)
             .equatable()
             .background {
                 if !isStaticRender {

@@ -51,7 +51,7 @@ struct PilaV12LiveTelemetryTests {
         let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
                                                filter: filter, activeSources: active, visualMode: .pila)
         let input = PilaLivePathInput(projection: projection, titlesByKey: [worker: "Radar review"])
-        return input.primaryPreview(sourceAuthEpoch: epoch, activeSources: active, visibleSince: nil, loc: loc)
+        return input.primaryPreview(sourceAuthEpoch: epoch, activeSources: active, loc: loc)
     }
 
     @Test func firstPollIgnoresHistoricalMetadataAndPublishesWholeMinutes() throws {
@@ -72,8 +72,6 @@ struct PilaV12LiveTelemetryTests {
                 #expect(preview(result)?.status == "CONFIRM · ≥3m")
                 let row = try #require(result.sessions.first)
                 #expect(row.waitOrigin == result.originalParentStates[root]?.waitOrigin)
-                #expect(row.waitOrigin?.ageLabel(observedFormat: "≥%@", visibleSince: base + 90) == "≥1m")
-                #expect(row.waitOrigin?.ageLabel(observedFormat: "≥%@", visibleSince: base + 150) == nil)
                 let encoded = try JSONEncoder().encode(row)
                 #expect(try JSONDecoder().decode(SessionInfo.self, from: encoded) == row)
             }
@@ -88,14 +86,14 @@ struct PilaV12LiveTelemetryTests {
         _ = poll(&tracker, resolve([session(.busy)]), 0)
         var result = DelegationResolution.empty
         for offset in stride(from: 2, through: 242, by: 6) {
-            result = poll(&tracker, waiting, Double(offset), step: .gate(7))
+            result = poll(&tracker, waiting, Double(offset), step: .agy(gate: 7, transcript: nil, database: nil))
         }
         #expect(preview(result)?.status == "WAIT · CMD · 4m")
         #expect(result.sessions.first?.waitOrigin?.startedAt == base + 2)
         #expect(result.sessions.first?.waitOrigin?.evidence == .transition)
-        let next = poll(&tracker, waiting, 244, step: .gate(8))
+        let next = poll(&tracker, waiting, 244, step: .agy(gate: 8, transcript: nil, database: nil))
         #expect(next.sessions.first?.waitOrigin == EvidencedWaitOrigin(startedAt: base + 244, evidence: .observed))
-        let edit = poll(&tracker, resolve([session(.waiting, "edit_file")]), 246, step: .gate(8))
+        let edit = poll(&tracker, resolve([session(.waiting, "edit_file")]), 246, step: .agy(gate: 8, transcript: nil, database: nil))
         #expect(edit.sessions.first?.waitOrigin?.startedAt == base + 246)
         for status in [SessionStatus.busy, .idle, .unknown, .shell] {
             #expect(poll(&tracker, resolve([session(status)]), 248).sessions.first?.waitOrigin == nil)
@@ -112,12 +110,120 @@ struct PilaV12LiveTelemetryTests {
         #expect(poll(&tracker, waiting, 44).sessions.first?.waitOrigin?.startedAt == base + 44)
         #expect(poll(&tracker, waiting, 46, epoch: 2).sessions.first?.waitOrigin?.startedAt == base + 46)
         let reduced = poll(&tracker, waiting, 48, epoch: 2, sources: [.antigravity])
-        #expect(reduced.sessions.first?.waitOrigin?.startedAt == base + 48)
+        #expect(reduced.sessions.first?.waitOrigin?.startedAt == base + 46)
         #expect(poll(&tracker, waiting, 47, epoch: 2, sources: [.antigravity]).sessions.first?.waitOrigin?.startedAt == base + 47)
         let purged = SessionLogic.pruneForDisabledSources(resolution: reduced, manifests: [], alivePids: [],
                                                           allowedSources: [.antigravity], now: base + 49)
         #expect(purged.sessions.first?.waitOrigin == nil)
         #expect(poll(&tracker, waiting, 50, sources: [.codex]).sessions.first?.waitOrigin == nil)
+    }
+
+    @Test func offscreenSourceChangesResetOnlyReenteringWaitAndUseExactPollTime() throws {
+        var tracker = LiveWaitTracker()
+        var scope = LiveSourceVisibility(active: all)
+        let other = SessionKey(source: .claudeCode, rawId: "other")
+        let waiting = resolve([session(.waiting), session(.waiting, key: other)])
+        func scan(_ offset: Double) -> DelegationResolution {
+            tracker.update(waiting, orderedSessions: waiting.sessions, steps: [:], now: base + offset,
+                           sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+        }
+        for second in stride(from: 0, to: 240, by: 6) { _ = scan(Double(second)) }
+        let old = scan(240)
+        #expect(old.originalParentStates[root]?.waitOrigin?.minutes == 4)
+        scope.select([.claudeCode], at: base + 241)
+        #expect(scan(246).originalParentStates[root]?.waitOrigin == nil)
+        scope.select(all, at: base + 249.5)
+        #expect(scope.origin(old.originalParentStates[root]?.waitOrigin, for: .antigravity) == nil)
+        for second in stride(from: 252, through: 306, by: 6) { _ = scan(Double(second)) }
+        let before = scan(309.499)
+        #expect(before.originalParentStates[root]?.waitOrigin?.minutes == 0)
+        let after = scan(309.5)
+        let origin = try #require(after.originalParentStates[root]?.waitOrigin)
+        #expect(origin.startedAt == base + 249.5)
+        #expect(origin.ageLabel(observedFormat: "≥%@") == "≥1m")
+        #expect(after.originalParentStates[other]?.waitOrigin?.minutes == 5)
+        #expect(after.originalParentStates[other]?.waitOrigin?.startedAt == base)
+        // Rebuild a fresh LIVE projection, then toggle twice between scans.
+        #expect(preview(after, sources: [.antigravity])?.status == "CONFIRM · ≥1m")
+        scope.select([.claudeCode], at: base + 310)
+        scope.select(all, at: base + 311)
+        #expect(scan(312).originalParentStates[root]?.waitOrigin?.startedAt == base + 311)
+        tracker.authorize([.claudeCode], epoch: 2)
+        tracker.authorize(all, epoch: 3)
+        let next = tracker.update(waiting, orderedSessions: waiting.sessions, steps: [:], now: base + 315,
+                                  sourceAuthEpoch: 3, enabledSources: all, visibility: scope)
+        #expect(next.originalParentStates[root]?.waitOrigin?.startedAt == base + 315)
+        #expect(next.originalParentStates[other]?.waitOrigin?.startedAt == base)
+    }
+
+    @Test func unrelatedAuthorizationPrunePreservesVerifiedWaitBeforeNextPoll() throws {
+        var tracker = LiveWaitTracker()
+        let rows = [session(.waiting), session(.waiting, key: worker)]
+        let waiting = resolve(rows, state: .running)
+        var before = DelegationResolution.empty
+        for second in stride(from: 0, through: 60, by: 6) {
+            before = poll(&tracker, waiting, Double(second))
+        }
+        let manifest = DelegationManifestRecord(jobId: job.jobId, parentConversationId: root.rawId,
+            childThreadId: worker.rawId, childPid: 2, title: "Manifest task", round: 2, state: .running,
+            lastEventAt: Date(timeIntervalSince1970: base))
+        func prune(_ allowed: Set<AgentSource>) -> DelegationResolution {
+            SessionLogic.pruneForDisabledSources(resolution: before, rawObservedSessions: rows,
+                manifests: [manifest], alivePids: [1, 2], allowedSources: allowed, now: base)
+        }
+        let kept = prune([.antigravity, .codex])
+        #expect(kept.originalParentStates[root]?.waitOrigin?.minutes == 1)
+        #expect(kept.itemByKey[job]?.waitOrigin?.minutes == 1)
+        #expect(kept.delegationsByParent[root]?.first == kept.itemByKey[job])
+        #expect(kept.itemByChildSessionKey[worker] == kept.itemByKey[job])
+        let disabled = prune([.antigravity])
+        #expect(disabled.originalParentStates[root]?.waitOrigin?.minutes == 1)
+        #expect(disabled.itemByKey[job]?.waitOrigin == nil)
+    }
+
+    @Test func eitherAGYStepBreaksContinuityWhenTheOtherLags() {
+        var tracker = LiveWaitTracker()
+        let waiting = resolve([session(.waiting)])
+        func scan(_ offset: Double, tx: Int, db: Int) -> EvidencedWaitOrigin? {
+            let step = LiveWaitStep.agy(gate: nil, transcript: tx, database: db)
+            return poll(&tracker, waiting, offset, step: step).originalParentStates[root]?.waitOrigin
+        }
+        for offset in stride(from: 0, to: 60, by: 6) { _ = scan(Double(offset), tx: 7, db: 7) }
+        #expect(scan(60, tx: 7, db: 7)?.minutes == 1)
+        #expect(scan(66, tx: 7, db: 8) == .init(startedAt: base + 66, evidence: .observed))
+        #expect(scan(72, tx: 8, db: 8)?.startedAt == base + 72)
+        #expect(scan(78, tx: 9, db: 8)?.startedAt == base + 78)
+        let gated = LiveWaitStep.agy(gate: 5, transcript: 6, database: 7)
+        #expect(gated != LiveWaitStep.agy(gate: 5, transcript: 6, database: 8))
+        #expect(gated != LiveWaitStep.agy(gate: 5, transcript: 7, database: 7))
+        #expect(gated != LiveWaitStep.agy(gate: 6, transcript: 6, database: 7))
+        #expect(LiveWaitStep.agy(gate: nil, transcript: -1, database: nil) == nil)
+    }
+
+    @Test func swarmBusyIsNotOwnRunningEvidence() throws {
+        for raw in ["IDLE", "WAITING", "RUNNING"] {
+            var tracker = LiveWaitTracker()
+            func scan(_ offset: Double, workers: Bool, status: String) -> DelegationResolution {
+                func detail(_ swarm: Bool) -> LiveSessionResolution {
+                    SessionLogic.resolveLiveSessionDetail(swarmWorkerBusy: swarm, rawStatus: status,
+                        notFullyIdle: false, transcriptSummary: nil, transcriptFileMtime: nil,
+                        dbTelemetry: nil, now: base + offset)
+                }
+                let display = resolve([session(detail(workers).status)])
+                return tracker.update(display, orderedSessions: display.sessions, steps: [:], now: base + offset,
+                                      sourceAuthEpoch: 1, enabledSources: all, ownStates: [root: detail(false)])
+            }
+            let first = scan(0, workers: true, status: raw)
+            #expect(first.sessions.first?.status == .busy)
+            #expect(first.originalParentStates[root]?.status == .busy)
+            var result = DelegationResolution.empty
+            for offset in stride(from: 6, through: 66, by: 6) {
+                result = scan(Double(offset), workers: false, status: "WAITING")
+            }
+            let origin = try #require(result.originalParentStates[root]?.waitOrigin)
+            #expect(origin.startedAt == base + (raw == "WAITING" ? 0 : 6))
+            #expect(origin.ageLabel(observedFormat: "≥%@") == (raw == "RUNNING" ? "1m" : "≥1m"))
+        }
     }
 
     @Test func codexRequestsWithSameToolAndTimestampHaveSeparateGates() throws {
@@ -188,8 +294,16 @@ struct PilaV12LiveTelemetryTests {
             }
             #expect(parent == (sources.contains(.antigravity) ? root : nil))
             #expect(fp.sourceAuthEpoch == 1)
+            let visibility = LiveSourceVisibility(active: sources)
+            let request = PilaPreviewReveal(fingerprint: fp, parent: parent, visibility: visibility, filter: .all)
+            let projection = LiveProjection.build(resolution: tracked, labels: [:], doneUnseenKeys: [],
+                                                  filter: .all, activeSources: sources, visualMode: .pila)
+            let event = try #require(request.event(in: projection, resolution: tracked, enabled: all,
+                                                   epoch: 1, current: visibility))
+            let wrongParent = PilaPreviewReveal(fingerprint: fp, parent: worker, visibility: visibility, filter: .all)
+            #expect(wrongParent.event(in: projection, resolution: tracked, enabled: all, epoch: 1, current: visibility) == nil)
             var deck = SessionDeckState()
-            let effects = SessionDeckMachine.reduce(&deck, event: .revealDelegation(fp.key, parentKey: parent, isCurrentlyVisible: true))
+            let effects = SessionDeckMachine.reduce(&deck, event: event)
             #expect(deck.selectedRowKey == .delegation(job))
             #expect(deck.expandedDetailKey == job)
             #expect(effects == [.revealRow(.delegation(job))])
@@ -199,6 +313,44 @@ struct PilaV12LiveTelemetryTests {
         #expect(preview(next)?.route != preview(tracked)?.route)
         #expect(preview(tracked, filter: .running)?.route == .root(root))
         #expect(preview(tracked, sources: [.claudeCode]) == nil)
+    }
+
+    @Test func stalePreviewCannotExpandOrClearTheLiveFilter() throws {
+        let rows = [session(.busy), session(.waiting, key: worker)]
+        let original = resolve(rows, state: .running, turn: "one")
+        let scope = LiveSourceVisibility(active: all)
+        let rendered = try #require(preview(original, filter: .waiting))
+        guard case .reveal(let fp, let parent) = rendered.route else {
+            Issue.record("Expected urgent child")
+            return
+        }
+        let request = PilaPreviewReveal(fingerprint: fp, parent: parent, visibility: scope, filter: .waiting)
+        func click(_ latest: DelegationResolution, epoch: UInt64 = 1, enabled: Set<AgentSource>? = nil,
+                   current: LiveSourceVisibility? = nil, filter: SessionStatusFilter = .waiting) -> SessionDeckState {
+            var deck = SessionDeckState(filter: filter)
+            let visible = current ?? scope
+            let projection = LiveProjection.build(resolution: latest, labels: [:], doneUnseenKeys: [],
+                                                  filter: filter, activeSources: visible.active, visualMode: .pila)
+            if let event = request.event(in: projection, resolution: latest, enabled: enabled ?? all,
+                                         epoch: epoch, current: visible) {
+                SessionDeckMachine.reduce(&deck, event: event)
+            }
+            return deck
+        }
+        let unchanged = SessionDeckState(filter: .waiting)
+        #expect(click(original).expandedDetailKey == job)
+        #expect(click(original).filter == .waiting)
+        #expect(click(original, epoch: 2) == unchanged)
+        #expect(click(original, enabled: [.antigravity]) == unchanged)
+        #expect(click(original, filter: .running) == SessionDeckState(filter: .running))
+        #expect(click(.empty) == unchanged)
+        #expect(click(resolve(rows, state: .running, round: 3, turn: "one")) == unchanged)
+        #expect(click(resolve(rows, state: .running, turn: "two")) == unchanged)
+        var toggled = scope
+        toggled.select([.codex], at: base + 1)
+        #expect(click(original, current: toggled) == unchanged)
+        toggled.select(all, at: base + 2)
+        #expect(click(original, current: toggled) == unchanged)
     }
 
     @Test func orphanAndOrdinaryRelayKeepOriginalRoutes() throws {
@@ -239,7 +391,7 @@ struct PilaV12LiveTelemetryTests {
         let projection = LiveProjection.build(resolution: valid, labels: [:], doneUnseenKeys: [],
                                               filter: .all, activeSources: [.antigravity], visualMode: .pila)
         let input = PilaLivePathInput(projection: projection)
-        #expect(input.primaryPreview(sourceAuthEpoch: 1, activeSources: [.codex], visibleSince: nil, loc: loc) == nil)
+        #expect(input.primaryPreview(sourceAuthEpoch: 1, activeSources: [.codex], loc: loc) == nil)
         #expect(preview(valid)?.status == "R2 · INPUT")
         #expect(preview(valid)?.title == "Manifest task")
     }

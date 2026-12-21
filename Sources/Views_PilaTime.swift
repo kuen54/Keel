@@ -351,28 +351,17 @@ private struct PilaMintPaperTapeView: View {
     let todayKey: String
     let snapshotMinute: Int?
     let highlightedHour: Int?
-    @Environment(\.agyTheme) private var theme
 
     var body: some View {
         VStack(spacing: 2) {
             TapeArtwork(layout: layout).equatable()
-                .overlay {
-                    if let hour = highlightedHour, (0..<24).contains(hour) {
-                        GeometryReader { proxy in
-                            let width = proxy.size.width / 24
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(theme.pila.mintPaperTapeInk.opacity(0.18))
-                                .frame(width: width)
-                                .offset(x: CGFloat(hour) * width)
-                        }
-                    }
-                }
                 .frame(height: 18)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             Color.clear.frame(height: TimePane.axis)
         }
         .overlay {
-            TimeNowOverlay(dayKey: layout.dayKey, todayKey: todayKey, snapshotMinute: snapshotMinute, tape: true)
+            TimeNowOverlay(dayKey: layout.dayKey, todayKey: todayKey, snapshotMinute: snapshotMinute,
+                           tape: true, highlightedHour: highlightedHour)
         }
         .environment(\.layoutDirection, .leftToRight)
         .allowsHitTesting(false)
@@ -445,6 +434,7 @@ private struct TimeNowOverlay: View {
     let todayKey: String
     let snapshotMinute: Int?
     let tape: Bool
+    var highlightedHour: Int? = nil
     @Environment(\.agyTheme) private var theme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.telemetryStaticRender) private var staticRender
@@ -496,23 +486,24 @@ private struct TimeNowOverlay: View {
 
     private func markings(_ marker: PilaTimeNowMarkerLayout?, width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
+            if tape, let range = PilaTapeOverlay.highlight(hour: highlightedHour, now: marker, width: width) {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(theme.pila.mintPaperTapeInk.opacity(0.18))
+                    .frame(width: range.upperBound - range.lowerBound, height: 18)
+                    .offset(x: range.lowerBound)
+                    .frame(width: width, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
             if let marker {
                 let pixel = 1 / max(1, displayScale)
-                let left = min(width - pixel, floor(width * marker.fraction / pixel) * pixel)
+                let left = min(width - 0.5, floor(width * marker.fraction / pixel) * pixel)
                 let top: CGFloat = tape ? 0 : 3
                 let diameter: CGFloat = tape ? 4.5 : 3.5
-                if tape {
-                    // Blank paper beyond the current minute, even for a highlighted hour.
-                    theme.pila.mintPaperTapeBg
-                        .frame(width: width, height: 18)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .mask(alignment: .trailing) { Rectangle().frame(width: width - left) }
-                }
                 Rectangle().fill(theme.pila.inkSecondary)
-                    .frame(width: pixel, height: tape ? 18 : TimePane.weekRow - 2 * top)
+                    .frame(width: 0.5, height: tape ? 18 : TimePane.weekRow - 2 * top)
                     .offset(x: left, y: top)
                 Circle().fill(theme.pila.inkPrimary).frame(width: diameter, height: diameter)
-                    .position(x: left + pixel / 2, y: top)
+                    .position(x: left + 0.25, y: top)
             }
             if tape {
                 TimeHourAxis(marker: marker).offset(y: TimePane.band - TimePane.axis)
