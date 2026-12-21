@@ -327,7 +327,6 @@ struct PilaUsageHero<Detail: View>: View {
                         .font(.system(size: 30, weight: .medium).monospacedDigit()).tracking(-0.65)
                         .foregroundStyle(theme.pila.inkPrimary)
                         .lineLimit(1).minimumScaleFactor(0.65)
-                        .frame(width: isCost ? 110 : 80, alignment: .trailing)
                     Text(isCost ? cost.frac : tokens.unit)
                         .font(.system(size: 16, weight: .medium).monospacedDigit())
                         .foregroundStyle(theme.pila.inkSecondary).fixedSize()
@@ -818,7 +817,7 @@ private struct PilaEndpointSample: Equatable {
           history: UInt64, target: ModelFocusTarget?) {
         guard let day = layout.slot(dayKey: snapshot.todayKey), day.isToday else { return nil }
         let raw = record.map { snapshot.metric == .cost ? $0.cost : Double($0.totalTokens) }
-        let complete = snapshot.sourceBreakdown?.isComplete == true && raw == day.value
+        let complete = snapshot.sourceBreakdown?.isComplete != false && raw == day.value
             && (day.state == .zero || day.state == .value)
         key = PilaTodayEndpointTransitionKey(inspectionKey: snapshot.inspectionKey, todayKey: day.dayKey,
                                             scalePeak: layout.maxValue, isValidCompleteSnapshot: complete)

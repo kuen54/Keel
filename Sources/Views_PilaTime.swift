@@ -449,7 +449,7 @@ private struct TimeNowOverlay: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.pilaTimeStaticMinute) private var staticMinute
-    var gate = PilaMotionGate()
+    @Environment(\.telemetryPanelVisible) private var panelVisible
 
     var body: some View {
         GeometryReader { proxy in
@@ -458,7 +458,8 @@ private struct TimeNowOverlay: View {
                 markings(nil, width: width)
             } else if staticRender {
                 markings(marker(at: pinnedDate, width: width), width: width)
-            } else if gate.allows(true) {
+            } else if panelVisible {
+                // A civil minute changes discretely, including under Reduce Motion.
                 let start = calendar.dateInterval(of: .minute, for: Date())?.start ?? Date()
                 TimelineView(.periodic(from: start, by: 60)) { clock in
                     markings(marker(at: clock.date, width: width), width: width)
