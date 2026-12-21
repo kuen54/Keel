@@ -872,6 +872,7 @@ public enum SessionDeckEvent: Equatable, Sendable {
     case toggleDetail(DelegationKey, projection: LiveProjection)
     case expandMore(parentKey: SessionKey, projection: LiveProjection)
     case collapseMore(parentKey: SessionKey, projection: LiveProjection)
+    // External navigation (Notch and radar) may intentionally surface a hidden row.
     case revealDelegation(DelegationKey, parentKey: SessionKey?, isCurrentlyVisible: Bool)
     case requestDelegationAction(DelegationKey, projection: LiveProjection)
     case requestDelegationHandoffOnly(DelegationKey, projection: LiveProjection)
@@ -1856,5 +1857,59 @@ public enum CostDrillDownMachine {
             state.updateScopeAndCollapse(nextScope)
             return []
         }
+    }
+}
+
+// MARK: - Pila inspection
+
+/// Only the translucent hover ink is bounded by civil Now. Recorded marks
+/// and six-hour guides have no time cutoff, including on 25-hour days.
+enum PilaTapeOverlay {
+    static func highlight(hour: Int?, now: PilaTimeNowMarkerLayout?, width: Double) -> Range<Double>? {
+        guard let hour, (0..<24).contains(hour), width.isFinite, width > 0 else { return nil }
+        let start = Double(hour) / 24
+        let end = min(Double(hour + 1) / 24, now?.fraction ?? 1)
+        guard end > start else { return nil }
+        return (width * start)..<(width * end)
+    }
+}
+
+/// A gap changes the inspected span, never the explicitly inspected track.
+enum PilaReplayInspection {
+    static func trackID(hover: String?, focus: String?, fallback: String?) -> String? {
+        hover ?? focus ?? fallback
+    }
+}
+
+/// Preview clicks are valid only for the rendered route. External navigation
+/// has different semantics and may explicitly clear a filter to reveal a row.
+struct PilaPreviewReveal: Equatable, Sendable {
+    let fingerprint: DelegationActionFingerprint
+    let parent: SessionKey?
+    let visibility: LiveSourceVisibility
+    let filter: SessionStatusFilter
+
+    func event(in projection: LiveProjection, resolution: DelegationResolution,
+               enabled: Set<AgentSource>, epoch: UInt64, current: LiveSourceVisibility) -> SessionDeckEvent? {
+        let key = fingerprint.key
+        let row = LiveRowKey.delegation(key)
+        guard visibility == current, current.active.isSubset(of: enabled),
+              projection.filter == filter, fingerprint.sourceAuthEpoch == epoch,
+              let owner = fingerprint.parentSessionKey, enabled.contains(owner.source),
+              let item = resolution.itemByKey[key], item.childSource == key.childSource,
+              fingerprint.matches(item), PilaLiveAlert.child(item) != nil,
+              projection.visibleDelegationKeys.contains(key), projection.delegationByKey[key] == item,
+              projection.parentKeyByRowKey[row] == owner else { return nil }
+        if let parent {
+            guard parent == owner, current.active.contains(parent.source),
+                  projection.visibleRootKeys.contains(parent),
+                  projection.rootGroupByKey[parent]?.visibleChildren.contains(item) == true else { return nil }
+        } else {
+            guard current.active.contains(item.childSource), !current.active.contains(owner.source),
+                  projection.passthroughByKey[key]?.parentSessionKey == owner else { return nil }
+        }
+        // A parent can expose its own manifest without access to the external ledger.
+        guard enabled.contains(item.childSource) || item.kind != .matchedLive else { return nil }
+        return .revealDelegation(key, parentKey: parent, isCurrentlyVisible: true)
     }
 }

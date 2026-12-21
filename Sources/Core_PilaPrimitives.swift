@@ -922,6 +922,51 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     }
 }
 
+// MARK: - Daily readouts and snapshot transitions
+
+/// PilaDailySeries.days already indexes the original records, including their
+/// cliff estimates. Keep a single source of truth for hover and VoiceOver.
+public typealias PilaDailyPoint = DailyUsage
+
+extension PilaDailyPoint {
+    public func pilaCliffDetail(isModelFocused: Bool, countFormat: String) -> String? {
+        guard cacheCliffs > 0 else { return nil }
+        let count = String(format: countFormat, cacheCliffs)
+        guard !isModelFocused, cacheCliffCost.isFinite, cacheCliffCost > 0 else { return count }
+        return count + " · +" + CurrencyFormatting.formatTabular(cacheCliffCost)
+    }
+}
+
+public struct PilaTodayEndpointTransitionKey: Hashable, Sendable {
+    /// The usage snapshot's inspection key includes metric, period, scope, sources and device.
+    public let inspectionKey: String
+    public let todayKey: String
+    public let scalePeak: Double
+    public let isValidCompleteSnapshot: Bool
+
+    public init(inspectionKey: String, todayKey: String, scalePeak: Double, isValidCompleteSnapshot: Bool) {
+        self.inspectionKey = inspectionKey
+        self.todayKey = todayKey
+        self.scalePeak = scalePeak
+        self.isValidCompleteSnapshot = isValidCompleteSnapshot
+    }
+
+    public static func shouldAnimateTodayEndpoint(
+        previous: Self?, current: Self, previousValue: Double, currentValue: Double
+    ) -> Bool {
+        guard let previous, previous.isValidCompleteSnapshot, current.isValidCompleteSnapshot,
+              !current.inspectionKey.isEmpty, previous.inspectionKey == current.inspectionKey,
+              !current.todayKey.isEmpty, previous.todayKey == current.todayKey,
+              previous.scalePeak.isFinite, previous.scalePeak > 0,
+              current.scalePeak.isFinite, current.scalePeak > 0,
+              abs(previous.scalePeak - current.scalePeak) <= 1e-9 else { return false }
+        // The endpoint is cumulative. Corrections and out-of-scale data snap into place.
+        return previousValue.isFinite && currentValue.isFinite
+            && previousValue >= 0 && previousValue <= previous.scalePeak
+            && currentValue > previousValue && currentValue <= current.scalePeak
+    }
+}
+
 // MARK: - Fixed-scale calendar columns
 
 public enum PilaDailyColumnState: String, Hashable, Sendable { case value, zero, missing, future }
@@ -1528,7 +1573,109 @@ public struct PilaLiveOverviewLayout: Hashable, Sendable {
     }
 }
 
+// MARK: - Recorded replay phases
+
+public struct PilaReplayPhaseRulerLayout: Hashable, Sendable {
+    public enum Kind: String, Hashable, Sendable {
+        case ttft, decode, tool, gateWait
+    }
+
+    public struct Segment: Hashable, Sendable {
+        public let kind: Kind
+        public let seconds, share: Double
+        public let firstTickIndex, tickCount: Int
+    }
+
+    public let recordedTotalSec: Double
+    public let tickBudget: Int
+    public let segments: [Segment]
+    public let digest: UInt64
+
+    public static func build(
+        ttftSec: Double, decodeSec: Double, toolSec: Double, gateWaitSec: Double,
+        isSyntheticTrack: Bool, tickBudget: Int = 28
+    ) -> Self? {
+        guard !isSyntheticTrack else { return nil }
+        let inputs: [(Kind, Double)] = [
+            (.ttft, ttftSec), (.decode, decodeSec), (.tool, toolSec), (.gateWait, gateWaitSec)
+        ]
+        var phases: [(kind: Kind, seconds: Double)] = []
+        var total = 0.0
+        for (kind, seconds) in inputs where seconds.isFinite && seconds > 0 {
+            phases.append((kind, seconds))
+            total += seconds
+        }
+        guard phases.count >= 2, total.isFinite else { return nil }
+
+        let budget = min(32, max(24, tickBudget))
+        let drawable = budget - (phases.count - 1)
+        // Guarantee each phase one tick. Allocate the rest to the largest
+        // shortfall from its full quota, breaking ties in recorded phase order.
+        var counts = [Int](repeating: 1, count: phases.count)
+        var quotas: [Double] = []
+        for phase in phases {
+            quotas.append(phase.seconds / total * Double(drawable))
+        }
+        for _ in phases.count..<drawable {
+            var best = 0
+            for i in 1..<phases.count {
+                if quotas[i] - Double(counts[i]) > quotas[best] - Double(counts[best]) {
+                    best = i
+                }
+            }
+            counts[best] += 1
+        }
+
+        var digest = PilaGeometryDigest()
+        digest.combine(budget)
+        var segments: [Segment] = []
+        var start = 0
+        for i in phases.indices {
+            let phase = phases[i]
+            let segment = Segment(kind: phase.kind, seconds: phase.seconds, share: phase.seconds / total,
+                                  firstTickIndex: start, tickCount: counts[i])
+            segments.append(segment)
+            start += counts[i] + 1
+            digest.combine(phase.kind.rawValue)
+            digest.combine(phase.seconds)
+            digest.combine(counts[i])
+        }
+        return Self(recordedTotalSec: total, tickBudget: budget, segments: segments, digest: digest.value)
+    }
+}
+
 // MARK: - Civil time grids
+
+public struct PilaTimeNowMarkerLayout: Hashable, Sendable {
+    public let fraction, clampedLabelFraction: Double
+    public let clockLabel: String
+    public let hiddenFixedTicks: Set<Int>
+
+    public static func build(
+        dayKey: String, todayKey: String, now: Date, calendar: Calendar = AppDate.gregorian,
+        axisWidth: Double = 296
+    ) -> Self? {
+        guard dayKey == todayKey, !todayKey.isEmpty, now.timeIntervalSince1970.isFinite,
+              axisWidth.isFinite, axisWidth >= 30 else { return nil }
+        let time = calendar.dateComponents([.hour, .minute], from: now)
+        guard let hour = time.hour, let minute = time.minute else { return nil }
+        // The tape is a civil clock, even on days with 23 or 25 elapsed hours.
+        let fraction = Double(hour * 60 + minute) / 1440
+        let label = String(format: "%02d:%02d", hour, minute)
+        // 9pt monospaced labels reserve 15pt and 6pt on either side of
+        // their centers. Compare the actual edge-clamped centers with a 3pt gap.
+        let labelHalfWidth = 15.0
+        let tickHalfWidth = 6.0
+        let labelX = min(axisWidth - labelHalfWidth, max(labelHalfWidth, fraction * axisWidth))
+        var hidden: Set<Int> = []
+        for tick in [0, 6, 12, 18, 24] {
+            let tickX = min(axisWidth - tickHalfWidth, max(tickHalfWidth, Double(tick) / 24 * axisWidth))
+            if abs(tickX - labelX) < labelHalfWidth + tickHalfWidth + 3 { hidden.insert(tick) }
+        }
+        return Self(fraction: fraction, clampedLabelFraction: labelX / axisWidth,
+                    clockLabel: label, hiddenFixedTicks: hidden)
+    }
+}
 
 public struct PilaDayTimelineSegment: Hashable, Sendable {
     func tapeMark(width: Double) -> (start: Double, end: Double, isTick: Bool) {

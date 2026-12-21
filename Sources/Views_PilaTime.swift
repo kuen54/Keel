@@ -325,6 +325,8 @@ private struct TimeReadout: View {
 private struct DayBand: View {
     let layout: PilaDayTimelineLayout
     let totalSeconds: Int
+    let todayKey: String
+    var snapshotMinute: Int?
     var highlightedHour: Int?
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
@@ -335,7 +337,8 @@ private struct DayBand: View {
                 monoText(loc("timeEstimatedNote"), 9, color: theme.pila.readableMetaInk)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                PilaMintPaperTapeView(layout: layout, highlightedHour: highlightedHour)
+                PilaMintPaperTapeView(layout: layout, todayKey: todayKey, snapshotMinute: snapshotMinute,
+                                      highlightedHour: highlightedHour)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -345,26 +348,20 @@ private struct DayBand: View {
 
 private struct PilaMintPaperTapeView: View {
     let layout: PilaDayTimelineLayout
+    let todayKey: String
+    let snapshotMinute: Int?
     let highlightedHour: Int?
-    @Environment(\.agyTheme) private var theme
 
     var body: some View {
         VStack(spacing: 2) {
             TapeArtwork(layout: layout).equatable()
-                .overlay {
-                    if let hour = highlightedHour, (0..<24).contains(hour) {
-                        GeometryReader { proxy in
-                            let width = proxy.size.width / 24
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(theme.pila.mintPaperTapeInk.opacity(0.18))
-                                .frame(width: width)
-                                .offset(x: CGFloat(hour) * width)
-                        }
-                    }
-                }
                 .frame(height: 18)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            TimeHourAxis()
+            Color.clear.frame(height: TimePane.axis)
+        }
+        .overlay {
+            TimeNowOverlay(dayKey: layout.dayKey, todayKey: todayKey, snapshotMinute: snapshotMinute,
+                           tape: true, highlightedHour: highlightedHour)
         }
         .environment(\.layoutDirection, .leftToRight)
         .allowsHitTesting(false)
@@ -419,15 +416,119 @@ private struct PilaMintPaperTapeView: View {
     }
 }
 
+// Week snapshots already pin a civil minute. A renderer can also supply one
+// for Month, which otherwise has no clock in its data contract.
+private enum PilaTimeStaticMinute: EnvironmentKey {
+    static let defaultValue: Int? = nil
+}
+
+extension EnvironmentValues {
+    var pilaTimeStaticMinute: Int? {
+        get { self[PilaTimeStaticMinute.self] }
+        set { self[PilaTimeStaticMinute.self] = newValue }
+    }
+}
+
+private struct TimeNowOverlay: View {
+    let dayKey: String
+    let todayKey: String
+    let snapshotMinute: Int?
+    let tape: Bool
+    var highlightedHour: Int? = nil
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.telemetryStaticRender) private var staticRender
+    @Environment(\.pilaTimeStaticMinute) private var staticMinute
+    @Environment(\.telemetryPanelVisible) private var panelVisible
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            if dayKey != todayKey {
+                markings(nil, width: width)
+            } else if staticRender {
+                markings(marker(at: pinnedDate, width: width), width: width)
+            } else if panelVisible {
+                // A civil minute changes discretely, including under Reduce Motion.
+                let start = calendar.dateInterval(of: .minute, for: Date())?.start ?? Date()
+                TimelineView(.periodic(from: start, by: 60)) { clock in
+                    markings(marker(at: clock.date, width: width), width: width)
+                }
+            } else {
+                markings(marker(at: Date(), width: width), width: width)
+            }
+        }
+        .allowsHitTesting(false)
+        .transaction { $0.animation = nil }
+    }
+
+    private var calendar: Calendar {
+        var local = AppDate.gregorian
+        local.timeZone = .current
+        return local
+    }
+
+    private var pinnedDate: Date? {
+        guard let minute = staticMinute ?? snapshotMinute, (0..<1440).contains(minute),
+              let day = AppDate.parseDayKeyComponents(todayKey) else { return nil }
+        return calendar.date(from: DateComponents(year: day.year, month: day.month, day: day.day,
+                                                  hour: minute / 60, minute: minute % 60))
+    }
+
+    private func marker(at date: Date?, width: CGFloat) -> PilaTimeNowMarkerLayout? {
+        guard let date else { return nil }
+        // Retire yesterday's mark even if the new snapshot hasn't arrived yet.
+        let local = calendar
+        let today = ScanCalendarIdentity.make(now: date, timeZone: local.timeZone).localDayKey
+        return PilaTimeNowMarkerLayout.build(dayKey: dayKey, todayKey: today, now: date,
+                                             calendar: local, axisWidth: width)
+    }
+
+    private func markings(_ marker: PilaTimeNowMarkerLayout?, width: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            if tape, let range = PilaTapeOverlay.highlight(hour: highlightedHour, now: marker, width: width) {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(theme.pila.mintPaperTapeInk.opacity(0.18))
+                    .frame(width: range.upperBound - range.lowerBound, height: 18)
+                    .offset(x: range.lowerBound)
+                    .frame(width: width, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            if let marker {
+                let pixel = 1 / max(1, displayScale)
+                let left = min(width - 0.5, floor(width * marker.fraction / pixel) * pixel)
+                let top: CGFloat = tape ? 0 : 3
+                let diameter: CGFloat = tape ? 4.5 : 3.5
+                Rectangle().fill(theme.pila.inkSecondary)
+                    .frame(width: 0.5, height: tape ? 18 : TimePane.weekRow - 2 * top)
+                    .offset(x: left, y: top)
+                Circle().fill(theme.pila.inkPrimary).frame(width: diameter, height: diameter)
+                    .position(x: left + 0.25, y: top)
+            }
+            if tape {
+                TimeHourAxis(marker: marker).offset(y: TimePane.band - TimePane.axis)
+            }
+        }
+        .frame(width: width, height: tape ? TimePane.band : TimePane.weekRow, alignment: .topLeading)
+    }
+}
+
 private struct TimeHourAxis: View {
+    var marker: PilaTimeNowMarkerLayout?
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
         GeometryReader { proxy in
             ForEach([0, 6, 12, 18, 24], id: \.self) { hour in
-                monoText(String(format: "%02d", hour), 9, color: theme.pila.readableMetaInk, tabular: true)
-                    .position(x: max(6, min(proxy.size.width - 6, proxy.size.width * CGFloat(hour) / 24)),
-                              y: TimePane.axis / 2)
+                if marker?.hiddenFixedTicks.contains(hour) != true {
+                    monoText(String(format: "%02d", hour), 9, color: theme.pila.readableMetaInk, tabular: true)
+                        .position(x: max(6, min(proxy.size.width - 6, proxy.size.width * CGFloat(hour) / 24)),
+                                  y: TimePane.axis / 2)
+                }
+            }
+            if let marker {
+                monoText(marker.clockLabel, 9, weight: .semibold, color: theme.pila.inkPrimary, tabular: true)
+                    .position(x: proxy.size.width * marker.clampedLabelFraction, y: TimePane.axis / 2)
             }
         }
         .frame(height: TimePane.axis)
@@ -667,6 +768,14 @@ private struct WeekPage: View {
                              selection: selection, coordinate: \.coordinate, hitTest: { x, y in
                         weekGrid.hitTest(normX: x, normY: y).map { .init(row: $0.dayIndex, hour: $0.hour) }
                     }, onSelect: select)
+                    .overlay(alignment: .top) {
+                        if let row = week.rows.first(where: \.isToday) {
+                            TimeNowOverlay(dayKey: row.dayKey, todayKey: snapshot.todayKey,
+                                           snapshotMinute: row.nowMin, tape: false)
+                                .frame(height: TimePane.weekRow)
+                                .offset(y: CGFloat(row.index) * TimePane.weekRow)
+                        }
+                    }
                     dayEdges(symbols: symbols, totals: true)
                 }
                 .frame(height: CGFloat(weekGrid.dayKeys.count) * TimePane.weekRow)
@@ -676,7 +785,7 @@ private struct WeekPage: View {
             }
             if expanded, let selection {
                 let row = week.rows[selection.row]
-                WeekBand(row: row, layout: .build(dayKey: row.dayKey, intervals: row.intervals),
+                WeekBand(row: row, todayKey: snapshot.todayKey, layout: .build(dayKey: row.dayKey, intervals: row.intervals),
                          selection: selection, channel: hoverChannel, interactive: interactive,
                          collapse: { dismissed = snapshot.selection })
                     .transition(.opacity.combined(with: .move(edge: .top)))
@@ -752,6 +861,7 @@ private struct WeekReadout: View {
 
 private struct WeekBand: View {
     let row: WeekTimeRowData
+    let todayKey: String
     let layout: PilaDayTimelineLayout
     let selection: PilaTimeWeekHoverTarget
     @ObservedObject var channel: PilaChartHoverChannel<PilaTimeWeekHoverTarget>
@@ -764,7 +874,7 @@ private struct WeekBand: View {
         let focus = channel.target ?? selection
         HStack(spacing: 10) {
             monoText(shortMonthDay(row.dayKey), 9.5, weight: .medium, color: theme.pila.inkPrimary)
-            DayBand(layout: layout, totalSeconds: row.totalSeconds,
+            DayBand(layout: layout, totalSeconds: row.totalSeconds, todayKey: todayKey, snapshotMinute: row.nowMin,
                     highlightedHour: focus.row == row.index ? focus.hour : nil)
             Button(action: { if interactive { collapse() } }) {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .medium))
@@ -833,7 +943,7 @@ private struct MonthPage: View {
                 .frame(height: CGFloat(visibleRowCount) * TimePane.monthRow)
             }
             if let fallback = today ?? peak {
-                MonthInspection(grid: monthGrid, fallback: fallback, peakKey: peak?.dayKey,
+                MonthInspection(grid: monthGrid, todayKey: snapshot.todayKey, fallback: fallback, peakKey: peak?.dayKey,
                                 timelines: timelines(for: keys, days: days), channel: hoverChannel)
             }
         }
@@ -858,6 +968,7 @@ private struct MonthPage: View {
 
 private struct MonthInspection: View {
     let grid: PilaTimeMonthGridLayout
+    let todayKey: String
     let fallback: PilaTimeMonthCell
     let peakKey: String?
     let timelines: [String: PilaDayTimelineLayout]
@@ -870,7 +981,7 @@ private struct MonthInspection: View {
             VStack(spacing: 10) {
                 TimeReadout(label: TimeDateFormatters.displayDate(key, languageCode: loc.language.rawValue),
                             duration: TimeLogic.formatDurationShort(cell.seconds), peak: cell.seconds > 0 && key == peakKey)
-                DayBand(layout: layout, totalSeconds: cell.seconds)
+                DayBand(layout: layout, totalSeconds: cell.seconds, todayKey: todayKey)
             }
         }
     }

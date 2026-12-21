@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kuen54/Keel/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-1D4ED8?style=flat-square" alt="Release v1.1.0"/></a>
+  <a href="https://github.com/kuen54/Keel/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-1D4ED8?style=flat-square" alt="Release v1.2.0"/></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal"/>
   <img src="https://img.shields.io/badge/runtime-Zero%20Python-0F766E?style=flat-square" alt="Zero Python at runtime"/>
   <img src="https://img.shields.io/badge/tokens-0%20extra-0F766E?style=flat-square" alt="Zero extra tokens"/>
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/Keel/releases/tag/v1.1.0">Download v1.1.0</a>
+  <a href="#english">English</a> · <a href="#中文">中文</a> · <a href="https://github.com/kuen54/Keel/releases/tag/v1.2.0">Download v1.2.0</a>
 </p>
 
 <table>
@@ -60,7 +60,7 @@
 
 Keel shows API-equivalent cost, tokens, active time, live sessions and plan quota for **Antigravity, Codex and Claude Code**. Use any one agent on its own, compare two, or combine all three. The same selection follows you across all five tabs.
 
-### Install Keel 1.1.0
+### Install Keel 1.2.0
 
 Keel runs on macOS 13 or later on Apple Silicon and Intel. Download `Keel.dmg` from [Releases](https://github.com/kuen54/Keel/releases), drag `Keel.app` to Applications, then launch it. For a trusted build blocked by macOS, use **System Settings → Privacy & Security → Open Anyway**.
 
@@ -136,7 +136,7 @@ open build/Keel.app
 
 Keel 在同一个面板里展示 **Antigravity、Codex 和 Claude Code** 的 API 等价费用、Token 用量、活跃时长、实时会话和套餐配额。三个来源都可以独立使用，也可以任选两个或全部汇总。切换标签页时，筛选范围保持一致。
 
-### 安装 Keel 1.1.0
+### 安装 Keel 1.2.0
 
 支持 macOS 13 及以上版本，兼容 Apple 芯片和 Intel。到 [发布页](https://github.com/kuen54/Keel/releases) 下载 `Keel.dmg`，把 `Keel.app` 拖到「应用程序」后打开。如果 macOS 拦截了已确认来源可信的构建，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 

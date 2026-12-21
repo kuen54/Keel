@@ -1764,7 +1764,7 @@ private final class LocalDayBracketCache {
 // MARK: - Core Pure Scanner Logic
 
 public enum NativeScannerLogic {
-    public static let version = "1.1.0"
+    public static let version = "1.2.0"
     public static let scanCacheFormatVersion: UInt32 = 4
     public static let defaultGapMinutes = 10
 
