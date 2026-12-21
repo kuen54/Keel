@@ -486,6 +486,13 @@ private struct PilaMatrixReadout: View {
 
 // MARK: - Daily token volume and recorded cache cliffs
 
+extension PilaDailySeries {
+    func cliffDetail(_ dayKey: String, target: ModelFocusTarget?, loc: Localizer) -> String? {
+        guard !isCost, let day = days[dayKey] else { return nil }
+        return day.pilaCliffDetail(isModelFocused: target != nil, countFormat: loc("pilaCliffTagFormat"))
+    }
+}
+
 extension PilaDailyColumn: PilaUsageDay {
     var centerX: Double { (hitMinX + hitMaxX) / 2 }
 }
@@ -495,18 +502,20 @@ extension PilaDailyColumnLayout: PilaUsageCalendar {
     var peakSlot: PilaDailyColumn? { peakColumn }
     func slot(dayKey: String) -> PilaDailyColumn? { column(dayKey: dayKey) }
 
-    func drawActive(_ slot: PilaDailyColumn, in context: inout GraphicsContext, scale: Double,
-                    colors: PilaSurfaceTokens) {
+    func drawDay(_ slot: PilaDailyColumn, in context: inout GraphicsContext, scale: Double,
+                 colors: PilaSurfaceTokens, highlighted: Bool, fractions: AnimatablePair<Double, Double>?) {
         guard slot.state == .value else {
+            guard highlighted else { return }
             // Zero and missing markers are already printed at full contrast on the reference layer.
             let guide = slot.tokenBar(scale: scale, fraction: 1).boundingBox.insetBy(dx: 0, dy: 3)
             context.fill(Capsule().path(in: guide), with: .color(colors.inkPrimary.opacity(0.06)))
             return
         }
-        let bar = slot.tokenBar(scale: scale, fraction: slot.heightFraction)
-        context.fill(Path(bar), with: .color(colors.inkPrimary))
-        if slot.focusedHeightFraction > 0 {
-            let segment = slot.tokenBar(scale: scale, fraction: slot.focusedHeightFraction)
+        let bar = slot.tokenBar(scale: scale, fraction: fractions?.first ?? slot.heightFraction)
+        context.fill(Path(bar), with: .color(colors.inkPrimary.opacity(hasFocusedOverlay && !highlighted ? 0.25 : 1)))
+        let focus = fractions?.second ?? slot.focusedHeightFraction
+        if focus > 0 {
+            let segment = slot.tokenBar(scale: scale, fraction: focus)
             context.fill(Path(segment), with: .color(colors.apertureFocusBlade))
         }
     }
@@ -515,32 +524,13 @@ extension PilaDailyColumnLayout: PilaUsageCalendar {
 private struct PilaDailyTokens: View {
     let snapshot: PilaUsageRenderSnapshot
     let focus: PilaUsageFocus
-    @Environment(\.agyTheme) private var theme
 
     var body: some View {
         let series = PilaDailySeries(snapshot)
         let layout = PilaDailyColumnLayout.build(slots: series.slots, availableWidth: 368)
         let focusedLayouts = series.focusedPlots(focus.targets, focusing: layout.focusing)
-        let cliffDigest = series.cliffDayKeys.sorted().reduce(into: PilaGeometryDigest()) { $0.combine($1) }.value
-        PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts) {
-            PilaTokenReferences(layout: layout, cliffDayKeys: series.cliffDayKeys, cliffDigest: cliffDigest,
-                                theme: theme).equatable()
-        } bars: { focused in
-            PilaTokenBars(layout: layout, theme: theme).equatable()
-                .opacity(focused == nil ? 1 : 0.25)
-                .overlay {
-                    if let focused {
-                        Canvas { context, size in
-                            let scale = size.width / focused.availableWidth
-                            for column in focused.columns where column.focusedHeightFraction > 0 {
-                                let path = column.tokenBar(scale: scale, fraction: column.focusedHeightFraction)
-                                context.fill(Path(path), with: .color(theme.pila.apertureFocusBlade))
-                            }
-                        }
-                    }
-                }
-        }
-        .id(snapshot.inspectionKey)
+        PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts)
+            .id(snapshot.inspectionKey)
     }
 }
 
@@ -556,80 +546,45 @@ private extension PilaDailyColumn {
     }
 }
 
-// Separate the two plates so focus softens only the bars, never the labels or marks.
-private struct PilaTokenBars: View, Equatable {
-    let layout: PilaDailyColumnLayout
-    let theme: AGYTheme
-
-    private struct Key: Hashable {
-        let digest: UInt64
-        let theme: AGYTheme.CacheKey
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layout.geometryDigest == rhs.layout.geometryDigest && lhs.theme.cacheKey == rhs.theme.cacheKey
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let key = Key(digest: layout.geometryDigest, theme: theme.cacheKey)
-            CachedCGTelemetryArtwork(key: key, width: proxy.size.width, height: proxy.size.height) { ctx, size in
-                let scale = size.width / layout.availableWidth
-                let regular = resolveCGColor(theme.pila.apertureShutterNormal, isDark: theme.isDark)
-                let emphasis = resolveCGColor(theme.pila.inkPrimary, isDark: theme.isDark)
-                for column in layout.columns where column.state == .value {
-                    ctx.setFillColor(column.isPeak || column.isToday ? emphasis : regular)
-                    ctx.addPath(column.tokenBar(scale: scale, fraction: column.heightFraction))
-                    ctx.fillPath()
-                }
-            }
+extension PilaDailyColumnLayout {
+    func drawMean(_ pen: PilaDayInk, scale: Double) {
+        if activeAverageFraction > 0, let last = columns.last(where: { $0.state != .future }) {
+            pen.line(y: PilaDailyColumn.tokenBaseline * (1 - activeAverageFraction), end: last.hitMaxX * scale, mean: true)
         }
     }
-}
 
-private struct PilaTokenReferences: View, Equatable {
-    let layout: PilaDailyColumnLayout
-    let cliffDayKeys: Set<String>
-    let cliffDigest: UInt64
-    let theme: AGYTheme
+    func drawHistory(_ layer: PilaHistoryLayer, pen: PilaDayInk, scale: Double, cliffs: Set<String>) {
+        let ctx = pen.ctx
+        if layer != .references {
+            let regular = pen.ink(pen.colors.apertureShutterNormal)
+            let emphasis = pen.ink(pen.colors.inkPrimary)
+            let focus = pen.ink(pen.colors.apertureFocusBlade)
+            for column in columns where !column.isToday && column.state == .value {
+                let fraction = layer == .focus ? column.focusedHeightFraction : column.heightFraction
+                guard fraction > 0 else { continue }
+                ctx.setFillColor(layer == .focus ? focus : (column.isPeak ? emphasis : regular))
+                ctx.addPath(column.tokenBar(scale: scale, fraction: fraction))
+                ctx.fillPath()
+            }
+            return
+        }
 
-    private struct Key: Hashable {
-        let digest, cliffDigest: UInt64
-        let theme: AGYTheme.CacheKey
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layout.geometryDigest == rhs.layout.geometryDigest && lhs.theme.cacheKey == rhs.theme.cacheKey
-            && lhs.cliffDigest == rhs.cliffDigest
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let key = Key(digest: layout.geometryDigest, cliffDigest: cliffDigest, theme: theme.cacheKey)
-            CachedCGTelemetryArtwork(key: key, width: proxy.size.width, height: proxy.size.height) { ctx, size in
-                let scale = size.width / layout.availableWidth
-                let baseline = PilaDailyColumn.tokenBaseline
-                let pen = PilaDayInk(ctx: ctx, colors: theme.pila)
-                if layout.activeAverageFraction > 0, let last = layout.columns.last(where: { $0.state != .future }) {
-                    pen.line(y: baseline * (1 - layout.activeAverageFraction), end: last.hitMaxX * scale, mean: true)
-                }
-                for column in layout.columns {
-                    let x = column.centerX * scale
-                    pen.mark(column.state, x: x, y: baseline)
-                    if column.state != .future && cliffDayKeys.contains(column.dayKey) {
-                        let center = x + (column.isToday ? 2 : 0)
-                        let rect = CGRect(x: center - 1.25, y: baseline + 2.75, width: 2.5, height: 4.5)
-                        ctx.setFillColor(pen.ink(theme.pila.risoCliffNotch))
-                        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
-                        ctx.fillPath()
-                    }
-                }
-                let labels = layout.columns.filter {
-                    $0.isToday || $0.dayKey == layout.peakColumn?.dayKey || $0.dayOfMonth == 1 || $0.dayOfMonth == layout.columns.count
-                }
-                let todayCliff = labels.contains { $0.isToday && $0.state != .future && cliffDayKeys.contains($0.dayKey) }
-                pen.labels(labels, scale: scale, todayY: baseline + 5, todayOffset: todayCliff ? -2 : 0)
+        let baseline = PilaDailyColumn.tokenBaseline
+        for column in columns {
+            let x = column.centerX * scale
+            pen.mark(column.state, x: x, y: baseline)
+            if column.state != .future && cliffs.contains(column.dayKey) {
+                let center = x + (column.isToday ? 2 : 0)
+                let rect = CGRect(x: center - 1.25, y: baseline + 2.75, width: 2.5, height: 4.5)
+                ctx.setFillColor(pen.ink(pen.colors.risoCliffNotch))
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
+                ctx.fillPath()
             }
         }
+        let labels = columns.filter {
+            $0.isToday || $0.dayKey == peakColumn?.dayKey || $0.dayOfMonth == 1 || $0.dayOfMonth == columns.count
+        }
+        let todayCliff = labels.contains { $0.isToday && $0.state != .future && cliffs.contains($0.dayKey) }
+        pen.labels(labels, scale: scale, todayY: baseline + 5, todayOffset: todayCliff ? -2 : 0)
     }
 }

@@ -327,13 +327,19 @@ struct PilaUsageHero<Detail: View>: View {
                         .font(.system(size: 30, weight: .medium).monospacedDigit()).tracking(-0.65)
                         .foregroundStyle(theme.pila.inkPrimary)
                         .lineLimit(1).minimumScaleFactor(0.65)
+                        .frame(width: isCost ? 110 : 80, alignment: .trailing)
                     Text(isCost ? cost.frac : tokens.unit)
                         .font(.system(size: 16, weight: .medium).monospacedDigit())
                         .foregroundStyle(theme.pila.inkSecondary).fixedSize()
+                        .frame(width: isCost ? 26 : 16, alignment: .leading)
                 }
                 .contentTransition(gate.allows(true) ? .numericText() : .identity)
                 .animation(PilaMotion.gated(PilaMotion.dataSettle, gate: gate),
-                           value: isCost ? formatCostTabular(usage.cost) : tokens.number + tokens.unit)
+                           value: isCost ? formatCostTabular(usage.cost) : tokens.number)
+                // A unit or scope change starts a fresh numeric transition history.
+                .id(snapshot.inspectionKey + (isCost ? cost.prefix : tokens.unit))
+                .transition(.identity)
+                .transaction { $0.animation = nil }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(title) \(isCost ? formatCostTabular(usage.cost) : formatNumber(usage.totalTokens))")
@@ -504,10 +510,66 @@ protocol PilaUsageCalendar {
     var availableWidth: Double { get }
     func slot(dayKey: String) -> Day?
     func hitTest(x: Double) -> Day?
-    func drawActive(_ slot: Day, in context: inout GraphicsContext, scale: Double, colors: PilaSurfaceTokens)
+    func drawMean(_ pen: PilaDayInk, scale: Double)
+    func drawHistory(_ layer: PilaHistoryLayer, pen: PilaDayInk, scale: Double, cliffs: Set<String>)
+    func drawDay(_ slot: Day, in context: inout GraphicsContext, scale: Double, colors: PilaSurfaceTokens,
+                 highlighted: Bool, fractions: AnimatablePair<Double, Double>?)
 }
 
-extension PilaBilateralApertureLayout: PilaUsageCalendar {}
+enum PilaHistoryLayer: Hashable { case references, bars, focus }
+
+extension PilaUsageCalendar {
+    // Today's value also changes the mean. Both have their own overlay,
+    // so neither belongs in the history bitmap's identity.
+    var historyDigest: UInt64 {
+        var digest = PilaGeometryDigest()
+        digest.combine(availableWidth)
+        for day in slots {
+            digest.combine(day.dayKey)
+            digest.combine(day.isToday)
+            guard !day.isToday else { continue }
+            digest.combine(day.state.rawValue)
+            digest.combine(day.value)
+            digest.combine(day.focusedValue)
+            digest.combine(day.isPeak)
+        }
+        return digest.value
+    }
+}
+
+private struct PilaHistoryArtwork<Plot: PilaUsageCalendar>: View, Equatable {
+    private struct Key: Hashable {
+        let layer: PilaHistoryLayer
+        let digest: UInt64
+        let peak: Double
+        let theme: AGYTheme.CacheKey
+        let cliffs: Set<String>
+        let todayMark: PilaDailyColumnState?
+    }
+
+    private let key: Key
+    private let layout: Plot
+    private let theme: AGYTheme
+
+    init(_ layer: PilaHistoryLayer, layout: Plot, digest: UInt64, theme: AGYTheme, cliffs: Set<String> = []) {
+        self.layout = layout
+        self.theme = theme
+        let mark = layer == .references ? layout.slots.first(where: \.isToday)?.state : nil
+        key = Key(layer: layer, digest: digest, peak: layout.maxValue, theme: theme.cacheKey,
+                  cliffs: cliffs, todayMark: mark)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key }
+
+    var body: some View {
+        GeometryReader { proxy in
+            CachedCGTelemetryArtwork(key: key, width: proxy.size.width, height: proxy.size.height) { ctx, size in
+                let pen = PilaDayInk(ctx: ctx, colors: theme.pila)
+                layout.drawHistory(key.layer, pen: pen, scale: size.width / layout.availableWidth, cliffs: key.cliffs)
+            }
+        }
+    }
+}
 
 extension Localizer {
     var pilaDaily: String {
@@ -528,14 +590,12 @@ extension Localizer {
     }
 }
 
-struct PilaDailyPlot<Plot: PilaUsageCalendar, References: View, Bars: View>: View {
+struct PilaDailyPlot<Plot: PilaUsageCalendar>: View {
     let snapshot: PilaUsageRenderSnapshot
     let focus: PilaUsageFocus
     let series: PilaDailySeries
     let layout: Plot
     let focusedLayouts: [String: Plot]
-    @ViewBuilder let references: References
-    @ViewBuilder let bars: (Plot?) -> Bars
     // Retain without subscribing. Only the header and highlight leaves observe.
     @State private var hoverChannel = PilaChartHoverChannel<String>()
     @Environment(\.agyTheme) private var theme
@@ -545,13 +605,14 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, References: View, Bars: View>: Vie
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
     var body: some View {
+        let digest = layout.historyDigest
         let topInset = series.isCost ? ApertureAxis.topInset : 0
         let scoped = layout.slots.filter { series.activeKeys.contains($0.dayKey) && $0.state != .future }
         let pinned = layout.slots.first { $0.dayOfMonth == snapshot.drillDownPhase.activeDay && $0.state != .future }
         VStack(spacing: 6) {
             PilaModelFocusObserver(focus) { target in
                 PilaApertureHeaderReadout(channel: hoverChannel, snapshot: snapshot, series: series,
-                    layout: target.flatMap { focusedLayouts[$0.rowId] } ?? layout, target: target)
+                    layout: target.flatMap { focusedLayouts[$0.rowId] } ?? layout, target: target, pinned: pinned)
             }
             .frame(height: 14)
             GeometryReader { proxy in
@@ -563,12 +624,15 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, References: View, Bars: View>: Vie
                             .frame(width: (last.hitMaxX - first.hitMinX) * scale, height: 63 + topInset)
                             .offset(x: first.hitMinX * scale)
                     }
-                    references
-                    PilaModelFocusObserver(focus) { target in
-                        let focused = target.flatMap { focusedLayouts[$0.rowId] }
-                        PilaDayHighlight(channel: hoverChannel, layout: focused ?? layout, pinnedKey: pinned?.dayKey) {
-                            bars(focused)
+                    Canvas { context, _ in
+                        context.withCGContext { ctx in
+                            layout.drawMean(PilaDayInk(ctx: ctx, colors: theme.pila), scale: scale)
                         }
+                    }
+                    PilaHistoryArtwork(.references, layout: layout, digest: digest, theme: theme,
+                                       cliffs: series.cliffDayKeys).equatable()
+                    PilaModelFocusObserver(focus) { target in
+                        layers(target: target, digest: digest, pinnedKey: pinned?.dayKey)
                     }
                     if layout.maxValue == 0 {
                         let hasData = layout.slots.contains { $0.state == .zero }
@@ -600,6 +664,23 @@ struct PilaDailyPlot<Plot: PilaUsageCalendar, References: View, Bars: View>: Vie
         }
     }
 
+    private func layers(target: ModelFocusTarget?, digest: UInt64, pinnedKey: String?) -> some View {
+        let focused = target.flatMap { focusedLayouts[$0.rowId] }
+        let plot = focused ?? layout
+        let history = focused?.historyDigest ?? digest
+        let sample = PilaEndpointSample(snapshot: snapshot, record: series.days[snapshot.todayKey],
+                                        layout: plot, history: history, target: target)
+        return PilaDayHighlight(channel: hoverChannel, layout: plot, pinnedKey: pinnedKey, sample: sample) {
+            PilaHistoryArtwork(.bars, layout: layout, digest: digest, theme: theme).equatable()
+                .opacity(series.isCost || focused == nil ? 1 : 0.25)
+                .overlay {
+                    if let focused {
+                        PilaHistoryArtwork(.focus, layout: focused, digest: history, theme: theme).equatable()
+                    }
+                }
+        }
+    }
+
     private func select(_ slot: Plot.Day) {
         guard visible, !staticRender, snapshot.canToggleDay, slot.state == .value,
               let toggle = focus.router.actions.onToggleDay else { return }
@@ -626,8 +707,8 @@ private extension PilaDailySeries {
         } else if let sources = sourceLabels[key], !sources.isEmpty {
             parts.append(sources)
         }
-        if cliffDayKeys.contains(key), let day = days[key] {
-            parts.append(String(format: loc("pilaCliffTagFormat"), day.cacheCliffs))
+        if exact, let cliff = cliffDetail(key, target: target, loc: loc) {
+            parts.append(cliff)
         }
         return parts.joined(separator: " · ")
     }
@@ -639,6 +720,7 @@ private struct PilaApertureHeaderReadout<Plot: PilaUsageCalendar>: View {
     let series: PilaDailySeries
     let layout: Plot
     let target: ModelFocusTarget?
+    let pinned: Plot.Day?
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var staticRender
@@ -655,26 +737,34 @@ private struct PilaApertureHeaderReadout<Plot: PilaUsageCalendar>: View {
     }
 
     var body: some View {
-        let slot = visible && !staticRender ? channel.target.flatMap(layout.slot(dayKey:)) : nil
-        let actionable = snapshot.canToggleDay && slot?.state == .value
+        let hovered = visible && !staticRender ? channel.target.flatMap(layout.slot(dayKey:)) : nil
+        let pinnedSlot = !series.isCost && (visible || staticRender) ? pinned.flatMap { layout.slot(dayKey: $0.dayKey) } : nil
+        let actionable = snapshot.canToggleDay && hovered?.state == .value
         HStack(spacing: 5) {
             monoText(loc.pilaDaily, 8.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.6)
                 .fixedSize()
             if snapshot.activeScope != .month { PilaOvalBadge(text: loc.pilaPeriod(snapshot.activeScope)).fixedSize() }
-            if slot == nil {
-                if let target { PilaOvalBadge(text: target.shortCode).fixedSize() }
+            if hovered == nil {
+                if pinnedSlot == nil, let target { PilaOvalBadge(text: target.shortCode).fixedSize() }
                 if let pin = snapshot.drillDownPhase.activeDay {
                     monoText(String(format: "◆ %02d", pin), 8.5, color: theme.pila.inkSecondary)
                 }
             }
             Spacer(minLength: 0)
-            monoText(slot.map { series.detail($0, target: target, loc: loc) } ?? summary, 8.5,
-                     weight: .medium, color: theme.pila.inkSecondary, tabular: true)
+            readout(hovered ?? pinnedSlot)
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .help(loc("pilaMonthAvgActiveNote"))
         }
         .onChange(of: actionable) { point($0) }
         .onDisappear { if !staticRender { point(false) } }
+    }
+
+    private func readout(_ slot: Plot.Day?) -> Text {
+        let text = slot.map { series.detail($0, target: target, loc: loc) } ?? summary
+        let base = monoText(text, 8.5, weight: .medium, color: theme.pila.inkSecondary, tabular: true)
+        guard let slot, let cliff = series.cliffDetail(slot.dayKey, target: target, loc: loc) else { return base }
+        let alert = monoText(" · " + cliff, 8.5, weight: .semibold, color: theme.pila.signalTextRed, tabular: true)
+        return Text("\(base)\(alert)")
     }
 
     private func point(_ active: Bool) {
@@ -688,6 +778,7 @@ private struct PilaDayHighlight<Plot: PilaUsageCalendar, Bars: View>: View {
     @ObservedObject var channel: PilaChartHoverChannel<String>
     let layout: Plot
     let pinnedKey: String?
+    let sample: PilaEndpointSample?
     @ViewBuilder let bars: Bars
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var staticRender
@@ -697,17 +788,91 @@ private struct PilaDayHighlight<Plot: PilaUsageCalendar, Bars: View>: View {
         let hovered = visible && !staticRender ? channel.target : nil
         let key = hovered ?? (visible || staticRender ? pinnedKey : nil)
         let activeSlot = key.flatMap(layout.slot(dayKey:))
+        let dim = theme.isDark ? 0.35 : 0.36
         bars
-            .opacity(activeSlot == nil ? 1 : (theme.isDark ? 0.35 : 0.36))
+            .opacity(activeSlot == nil ? 1 : dim)
             .overlay {
-                if let activeSlot {
+                if let sample, let today = layout.slot(dayKey: sample.key.todayKey) {
+                    PilaTodayEndpoint(layout: layout, today: today, sample: sample, highlighted: activeSlot?.isToday == true)
+                        .opacity(activeSlot?.isToday == false ? dim : 1)
+                }
+                if let activeSlot, !activeSlot.isToday {
                     Canvas { context, size in
-                        layout.drawActive(activeSlot, in: &context, scale: size.width / layout.availableWidth,
-                                          colors: theme.pila)
+                        layout.drawDay(activeSlot, in: &context, scale: size.width / layout.availableWidth,
+                                       colors: theme.pila, highlighted: true, fractions: nil)
                     }
                 }
             }
             .allowsHitTesting(false)
+    }
+}
+
+private struct PilaEndpointSample: Equatable {
+    let key: PilaTodayEndpointTransitionKey
+    let history: UInt64
+    let target: ModelFocusTarget?
+    let value: Double
+    let focusedValue: Double
+
+    init?(snapshot: PilaUsageRenderSnapshot, record: DailyUsage?, layout: some PilaUsageCalendar,
+          history: UInt64, target: ModelFocusTarget?) {
+        guard let day = layout.slot(dayKey: snapshot.todayKey), day.isToday else { return nil }
+        let raw = record.map { snapshot.metric == .cost ? $0.cost : Double($0.totalTokens) }
+        let complete = snapshot.sourceBreakdown?.isComplete == true && raw == day.value
+            && (day.state == .zero || day.state == .value)
+        key = PilaTodayEndpointTransitionKey(inspectionKey: snapshot.inspectionKey, todayKey: day.dayKey,
+                                            scalePeak: layout.maxValue, isValidCompleteSnapshot: complete)
+        self.history = history
+        self.target = target
+        value = day.value
+        focusedValue = day.focusedValue
+    }
+
+    func canAnimate(from previous: Self?) -> Bool {
+        guard let previous, previous.history == history, previous.target == target,
+              previous.focusedValue <= focusedValue else { return false }
+        return PilaTodayEndpointTransitionKey.shouldAnimateTodayEndpoint(
+            previous: previous.key, current: key, previousValue: previous.value, currentValue: value)
+    }
+}
+
+private struct PilaTodayEndpoint<Plot: PilaUsageCalendar>: View {
+    let layout: Plot
+    let today: Plot.Day
+    let sample: PilaEndpointSample
+    let highlighted: Bool
+    @State private var previous: PilaEndpointSample?
+    @Environment(\.agyTheme) private var theme
+    var gate = PilaMotionGate()
+
+    var body: some View {
+        let peak = sample.key.scalePeak
+        let fractions = AnimatablePair(peak > 0 ? sample.value / peak : 0, peak > 0 ? sample.focusedValue / peak : 0)
+        let motion = gate.allows(true)
+        let animate = motion && sample.canAnimate(from: previous)
+        PilaEndpointCanvas(layout: layout, today: today, colors: theme.pila, highlighted: highlighted,
+                           animatableData: fractions)
+            .animation(animate ? PilaMotion.dataSettle : nil, value: sample)
+            // Discard an in-flight presentation when the panel hides or motion is disabled.
+            .id(motion)
+            .transaction { $0.animation = nil }
+            .onAppear { previous = sample }
+            .onChange(of: sample) { previous = $0 }
+    }
+}
+
+private struct PilaEndpointCanvas<Plot: PilaUsageCalendar>: View, Animatable {
+    let layout: Plot
+    let today: Plot.Day
+    let colors: PilaSurfaceTokens
+    let highlighted: Bool
+    var animatableData: AnimatablePair<Double, Double>
+
+    var body: some View {
+        Canvas { context, size in
+            layout.drawDay(today, in: &context, scale: size.width / layout.availableWidth,
+                           colors: colors, highlighted: highlighted, fractions: animatableData)
+        }
     }
 }
 
@@ -795,21 +960,13 @@ struct PilaDayInk {
 private struct PilaAperture: View {
     let snapshot: PilaUsageRenderSnapshot
     let focus: PilaUsageFocus
-    @Environment(\.agyTheme) private var theme
 
     var body: some View {
         let series = PilaDailySeries(snapshot)
         let layout = PilaBilateralApertureLayout.build(slots: series.slots, availableWidth: 368)
         let focusedLayouts = series.focusedPlots(focus.targets, focusing: layout.focusing)
-        PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts) {
-            PilaApertureArtwork(layout: layout, theme: theme, layer: .references).equatable()
-        } bars: { focused in
-            PilaApertureArtwork(layout: layout, theme: theme, layer: .bars).equatable()
-                .overlay {
-                    if let focused { PilaInnerShutters(layout: focused) }
-                }
-        }
-        .id(snapshot.inspectionKey)
+        PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: layout, focusedLayouts: focusedLayouts)
+            .id(snapshot.inspectionKey)
     }
 }
 
@@ -819,50 +976,35 @@ private enum ApertureAxis {
     static let maxHalf = 28.0
 }
 
-private struct PilaApertureArtwork: View, Equatable {
-    enum Layer: Hashable { case references, bars }
-
-    let layout: PilaBilateralApertureLayout
-    let theme: AGYTheme
-    let layer: Layer
-
-    private struct Key: Hashable {
-        let layer: Layer
-        let digest: UInt64
-        let theme: AGYTheme.CacheKey
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layer == rhs.layer && lhs.layout.geometryDigest == rhs.layout.geometryDigest && lhs.theme.cacheKey == rhs.theme.cacheKey
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            CachedCGTelemetryArtwork(key: Key(layer: layer, digest: layout.geometryDigest, theme: theme.cacheKey),
-                                     width: proxy.size.width, height: proxy.size.height, draw: draw)
-        }
-    }
-
-    private func draw(_ ctx: CGContext, size: CGSize) {
-        let midY = ApertureAxis.midY, maxHalf = ApertureAxis.maxHalf
-        let scale = size.width / layout.availableWidth
-        let colors = theme.pila
-        let pen = PilaDayInk(ctx: ctx, colors: colors)
-        if layer == .bars {
-            let ink = PilaApertureInk(pen: pen)
-            for slot in layout.slots {
-                ink.draw(slot, layout: layout, scale: scale, highlighted: false)
-            }
-            return
-        }
-        let end = layout.activeSpanMaxX * scale
-        pen.line(y: midY, end: end, mean: false)
-        if let avg = layout.averageBounds(midY: midY, maxHalfHeight: maxHalf) {
+extension PilaBilateralApertureLayout: PilaUsageCalendar {
+    func drawMean(_ pen: PilaDayInk, scale: Double) {
+        let end = activeSpanMaxX * scale
+        if let avg = averageBounds(midY: ApertureAxis.midY, maxHalfHeight: ApertureAxis.maxHalf) {
             pen.line(y: avg.upperY, end: end, mean: true)
             pen.line(y: avg.lowerY, end: end, mean: true)
         }
-        pen.labels(layout.keyLabelIndices.map { layout.slots[$0] }, scale: scale,
-                   todayY: 61 + ApertureAxis.topInset, labelY: 70 + ApertureAxis.topInset)
+    }
+
+    func drawHistory(_ layer: PilaHistoryLayer, pen: PilaDayInk, scale: Double, cliffs: Set<String>) {
+        switch layer {
+        case .references:
+            pen.line(y: ApertureAxis.midY, end: activeSpanMaxX * scale, mean: false)
+            pen.labels(keyLabelIndices.map { slots[$0] }, scale: scale,
+                       todayY: 61 + ApertureAxis.topInset, labelY: 70 + ApertureAxis.topInset)
+        case .bars:
+            let ink = PilaApertureInk(pen: pen)
+            for slot in slots where !slot.isToday {
+                ink.draw(slot, layout: self, scale: scale, highlighted: false)
+            }
+        case .focus:
+            var marks = Path()
+            for slot in slots where !slot.isToday && slot.focusedValue > 0 {
+                addInnerShutters(for: slot, scale: scale, to: &marks)
+            }
+            pen.ctx.setFillColor(pen.ink(pen.colors.apertureFocusBlade))
+            pen.ctx.addPath(marks.cgPath)
+            pen.ctx.fillPath()
+        }
     }
 }
 
@@ -922,9 +1064,16 @@ private struct PilaApertureInk {
 }
 
 extension PilaBilateralApertureLayout {
-    func drawActive(_ slot: PilaBilateralApertureSlot, in context: inout GraphicsContext, scale: Double,
-                    colors: PilaSurfaceTokens) {
-        if slot.state == .zero || slot.state == .missing {
+    func drawDay(_ day: PilaBilateralApertureSlot, in context: inout GraphicsContext, scale: Double,
+                 colors: PilaSurfaceTokens, highlighted: Bool, fractions: AnimatablePair<Double, Double>?) {
+        // Feed both interpolated fractions back through the core shutter geometry.
+        let slot = fractions.map { pair in
+            PilaBilateralApertureSlot(index: day.index, dayKey: day.dayKey, dayOfMonth: day.dayOfMonth,
+                centerX: day.centerX, hitMinX: day.hitMinX, hitMaxX: day.hitMaxX, channelWidth: day.channelWidth,
+                state: day.state, value: day.value, openingFraction: pair.first,
+                focusedValue: day.focusedValue, focusedOpeningFraction: pair.second, isPeak: day.isPeak, isToday: day.isToday)
+        } ?? day
+        if highlighted && (slot.state == .zero || slot.state == .missing) {
             let width = slot.channelWidth * scale
             let rect = CGRect(x: slot.centerX * scale - width / 2, y: ApertureAxis.midY - ApertureAxis.maxHalf,
                               width: width, height: 2 * ApertureAxis.maxHalf)
@@ -932,7 +1081,7 @@ extension PilaBilateralApertureLayout {
         }
         context.withCGContext { ctx in
             let ink = PilaApertureInk(pen: PilaDayInk(ctx: ctx, colors: colors))
-            ink.draw(slot, layout: self, scale: scale, highlighted: true)
+            ink.draw(slot, layout: self, scale: scale, highlighted: highlighted)
         }
         if slot.focusedValue > 0 {
             var marks = Path()
@@ -947,22 +1096,6 @@ extension PilaBilateralApertureLayout {
         for y in [blades.top, blades.bottom] {
             let rect = CGRect(x: slot.centerX * scale - width / 2, y: y, width: width, height: blades.thickness)
             marks.addRoundedRect(in: rect, cornerSize: CGSize(width: 0.45, height: 0.45))
-        }
-    }
-}
-
-private struct PilaInnerShutters: View {
-    let layout: PilaBilateralApertureLayout
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        Canvas { context, size in
-            let scale = size.width / layout.availableWidth
-            var marks = Path()
-            for slot in layout.slots where slot.focusedValue > 0 {
-                layout.addInnerShutters(for: slot, scale: scale, to: &marks)
-            }
-            context.fill(marks, with: .color(theme.pila.apertureFocusBlade))
         }
     }
 }
