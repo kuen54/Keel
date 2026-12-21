@@ -187,6 +187,126 @@ struct PilaV12LiveTelemetryTests {
         #expect(scan(264).itemByKey[job]?.waitOrigin == .init(startedAt: base + 260, evidence: .observed))
     }
 
+    @Test func matchedWaitStaysVisibleFromParentThroughBothToChild() throws {
+        let enabled: Set<AgentSource> = [.antigravity, .codex]
+        let child = session(.waiting, key: worker)
+        let nested = resolve([session(.busy), child], state: .running)
+        let manifest = DelegationManifestRecord(jobId: job.jobId, parentConversationId: root.rawId,
+            childThreadId: worker.rawId, childPid: 2, round: 2, state: .running)
+        // The parent may disappear while the manifest stays, or the child
+        // may be observed with no manifest. Both are now ordinary root rows.
+        for manifests in [[], [manifest]] {
+            var tracker = LiveWaitTracker()
+            var scope = LiveSourceVisibility(active: [.antigravity])
+            func scan(_ rows: DelegationResolution, _ second: Double) -> DelegationResolution {
+                tracker.update(rows, orderedSessions: rows.sessions, steps: [:], now: base + second,
+                               sourceAuthEpoch: 1, enabledSources: enabled, visibility: scope)
+            }
+            for second in stride(from: 0, to: 240, by: 6) { _ = scan(nested, Double(second)) }
+            let before = scan(nested, 240)
+            let age = try #require(before.itemByKey[job]?.waitOrigin)
+            #expect(age.startedAt == base)
+            #expect(age.minutes == 4)
+            scope.select(enabled, at: base + 241)
+            #expect(preview(before, sources: scope.active, visibility: scope)?.status == "R2 · CONFIRM · ≥4m")
+            scope.select([.codex], at: base + 247)
+            let rebuilt = SessionLogic.pruneForDisabledSources(resolution: before, rawObservedSessions: [child],
+                manifests: manifests, alivePids: [2], allowedSources: enabled, now: base + 247)
+            #expect((rebuilt.orphanBySessionKey[worker] != nil) == !manifests.isEmpty)
+            #expect(rebuilt.sessions.first?.waitOrigin == age)
+            #expect(preview(rebuilt, sources: scope.active, visibility: scope)?.status == "CONFIRM · ≥4m")
+            let standalone = resolve([child], state: manifests.isEmpty ? nil : .running)
+            for second in [252.0, 258.0] {
+                let result = scan(standalone, second)
+                #expect(result.sessions.first?.waitOrigin == age)
+                #expect(preview(result, sources: scope.active, visibility: scope)?.status == "CONFIRM · ≥4m")
+                scope.didPublish(through: tracker.visibilityGeneration)
+                #expect(scope.origin(result.sessions.first?.waitOrigin, for: .codex) == age)
+            }
+
+            // With no parent left to display this wait, AGY alone hides it.
+            scope.select([.antigravity], at: base + 259)
+            scope.select([.codex], at: base + 260)
+            scope.didPublish(through: tracker.visibilityGeneration)
+            #expect(scope.origin(age, for: .codex) == nil)
+            #expect(scan(standalone, 264).sessions.first?.waitOrigin == .init(startedAt: base + 260, evidence: .observed))
+        }
+    }
+
+    @Test func disablingMatchedChildBetweenPollsRevokesOnlyChildEvidence() throws {
+        var tracker = LiveWaitTracker()
+        let enabled: Set<AgentSource> = [.antigravity, .codex]
+        let waiting = resolve([session(.waiting), session(.waiting, key: worker)], state: .running)
+        for second in stride(from: 0, to: 240, by: 6) {
+            _ = poll(&tracker, waiting, Double(second), sources: enabled)
+        }
+        let before = poll(&tracker, waiting, 240, sources: enabled)
+        let item = try #require(before.itemByKey[job])
+        #expect(item.kind == .matchedLive)
+        #expect(item.waitOrigin?.minutes == 4)
+        tracker.authorize([.antigravity], epoch: 2)
+        tracker.authorize(enabled, epoch: 3)
+        let next = poll(&tracker, waiting, 246, epoch: 3, sources: enabled)
+        #expect(next.originalParentStates[root]?.waitOrigin == before.originalParentStates[root]?.waitOrigin)
+        #expect(next.itemByKey[job]?.waitOrigin == .init(startedAt: base + 246, evidence: .observed))
+        #expect(preview(next, sources: [.codex], epoch: 3)?.status == "R2 · CONFIRM")
+    }
+
+    @Test func manifestInputLosesEvidenceWhenOnlyParentIsRevoked() {
+        var tracker = LiveWaitTracker()
+        let enabled: Set<AgentSource> = [.antigravity, .codex]
+        let waiting = resolve([session(.idle)], state: .needParentInput)
+        for second in stride(from: 0, to: 240, by: 6) {
+            _ = poll(&tracker, waiting, Double(second), sources: enabled)
+        }
+        let before = poll(&tracker, waiting, 240, sources: enabled)
+        #expect(before.itemByKey[job]?.waitOrigin?.minutes == 4)
+        tracker.authorize([.codex], epoch: 2)
+        tracker.authorize(enabled, epoch: 3)
+        let next = poll(&tracker, waiting, 246, epoch: 3, sources: enabled)
+        #expect(next.itemByKey[job]?.waitOrigin == .init(startedAt: base + 246, evidence: .observed))
+    }
+
+    @Test func hiddenStandaloneWaitStartsWhenParentFirstDisplaysIt() {
+        var tracker = LiveWaitTracker()
+        let scope = LiveSourceVisibility(active: [.antigravity])
+        let child = session(.waiting, key: worker)
+        let standalone = resolve([child])
+        for second in stride(from: 0, through: 60, by: 6) {
+            let hidden = tracker.update(standalone, orderedSessions: standalone.sessions, steps: [:],
+                now: base + Double(second), sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+            #expect(hidden.sessions.first?.waitOrigin == nil)
+        }
+        let nested = resolve([session(.busy), child], state: .running)
+        let visible = tracker.update(nested, orderedSessions: nested.sessions, steps: [:],
+            now: base + 66, sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+        #expect(visible.itemByKey[job]?.waitOrigin == .init(startedAt: base + 66, evidence: .observed))
+    }
+
+    @Test func midScanReentryPreservesSelectionTimeAcrossPresentationChange() {
+        var tracker = LiveWaitTracker()
+        var scope = LiveSourceVisibility(active: [.antigravity])
+        let child = session(.waiting, key: worker)
+        let nested = resolve([session(.busy), child], state: .running)
+        let standalone = resolve([child])
+        func scan(_ rows: DelegationResolution, completedAt second: Double) -> DelegationResolution {
+            scope.reanchor(at: base + second)
+            return tracker.update(rows, orderedSessions: rows.sessions, steps: [:], now: base + second,
+                                  sourceAuthEpoch: 1, enabledSources: all, visibility: scope)
+        }
+        for second in stride(from: 0, through: 60, by: 6) { _ = scan(nested, completedAt: Double(second)) }
+        // The next scan starts at 66. Both presentations disappear and
+        // the wait returns under AGY before the scan completes at 68.
+        scope.select([.claudeCode], at: base + 66.25)
+        scope.select([.antigravity], at: base + 66.5)
+        scope.select([.codex], at: base + 67)
+        let result = scan(standalone, completedAt: 68)
+        #expect(result.sessions.first?.waitOrigin == .init(startedAt: base + 66.5, evidence: .observed))
+        for second in stride(from: 74, through: 122, by: 6) { _ = scan(standalone, completedAt: Double(second)) }
+        #expect(scan(standalone, completedAt: 126).sessions.first?.waitOrigin?.minutes == 0)
+        #expect(scan(standalone, completedAt: 126.5).sessions.first?.waitOrigin?.minutes == 1)
+    }
+
     @Test func matchedCodexWaitSurvivesManifestAuthorizationSwitch() throws {
         var tracker = LiveWaitTracker()
         let child = session(.waiting, key: worker)

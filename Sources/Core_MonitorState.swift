@@ -867,12 +867,20 @@ enum LiveWaitStep: Equatable, Sendable {
 }
 
 extension DelegationItem {
-    var waitSources: Set<AgentSource> {
+    var visibilitySources: Set<AgentSource> {
         [childSource, parentSessionKey?.source ?? childSource]
     }
 }
 
-/// Track each root and parent/child union, including off/on between polls.
+/// The last poll that validated this wait. A presentation change can
+/// bridge its old and new sources only until the next observation.
+struct LiveWaitVisibility: Hashable, Sendable {
+    let sources: Set<AgentSource>
+    let generation: UInt64
+}
+
+/// Keep just the latest disjoint-to-visible transition for each possible
+/// root or parent/child pair. This bounds the history even between polls.
 struct LiveSourceVisibility: Equatable, Sendable {
     private struct Entry: Equatable, Sendable {
         let generation: UInt64
@@ -910,11 +918,16 @@ struct LiveSourceVisibility: Equatable, Sendable {
         }
     }
 
-    func enteredAt(_ sources: Set<AgentSource>) -> TimeInterval? { entries[sources]?.time }
+    func reentry(for sources: Set<AgentSource>, since poll: LiveWaitVisibility) -> TimeInterval? {
+        let presentations = poll.sources.union(sources)
+        guard let entry = entries[presentations], entry.generation > poll.generation else { return nil }
+        return entry.time
+    }
 
-    func reentered(_ sources: Set<AgentSource>, since previous: Self?) -> Bool {
-        guard let entry = entries[sources] else { return false }
-        return previous?.entries[sources] != entry
+    /// Views reading a bare session age should only clip it for selections
+    /// made after its scan. Keep switches that raced with main-thread delivery.
+    mutating func didPublish(through generation: UInt64) {
+        entries = entries.filter { $0.value.generation > generation }
     }
 
     func authorized(by enabled: Set<AgentSource>) -> Self {
@@ -923,14 +936,20 @@ struct LiveSourceVisibility: Equatable, Sendable {
         return result
     }
 
-    func source(for item: DelegationItem) -> Set<AgentSource> { item.waitSources }
+    func source(for item: DelegationItem) -> Set<AgentSource> { item.visibilitySources }
 
     func origin(_ origin: EvidencedWaitOrigin?, for source: AgentSource) -> EvidencedWaitOrigin? {
         self.origin(origin, for: [source])
     }
 
-    func origin(_ origin: EvidencedWaitOrigin?, for sources: Set<AgentSource>) -> EvidencedWaitOrigin? {
+    func origin(_ wait: LiveWaitObservation?, for sources: Set<AgentSource>) -> EvidencedWaitOrigin? {
+        origin(wait?.origin, for: sources, since: wait?.visibility)
+    }
+
+    func origin(_ origin: EvidencedWaitOrigin?, for sources: Set<AgentSource>,
+                since poll: LiveWaitVisibility? = nil) -> EvidencedWaitOrigin? {
         guard !active.isDisjoint(with: sources), let origin else { return nil }
+        if let poll { return reentry(for: sources, since: poll) == nil ? origin : nil }
         if let entry = entries[sources], origin.startedAt < entry.time { return nil }
         return origin
     }
@@ -949,7 +968,8 @@ struct LiveWaitTracker: Equatable, Sendable {
     /// parent's manifest is unavailable. Never bridge synthetic child rows.
     struct Gate: Equatable, Sendable {
         let identity: Identity
-        let sources: Set<AgentSource>
+        let evidenceSource: AgentSource
+        let visibilitySources: Set<AgentSource>
         let step: LiveWaitStep?
         let tool: String?
         let reason: SessionWaitReason?
@@ -970,7 +990,8 @@ struct LiveWaitTracker: Equatable, Sendable {
              step: LiveWaitStep? = nil) {
             identity = .session(session.sessionKey, pid: session.pid, job: session.delegationJobId,
                                 round: session.delegationRound)
-            sources = [session.source]
+            evidenceSource = session.source
+            visibilitySources = [session.source]
             self.step = step
             tool = direct?.waitingToolName ?? own.waitingToolName
             reason = direct == nil ? own.waitReason : nil
@@ -992,7 +1013,9 @@ struct LiveWaitTracker: Equatable, Sendable {
                 identity = .delegation(item.key, parent: item.parentSessionKey)
                 waitingFor = nil
             }
-            sources = item.waitSources
+            evidenceSource = !parentRequest && item.kind == .matchedLive
+                ? item.childSource : (item.parentSessionKey?.source ?? item.childSource)
+            visibilitySources = item.visibilitySources
             self.step = parentRequest ? nil : step
             tool = item.waitingToolName
             reason = item.waitReason
@@ -1004,7 +1027,8 @@ struct LiveWaitTracker: Equatable, Sendable {
         }
 
         func continues(_ old: Gate) -> Bool {
-            guard identity == old.identity, status == old.status, step == old.step, tool == old.tool,
+            guard identity == old.identity, evidenceSource == old.evidenceSource,
+                  status == old.status, step == old.step, tool == old.tool,
                   reason == old.reason, waitingFor == old.waitingFor,
                   parentRequest == old.parentRequest else { return false }
             // Plain and matched presentations share the verified session gate.
@@ -1015,30 +1039,34 @@ struct LiveWaitTracker: Equatable, Sendable {
     }
 
     private enum Phase: Equatable, Sendable {
-        case running(Set<AgentSource>)
-        case waiting(Gate, EvidencedWaitOrigin)
+        case running(Gate)
+        // A hidden gate can establish a later re-entry time, but has no
+        // visible origin to carry into a newly discovered presentation.
+        case waiting(Gate, EvidencedWaitOrigin?)
 
-        var sources: Set<AgentSource> {
+        var gate: Gate {
             switch self {
-            case .running(let sources): sources
-            case .waiting(let gate, _): gate.sources
+            case .running(let gate), .waiting(let gate, _): gate
             }
         }
+
+        var evidenceSource: AgentSource { gate.evidenceSource }
     }
 
     private var lastVisibility: LiveSourceVisibility?
+    var visibilityGeneration: UInt64 { lastVisibility?.generation ?? 0 }
     private var previous: [Identity: Phase] = [:]
     private var lastPoll: TimeInterval?
     private var epoch: UInt64?
-    private var sources: Set<AgentSource> = []
+    private var authorizedSources: Set<AgentSource> = []
 
     mutating func authorize(_ enabled: Set<AgentSource>, epoch nextEpoch: UInt64) {
-        if sources == enabled && epoch != nextEpoch {
+        if authorizedSources == enabled && epoch != nextEpoch {
             previous.removeAll()
-        } else if sources != enabled {
-            previous = previous.filter { !enabled.isDisjoint(with: $0.value.sources) }
+        } else if authorizedSources != enabled {
+            previous = previous.filter { enabled.contains($0.value.evidenceSource) }
         }
-        sources = enabled
+        authorizedSources = enabled
         epoch = nextEpoch
     }
 
@@ -1053,39 +1081,50 @@ struct LiveWaitTracker: Equatable, Sendable {
         let gap = lastPoll.map { now - $0 } ?? .infinity
         if !(0...Self.maxGap).contains(gap) { previous.removeAll() }
         authorize(enabledSources, epoch: sourceAuthEpoch)
-        lastPoll = now
         var visible = visibility?.authorized(by: enabledSources) ?? LiveSourceVisibility(active: enabledSources)
         visible.reanchor(at: now, previous: lastVisibility)
         var next: [Identity: Phase] = [:]
 
         let result = resolution.annotatingWaits(ordered: orderedSessions, steps: steps, ownStates: ownStates) { gate in
-            guard now.isFinite, !enabledSources.isDisjoint(with: gate.sources) else { return nil }
+            guard now.isFinite, enabledSources.contains(gate.evidenceSource) else { return nil }
+            let isVisible = !visible.active.isDisjoint(with: gate.visibilitySources)
             guard gate.status == .waiting else {
-                if gate.status == .busy && !visible.active.isDisjoint(with: gate.sources) {
-                    next[gate.runningIdentity] = .running(gate.sources)
+                if gate.status == .busy && isVisible {
+                    next[gate.runningIdentity] = .running(gate)
                 }
                 return nil
             }
-            let reentered = visible.reentered(gate.sources, since: lastVisibility)
+            guard isVisible else {
+                next[gate.identity] = .waiting(gate, nil)
+                return nil
+            }
+            let prior = previous[gate.identity] ?? previous[gate.runningIdentity]
+            let reentry = prior.flatMap { phase in
+                visible.reentry(for: gate.visibilitySources, since: LiveWaitVisibility(
+                    sources: phase.gate.visibilitySources, generation: visibilityGeneration
+                ))
+            }
             let origin: EvidencedWaitOrigin
-            switch previous[gate.identity] ?? previous[gate.runningIdentity] {
-            case .running where !reentered:
+            switch prior {
+            case .running where reentry == nil:
                 origin = .init(startedAt: now, evidence: .transition)
             case .waiting(let oldGate, let start) where gate.continues(oldGate):
-                var continuous = start
-                if let entry = visible.enteredAt(gate.sources),
-                   entry > start.startedAt || (reentered && entry == start.startedAt) {
-                    continuous = .init(startedAt: entry, evidence: .observed)
+                if let reentry {
+                    // A selection observed after the last poll cannot start
+                    // before it, even if the wall clock changed mid-scan.
+                    origin = .init(startedAt: max(lastPoll ?? now, reentry), evidence: .observed)
+                } else {
+                    origin = start?.measured(at: now) ?? .init(startedAt: now, evidence: .observed)
                 }
-                guard let measured = continuous.measured(at: now) else { return nil }
-                origin = measured
             default:
                 origin = .init(startedAt: now, evidence: .observed)
             }
             next[gate.identity] = .waiting(gate, origin)
-            return visible.origin(origin, for: gate.sources)
+            let checkpoint = LiveWaitVisibility(sources: gate.visibilitySources, generation: visible.generation)
+            return LiveWaitObservation(origin: origin, visibility: checkpoint)
         }
 
+        lastPoll = now
         lastVisibility = visible
         previous = next
         return result

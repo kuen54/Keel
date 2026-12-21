@@ -82,6 +82,10 @@ final class LiveVisibilityMonitor {
             return visibility.authorized(by: enabled)
         }
     }
+
+    func didPublish(through generation: UInt64) {
+        lock.withLock { visibility.didPublish(through: generation) }
+    }
 }
 
 /// Live Antigravity session monitor across CLI (`agy`), Desktop, and IDE.
@@ -429,7 +433,12 @@ final class SessionMonitor {
         }
         if scan != lastScan {
             lastScan = scan
-            DispatchQueue.main.async { [weak self] in if self?.canPublishOnMain(generation: gen, authEpoch: authSnap.epoch) == true { self?.onChange(scan) } }
+            let visibilityGeneration = waitTracker.visibilityGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canPublishOnMain(generation: gen, authEpoch: authSnap.epoch) else { return }
+                self.waitVisibility.didPublish(through: visibilityGeneration)
+                self.onChange(scan)
+            }
         }
         dispatchLifecycle(.scanCompleted(liveCount: scan.sessions.count, anyBusy: scan.sessions.contains { $0.status == .busy } || scan.liveTPS.isWorking))
         dispatchLifecycle(.reconcileWatchedDirs(existingWatchCandidateDirs()))
@@ -833,10 +842,13 @@ final class SessionMonitor {
             if $0.source != $1.source { return $0.source.rawValue < $1.source.rawValue }
             return $0.sessionId < $1.sessionId
         }
+        // A selection may have changed during the scan. Use the same completion
+        // time for both reanchoring and measuring the wait.
+        let waitTime = Date().timeIntervalSince1970
         let orderedResolution = waitTracker.update(
-            rawResolution, orderedSessions: sortedSessions, steps: waitSteps, now: now,
+            rawResolution, orderedSessions: sortedSessions, steps: waitSteps, now: waitTime,
             sourceAuthEpoch: authSnapshot.epoch, enabledSources: authSnapshot.enabledSources,
-            visibility: waitVisibility.snapshot(enabled: authSnapshot.enabledSources, at: now), ownStates: ownStates
+            visibility: waitVisibility.snapshot(enabled: authSnapshot.enabledSources, at: waitTime), ownStates: ownStates
         )
         let ordered = orderedResolution.sessions
         // R3 P0-2: Only gather interactive OS/TTY targets for real observed pre-reconciliation sessions

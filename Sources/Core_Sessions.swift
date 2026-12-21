@@ -137,8 +137,16 @@ public enum DelegationActionCapability: Equatable, Hashable, Sendable {
     }
 }
 
+/// Keep the visibility checkpoint with the frozen age across projection
+/// rebuilds. Only the age itself belongs to the Codable session record.
+struct LiveWaitObservation: Hashable, Sendable {
+    let origin: EvidencedWaitOrigin
+    let visibility: LiveWaitVisibility?
+}
+
 public struct OriginalParentState: Equatable, Sendable {
-    var waitOrigin: EvidencedWaitOrigin?
+    var wait: LiveWaitObservation?
+    var waitOrigin: EvidencedWaitOrigin? { wait?.origin }
     public let status: SessionStatus
     public let liveActivity: String?
     public let waitingFor: String?
@@ -179,7 +187,7 @@ public struct OriginalParentState: Equatable, Sendable {
             faultReason: session.faultReason,
             isStalled: session.isStalled
         )
-        waitOrigin = session.waitOrigin
+        wait = session.waitOrigin.map { LiveWaitObservation(origin: $0, visibility: nil) }
     }
 }
 
@@ -284,7 +292,8 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
 }
 
 public struct DelegationItem: Equatable, Hashable, Sendable {
-    var waitOrigin: EvidencedWaitOrigin?
+    var wait: LiveWaitObservation?
+    var waitOrigin: EvidencedWaitOrigin? { wait?.origin }
     public let key: DelegationKey
     public let parentSessionKey: SessionKey?
     public let rootSessionKey: SessionKey?
@@ -509,15 +518,15 @@ public struct DelegationResolution: Equatable, Sendable {
     /// poll and during the immediate authorization rebuild between polls.
     func annotatingWaits(ordered: [SessionInfo], steps: [SessionKey: LiveWaitStep] = [:],
                          ownStates: [SessionKey: LiveSessionResolution] = [:],
-                         observe: (LiveWaitTracker.Gate) -> EvidencedWaitOrigin?) -> Self {
+                         observe: (LiveWaitTracker.Gate) -> LiveWaitObservation?) -> Self {
         let observed = itemByKey.isEmpty ? [:] : observedRows
         let items = itemByKey.mapValues { item in
             var row = item
             if item.childSource == item.key.childSource && item.round == item.key.round {
-                row.waitOrigin = observe(.init(item, observed: item.childSessionKey.flatMap { observed[$0] },
-                                               step: item.childSessionKey.flatMap { steps[$0] }))
+                let key = item.childSessionKey
+                row.wait = observe(.init(item, observed: key.flatMap { observed[$0] }, step: key.flatMap { steps[$0] }))
             } else {
-                row.waitOrigin = nil
+                row.wait = nil
             }
             return row
         }
@@ -531,11 +540,11 @@ public struct DelegationResolution: Equatable, Sendable {
                 rows[index].waitOrigin = items[item.key]?.waitOrigin
             } else {
                 let row = rows[index]
-                let origin = drainingChildKeys.contains(key) ? nil : observe(.init(
+                let wait = drainingChildKeys.contains(key) ? nil : observe(.init(
                     row, own: rootState(for: row), direct: ownStates[key], step: steps[key]
                 ))
-                originals[key]?.waitOrigin = origin
-                rows[index].waitOrigin = origin
+                originals[key]?.wait = wait
+                rows[index].waitOrigin = wait?.origin
             }
         }
         return Self(
@@ -3024,26 +3033,26 @@ public enum SessionLogic {
         typealias Gate = LiveWaitTracker.Gate
         let oldRows = resolution.observedRows
         return rebuilt.annotatingWaits(ordered: rebuilt.sessions) { gate in
-            guard !allowed.isDisjoint(with: gate.sources) else { return nil }
+            guard allowed.contains(gate.evidenceSource) else { return nil }
             let old: Gate
-            let origin: EvidencedWaitOrigin?
+            let wait: LiveWaitObservation?
             switch gate.identity {
             case .session(let key, _, _, _):
                 guard let previous = oldRows[key], !resolution.drainingChildKeys.contains(key) else { return nil }
                 if let item = resolution.itemByChildSessionKey[key] ?? resolution.orphanBySessionKey[key] {
                     old = Gate(item, observed: previous)
-                    origin = item.waitOrigin
+                    wait = item.wait
                 } else {
                     let state = resolution.rootState(for: previous)
                     old = Gate(previous, own: state)
-                    origin = state.waitOrigin
+                    wait = state.wait
                 }
             case .delegation(let key, _):
                 guard let item = resolution.itemByKey[key] else { return nil }
                 old = Gate(item, observed: item.childSessionKey.flatMap { oldRows[$0] })
-                origin = item.waitOrigin
+                wait = item.wait
             }
-            return gate.continues(old) ? origin : nil
+            return gate.continues(old) ? wait : nil
         }
     }
 
@@ -4288,7 +4297,7 @@ extension PilaLivePathInput {
                   item.parentSessionKey == (parent ?? projection.passthroughByKey[item.key]?.parentSessionKey),
                   let current = projection.delegationByKey[item.key], fingerprint.matches(current) else { return nil }
             let alert = PilaLiveAlert.child(item)
-            let origin = scope.origin(item.waitOrigin, for: item.waitSources)
+            let origin = scope.origin(item.wait, for: item.visibilitySources)
             let tag = alert?.label(loc, origin: origin) ?? item.pilaOrdinaryStatus(loc)
             return .init(route: alert == nil ? .activate(fingerprint) : .reveal(fingerprint, parent: parent),
                          title: delegationTitle(for: item), status: "R\(item.round) · \(tag)", urgent: alert != nil)
@@ -4300,7 +4309,8 @@ extension PilaLivePathInput {
             let alert = PilaLiveAlert.own(own) ?? group.orphanDelegation.flatMap(PilaLiveAlert.child)
             let status: String
             if let alert {
-                let origin = scope.origin(own.waitOrigin ?? group.orphanDelegation?.waitOrigin, for: group.id.source)
+                let orphan = group.orphanDelegation
+                let origin = scope.origin(orphan?.wait ?? own.wait, for: orphan?.visibilitySources ?? [group.id.source])
                 status = alert.label(loc, origin: origin)
             } else if let orphan = group.orphanDelegation {
                 status = orphan.pilaOrdinaryStatus(loc)
