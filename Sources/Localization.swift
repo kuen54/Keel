@@ -24,7 +24,17 @@ enum AppLanguage: String, CaseIterable, Codable {
 
 struct Localizer: Equatable {
     var language: AppLanguage
-    func callAsFunction(_ key: String) -> String { i18n[language]?[key] ?? i18n[.en]?[key] ?? key }
+    private static let tables = [i18n, i18nPilaUsage, i18nPilaTimePlan, i18nPilaLive, i18nPilaShell]
+
+    func callAsFunction(_ key: String) -> String {
+        for table in Self.tables {
+            if let value = table[language]?[key] { return value }
+        }
+        for table in Self.tables {
+            if let value = table[.en]?[key] { return value }
+        }
+        return key
+    }
 }
 
 let i18n: [AppLanguage: [String: String]] = [

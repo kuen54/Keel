@@ -482,7 +482,7 @@ class UsageStore: ObservableObject {
 
     private func calYear(_ d: Date? = nil) -> Int { currentCalendarIdentity(now: d).year }
     private func ymKey(_ y: Int, _ m: Int) -> String { String(format: "%04d-%02d", y, m) }
-    private func assign<T: Equatable>(_ kp: ReferenceWritableKeyPath<UsageStore, T>, _ v: T) { if self[keyPath: kp] != v { self[keyPath: kp] = v } }
+    func assign<T: Equatable>(_ kp: ReferenceWritableKeyPath<UsageStore, T>, _ v: T) { if self[keyPath: kp] != v { self[keyPath: kp] = v } }
 
     func isCurrentMonth(year: Int, month: Int, now: Date? = nil) -> Bool {
         let cal = currentCalendarIdentity(now: now)

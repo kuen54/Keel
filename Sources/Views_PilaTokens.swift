@@ -1,14 +1,5 @@
 import SwiftUI
 
-struct PilaTokensView: View {
-    let input: PilaTokensInput
-
-    var body: some View {
-        PilaUsageBridge(input: input, metric: .tokens)
-            .id(input.focusObservable.map(ObjectIdentifier.init))
-    }
-}
-
 struct PilaTokensRenderedView: View, Equatable {
     let snapshot: PilaUsageRenderSnapshot
     let router: PilaUsageRouter

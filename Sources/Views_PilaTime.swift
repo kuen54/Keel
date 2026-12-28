@@ -1,24 +1,5 @@
 import SwiftUI
 
-// MARK: - Legacy shell
-
-@MainActor private final class TimeRouterBox: ObservableObject {
-    let router: PilaTimeRouter
-
-    init(actions: PilaTimeActions) {
-        router = PilaTimeRouter(actions: actions, onSelectMonth: { _ in })
-    }
-
-    func bind(_ input: PilaTimeInput) {
-        router.actions = input.actions
-        // The old shell only knows how to navigate to a day.
-        router.onSelectMonth = { [year = input.viewingYear, actions = input.actions] month in
-            let key = AppDate.formatDayKey(year: year, month: month, day: 1)
-            actions.onSelectDay(PilaTimeSelection(dayKey: key))
-        }
-    }
-}
-
 private extension WeekTimeChartData {
     func grid(todayKey: String) -> PilaTimeWeekGridLayout {
         var days = [String: DayTimeUsage]()
@@ -26,43 +7,6 @@ private extension WeekTimeChartData {
             days[row.dayKey] = DayTimeUsage(intervals: row.intervals, totalSeconds: row.totalSeconds)
         }
         return .build(dayKeys: dayKeys, days: days, todayKey: todayKey)
-    }
-}
-
-struct PilaTimeView: View {
-    let input: PilaTimeInput
-    @StateObject private var routerBox: TimeRouterBox
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-
-    init(input: PilaTimeInput) {
-        self.input = input
-        _routerBox = StateObject(wrappedValue: TimeRouterBox(actions: input.actions))
-    }
-
-    var body: some View {
-        routerBox.bind(input)
-        // The legacy caller owns the device/filter identity. Its input only
-        // exposes the effective sources, so compare the actual data by value.
-        let context = PilaRenderContext(revision: 0, effectiveUsageSources: input.effectiveUsageSources,
-            usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
-        let year = input.viewingYear
-        let month = input.viewingMonth
-        let today = input.todayKey
-        let seconds = input.yearData?.days.mapValues(\.totalSeconds)
-        let snapshot = PilaTimeRenderSnapshot(
-            context: context, timeRange: input.timeRange, viewingYear: year, viewingMonth: month,
-            todayKey: today, timeData: input.timeData, weekChartData: input.weekChartData,
-            weekGrid: input.weekChartData?.grid(todayKey: today),
-            monthGrid: input.timeRange == .month ? input.timeData.map {
-                .build(year: year, month: month, days: $0.days, todayKey: today)
-            } : nil,
-            yearSecondsByDay: seconds,
-            yearGrid: seconds.map { .build(year: year, secondsByDay: $0, todayKey: today) },
-            selection: input.selection, canDecrementRange: input.canDecrementRange,
-            canIncrementRange: input.canIncrementRange, isLoading: input.isLoading, loadFailed: input.loadFailed
-        )
-        return PilaTimeRenderedView(snapshot: snapshot, router: routerBox.router).equatable()
     }
 }
 

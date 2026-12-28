@@ -1,0 +1,125 @@
+import Foundation
+
+public enum SlideDirection: Int, Equatable, Sendable { case forward = 1, backward = -1 }
+
+public struct TabTransitionState<ID: Hashable & Sendable>: Equatable, Sendable {
+    public private(set) var activeId: ID
+    public private(set) var direction: SlideDirection
+    public init(initial: ID, direction: SlideDirection = .forward) { (self.activeId, self.direction) = (initial, direction) }
+
+    @discardableResult
+    public mutating func transition(to next: ID, in orderedIds: [ID]) -> SlideDirection? {
+        guard next != activeId else { return nil }
+        if let oldIdx = orderedIds.firstIndex(of: activeId), let newIdx = orderedIds.firstIndex(of: next) {
+            direction = newIdx >= oldIdx ? .forward : .backward
+        } else {
+            direction = .forward
+        }
+        activeId = next
+        return direction
+    }
+}
+
+public enum PanelHeightPhase: Equatable, Sendable { case unmeasured, measured }
+
+public struct PanelHeightUpdate: Equatable, Sendable {
+    public let height: Double
+    public let animate: Bool
+    public init(height: Double, animate: Bool) { (self.height, self.animate) = (height, animate) }
+}
+
+public struct PanelHeightState<Key: Hashable & Sendable>: Equatable, Sendable {
+    public static var defaultMaxMemoryEntries: Int { 64 }
+
+    public private(set) var activeKey: Key
+    public private(set) var currentHeight: Double
+    public private(set) var phase: PanelHeightPhase = .unmeasured
+    public private(set) var memory: [Key: Double]
+    public let maxMemoryEntries: Int
+    private var memoryOrder: [Key]
+
+    public init(
+        initialKey: Key,
+        defaultHeight: Double = 460.0,
+        memory: [Key: Double] = [:],
+        maxMemoryEntries: Int = 64
+    ) {
+        let cap = max(1, maxMemoryEntries)
+        self.maxMemoryEntries = cap
+        let safeDefault = (defaultHeight.isFinite && defaultHeight > 1.0) ? defaultHeight : 460.0
+        var cleanMem = memory.filter { $0.value.isFinite && $0.value > 1.0 }
+        var order = Array(cleanMem.keys)
+        if order.count > cap {
+            var keep: [Key] = []
+            keep.reserveCapacity(cap)
+            if cleanMem[initialKey] != nil { keep.append(initialKey) }
+            for k in order where k != initialKey && keep.count < cap {
+                keep.append(k)
+            }
+            let keepSet = Set(keep)
+            cleanMem = cleanMem.filter { keepSet.contains($0.key) }
+            order = keep
+        }
+        self.activeKey = initialKey
+        self.memory = cleanMem
+        self.memoryOrder = order
+        self.currentHeight = cleanMem[initialKey] ?? safeDefault
+    }
+    public mutating func recordMeasurement(for key: Key, height: Double, allowsAnimation: Bool = true,
+                                           remember: Bool = true) -> PanelHeightUpdate? {
+        guard height.isFinite, height > 1.0 else { return nil }
+        let norm = allowsAnimation ? height : ceil(height)
+        if remember {
+            memory[key] = norm
+            touchMemoryKey(key)
+        }
+        guard key == activeKey else { return nil }
+        let wasMeasured = phase == .measured
+        phase = .measured
+        guard abs(norm - currentHeight) > 0.5 else { return nil }
+        currentHeight = norm
+        return PanelHeightUpdate(height: norm, animate: allowsAnimation && wasMeasured)
+    }
+    public mutating func switchKey(to nextKey: Key, allowsAnimation: Bool = true) -> PanelHeightUpdate? {
+        activeKey = nextKey
+        guard let remembered = memory[nextKey], remembered.isFinite, remembered > 1.0 else { return nil }
+        touchMemoryKey(nextKey)
+        let target = allowsAnimation ? remembered : ceil(remembered)
+        guard abs(target - currentHeight) > 0.5 else { return nil }
+        currentHeight = target
+        return PanelHeightUpdate(height: target, animate: allowsAnimation && phase == .measured)
+    }
+    private mutating func touchMemoryKey(_ key: Key) {
+        if let idx = memoryOrder.firstIndex(of: key) {
+            memoryOrder.remove(at: idx)
+        }
+        memoryOrder.append(key)
+        while memory.count > maxMemoryEntries, let evictIdx = memoryOrder.firstIndex(where: { $0 != activeKey && $0 != key }) ?? memoryOrder.indices.first {
+            let victim = memoryOrder.remove(at: evictIdx)
+            memory.removeValue(forKey: victim)
+        }
+    }
+}
+
+public enum PanelHeightBudget {
+    public static let notchMaxWindowHeight = 860.0
+    public static let menuBarMaxPanelHeight = 820.0
+    public static let minContentHeight = 220.0
+
+    public static func maxContentHeight(hostAvailableHeight: Double, isNotch: Bool, notchClosedHeight: Double = 0, hasUpdateBanner: Bool = false) -> Double {
+        let safeHost = (hostAvailableHeight.isFinite && hostAvailableHeight > 0) ? hostAvailableHeight : 900.0
+        let nonHeaderChrome = 94.0 + (hasUpdateBanner ? 36.0 : 0.0)
+        if isNotch {
+            let rowHeight = max(28.0, notchClosedHeight.isFinite ? notchClosedHeight : 0)
+            let chrome = rowHeight + 4.0 + 14.0 + nonHeaderChrome
+            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - chrome))
+        }
+        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - (38.0 + nonHeaderChrome)))
+    }
+}
+
+public enum TelemetryAnimationGate {
+    public static func shouldAnimate(active: Bool = true, panelVisible: Bool, reduceMotion: Bool, staticRender: Bool) -> Bool {
+        active && panelVisible && !reduceMotion && !staticRender
+    }
+}

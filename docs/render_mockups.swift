@@ -1,7 +1,7 @@
 // Render Keel SwiftUI views with synthetic data via ImageRenderer.
 // From the repository root (zsh):
 //   sources=(Sources/*.swift)
-//   swiftc -target "$(uname -m)-apple-macosx13.0" -warnings-as-errors ${sources:#Sources/main.swift} docs/render_mockups.swift \
+//   swiftc -target "$(uname -m)-apple-macosx13.0" -warnings-as-errors ${sources:#Sources/main.swift} docs/render_*.swift \
 //     -framework Cocoa -framework Carbon -framework Security -framework UserNotifications -lsqlite3 -o /tmp/keel-render-mockups
 //   /tmp/keel-render-mockups --pila "$outputDir"  # or --dark-pila / --notch-pila
 //   rm -f /tmp/keel-render-mockups
@@ -17,8 +17,8 @@ func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
 }
 
 // Keep the gallery on a single reporting date, with a complete week available for Time.
-private let demoDate = AppDate.gregorian.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 22))!
-private let demoSources: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
+let demoDate = AppDate.gregorian.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 22))!
+let demoSources: Set<AgentSource> = [.antigravity, .codex, .claudeCode]
 
 private func dailyMock(_ source: AgentSource, codexWorkspace: String, fiveWorkspaces: Bool) -> [DailyUsage] {
     let models: [ModelUsage]
@@ -416,7 +416,7 @@ func scopedCap(_ id: String?, _ model: String, used: Double, resetHours: Double)
                     is_active: true)
 }
 
-private func unobservedCodexQuota(_ nowTs: Date) -> OAuthUsage {
+func unobservedCodexQuota(_ nowTs: Date) -> OAuthUsage {
     let codexAuthOnlyUsage = CodexQuotaParser.buildCodexQuotaUsage(
         rateLimits: [:],
         authPlanTier: "ChatGPT Pro",
@@ -432,7 +432,7 @@ private func unobservedCodexQuota(_ nowTs: Date) -> OAuthUsage {
     )
 }
 
-private func externalQuotas(_ nowTs: Date, includeAccountWeek: Bool = true) -> (codex: OAuthUsage, claude: OAuthUsage) {
+func externalQuotas(_ nowTs: Date, includeAccountWeek: Bool = true) -> (codex: OAuthUsage, claude: OAuthUsage) {
     let codexObservedUsage = CodexQuotaParser.buildCodexQuotaUsage(
         rateLimits: [
             "codex": CodexRateLimitEntry(
@@ -1020,47 +1020,24 @@ func render(_ name: String, _ view: some View, to dir: String, scale: CGFloat = 
     return img.size
 }
 
-// Align all pill centers at 52%. The single focused track is empty at 40%,
-// while the three-track version keeps the same bars highlighted at both positions.
-private func focusedReplay(progress: Double, single: Bool) -> ReplayStoreState {
-    let kinds: [ReplaySegmentKind] = single ? [.verify] : [.verify, .humanWait, .retryLoop]
-    let tracks = kinds.enumerated().map { index, kind in
-        let id = ["verifier", "approval", "worker"][index]
-        let segment = ReplaySegment(id: id + "-step", kind: kind, startSec: single ? 41 : 20,
-                                    endSec: single ? 63 : 84, stepCount: 1, estimatedCostUSD: 1)
-        return ReplayTrack(id: id, name: id, roleLabel: id.uppercased(), kind: index == 0 ? .root : .swarmWorker,
-                           parentTrackId: index == 0 ? nil : "verifier", depth: min(index, 1), modelClass: .carbon,
-                           segments: [segment], totalTokens: 1000, outputTokens: 500, estimatedCostUSD: 1,
-                           retryCount: kind == .retryLoop ? 1 : 0, retryWasteUSD: kind == .retryLoop ? 1 : 0)
-    }
-    let timeline = ReplayTimeline(id: "verifier", title: "Focused verification", workspaceLabel: "Keel",
-        topology: single ? .solo : .swarm, dateLabel: "2026-12-02", totalDurationSec: 100, tracks: tracks,
-        beams: [], totalCostUSD: Double(tracks.count), totalTokens: 1000 * tracks.count,
-        retryWasteUSD: single ? 0 : 1, retryWastePercent: single ? 0 : 33, humanWaitSec: single ? 0 : 64,
-        humanWaitPercent: single ? 0 : 64, totalRetryLoops: single ? 0 : 1)
-    let summary = ReplayMissionSummary(id: timeline.id, title: timeline.title, workspaceLabel: timeline.workspaceLabel,
-        topology: timeline.topology, startedAt: demoDate.timeIntervalSince1970 - 100,
-        lastActiveAt: demoDate.timeIntervalSince1970, durationSec: 100, trackCount: tracks.count,
-        stepCount: tracks.count, isLive: false)
-    let focus = ReplayDelegationFocusResolution(delegationKey: .init(childSource: .codex, jobId: "verify", round: 1),
-        trackId: tracks[0].id, beamId: "focus", timestampSec: progress * timeline.totalDurationSec, progress: progress)
-    return ReplayStoreState(indexPhase: .loaded([summary], loadedAt: demoDate), timelinePhase: .loaded(timeline),
-                            selectedMissionId: timeline.id, resolvedDelegationFocus: focus)
-}
-
 @MainActor
-private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer) throws {
-    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+struct PilaRenderHarness {
+    let dir: String
+    let dark: Bool
+    let notch: Bool
+    let loc: Localizer
+    let contentBudget: Double
     // Pila exports must fit the menu bar cap even in the taller notch window.
     let budget = min(PanelHeightBudget.menuBarMaxPanelHeight, PanelHeightBudget.notchMaxWindowHeight)
-    let contentBudget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: notch, notchClosedHeight: 32)
-    var overflow = false
+    private(set) var overflow = false
+
     func fixture(_ tab: DisplayTab, _ range: TimeRange = .week, fiveWorkspaces: Bool = false) -> UsageStore {
         makeStore(tab: tab, range: range, notch: notch, preset: .google, visualMode: .pila,
                   fiveWorkspaces: fiveWorkspaces)
     }
-    func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112, detail: DelegationKey? = nil,
-                 focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil) {
+
+    mutating func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112, detail: DelegationKey? = nil,
+                          focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil) {
         let name = (notch ? "notch-pila-" : "pila-") + suffix
         let size: CGSize
         if notch {
@@ -1071,221 +1048,38 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
             size = render(name, panel, to: dir, maxHeightBudget: budget)
         }
         if store.selectedTab == .session && store.sessionStore.deckMode == .live {
-            let snapshot = store.sessionStore.liveSnapshot
-            let filter: SessionStatusFilter = detail == nil ? .all : .running
-            let projection = LiveProjection.build(
-                resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
-                filter: filter, expandedDetailKey: detail, activeSources: store.dataSources.activeSources,
-                visualMode: .pila, pilaContentBudget: contentBudget)
-            precondition(projection.layoutSignature.hasExpandedDetail == (detail != nil))
-            let signature = projection.layoutSignature
-            let topology = PilaTopologyStripLayout.build(projection: projection, titlesByKey: snapshot.titlesByKey)
-            precondition(!signature.isOverflow && signature.hasPilaTopology == topology.shouldShowTopology)
-            precondition(signature.hasPilaTopology == (suffix != "session-compact"))
-            let estimate = PilaLiveGeometry.chromeHeight(hasTopology: signature.hasPilaTopology) + Double(signature.pilaListHeightPt)
-            func measure(_ preview: LiveSessionSnapshot) -> CGFloat {
-                let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
-                                          showSourceBadges: store.dataSources.hasMultipleSources,
-                                          availableListHeightPt: PilaLiveGeometry.listHeight(
-                                              budget: contentBudget, hasTopology: signature.hasPilaTopology),
-                                          previewSnapshot: preview, initialFilter: filter, initialExpandedDetailKey: detail)
-                    .environment(\.localizer, loc)
-                    .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
-                    .environment(\.telemetryStaticRender, true)
-                    .environment(\.displayScale, 2)
-                let renderer = ImageRenderer(content: deck)
-                renderer.scale = 2
-                let measured = renderer.nsImage!.size
-                precondition(measured.width == AGYTheme.panelWidth, "Live width mismatch for \(name)")
-                let height = measured.height
-                precondition(abs(height - estimate) <= 0.5, "Live height mismatch \(height) vs \(estimate)")
-                return height
-            }
-            let baseline = measure(snapshot)
-            print("Live measured \(baseline)pt, estimated \(estimate)pt")
-            let roots = projection.orderedRowKeys.compactMap { row -> SessionKey? in
-                if case .root(let key) = row { return key }
-                return nil
-            }
-            let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
-            precondition(roots.count == (signature.hasPilaTopology && detail == nil ? 3 : 1))
-            precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
-            var titleCases = [roots]
-            if roots.count > 1 { titleCases.append([roots[0]]) }
-            if !children.isEmpty { titleCases += [children, roots + children] }
-            for keys in titleCases {
-                var titles = snapshot.titlesByKey
-                for key in keys { titles[key] = String(repeating: "Long session title with multiple words ", count: 8) }
-                let preview = LiveSessionSnapshot(
-                    revision: snapshot.revision, scannedAt: snapshot.scannedAt, resolution: snapshot.resolution,
-                    labels: snapshot.labels, targetsByKey: snapshot.targetsByKey, titlesByKey: titles,
-                    instructionsByKey: snapshot.instructionsByKey, contextSnapshotsByKey: snapshot.contextSnapshotsByKey,
-                    doneUnseenKeys: snapshot.doneUnseenKeys, enabledSources: snapshot.enabledSources,
-                    sourceAuthEpoch: snapshot.sourceAuthEpoch)
-                let height = measure(preview)
-                precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
-            }
-            print("Live long titles (\(roots.count) parents, \(children.count) relays): 0px drift @2x")
+            validateLive(name: name, suffix: suffix, store: store, detail: detail)
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
     }
+}
 
-    let cost = fixture(.cost, fiveWorkspaces: true)
-    capture("cost", cost)
-    let top = cost.month!.models.max { $0.cost < $1.cost }!
-    capture("cost-focused", cost, focus: ModelFocusObservable(staticTarget: .single(top.id)))
-    capture("session", fixture(.session))
-    let compact = fixture(.session)
-    compact.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]))
-    capture("session-compact", compact)
-    let multi = fixture(.subscription)
-    multi.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity, .codex]))
-    let sections = PanelHeightKey.make(store: multi).planBucket!.sections
-    precondition(sections.count == 2 && sections.allSatisfy { $0.layout.dialRows == 1 })
-    precondition(sections.first?.layout.vernierRows == 2)
-    let evaluation = Date()
-    let summaries = multi.dataSources.orderedActiveSources.map { multi.planPresentationSummary(for: $0, now: evaluation) }
-    let early = summaries.flatMap(\.activeWindows).filter { $0.pilaDepletion(updatedAt: nil, now: evaluation) != nil }
-    precondition(early.map(\.poolKind) == [.agyPartner5h] && early.first?.remainingPercent == 36)
-    precondition(PilaPlanFocus(summaries, single: false).winner(at: evaluation) == early.first)
-    capture("plan", multi)
-    let single = fixture(.subscription)
-    single.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity]))
-    let bucket = PanelHeightKey.make(store: single).planBucket!.sections.first!.layout
-    precondition(bucket.dialRows == 2 && bucket.vernierRows == 0)
-    capture("plan-single-source", single)
+@MainActor
+private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer) throws {
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let contentBudget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: notch, notchClosedHeight: 32)
+    var harness = PilaRenderHarness(dir: dir, dark: dark, notch: notch, loc: loc, contentBudget: contentBudget)
 
-    let claude = fixture(.subscription)
-    let stamp = Date()
-    let account = externalQuotas(stamp, includeAccountWeek: false).claude
-    claude.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]),
-                                 quotas: [.claudeCode: .ready(snapshot: account, source: .live, updatedAt: stamp, notice: .none)])
-    let ready = claude.planPresentationSummary(for: .claudeCode, now: stamp)
-    precondition(ready.status == .ready && ready.activeWindows.map(\.poolKind) == [.claudeAccount5h, .claudeSonnet7d])
-    precondition(account.extra_usage?.is_enabled == true)
-    capture("plan-claude", claude)
-
-    let loading = fixture(.cost)
-    loading.currentMonthLoadPhase = .loading(cached: nil)
-    loading.isLoading = true
-    capture("loading", loading)
-
-    let overflowPlan = fixture(.subscription)
-    let sample = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-    var windows: [CodexQuotaUsage.Window] = []
-    for index in 0..<8 {
-        let main = index == 0
-        let name = main ? "Codex" : "Scoped \(index)"
-        let id = main ? "codex" : "pool-\(index)"
-        let reset = sample.addingTimeInterval(Double(index + 1) * 3600)
-        let used = Double(8 + index * 12)
-        windows.append(.init(limitId: id, slot: 0, displayName: name, isMain: main, usedPercent: used,
-                             windowMinutes: main ? 300 : 10080, resetAt: reset, sampledAt: sample, observation: .observed))
-    }
-    let usage = CodexQuotaUsage(windows: windows, sampledAt: sample, planTier: "plus", authPlanTier: nil,
-                                accountEmail: nil, credits: .unlimited, limitReasons: [])
-    let quota = OAuthUsage(codex: usage, five_hour: OAuthUsageWindow(utilization: 8),
-                           planTier: usage.planTier, planSnapshot: PlanQuotaSnapshot(codex: usage))
-    overflowPlan.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.codex]),
-        quotas: [.codex: .ready(snapshot: quota, source: .live, updatedAt: sample, notice: .none)])
-    precondition(overflowPlan.planSourceSummary(for: .codex).activeWindows.count == 8)
-    precondition(overflowPlan.nextPlanBoundary(at: sample) == sample.addingTimeInterval(3600))
-    let afterReset = overflowPlan.planPresentationSummary(for: .codex, now: sample.addingTimeInterval(3600))
-    precondition(afterReset.activeWindows.count == 7)
-    let collapsedKey = PanelHeightKey.make(store: overflowPlan)
-    overflowPlan.togglePlanOverflow(for: .codex)
-    precondition(PanelHeightKey.make(store: overflowPlan) != collapsedKey)
-    capture("plan-overflow-expanded", overflowPlan)
-    overflowPlan.togglePlanOverflow(for: .codex)
-    precondition(PanelHeightKey.make(store: overflowPlan) == collapsedKey)
-    overflowPlan.togglePlanOverflow(for: .codex)
-    overflowPlan.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.antigravity]))
-    precondition(overflowPlan.expandedPlanSources.isEmpty)
-    overflowPlan.togglePlanOverflow(for: .antigravity)
-    overflowPlan.visualMode = .classic
-    precondition(overflowPlan.expandedPlanSources.isEmpty)
-
-    let detail = fixture(.session)
-    let relay = detail.sessionStore.liveSnapshot.resolution.delegationsByParent.values.flatMap { $0 }
-        .first { $0.key.jobId == "ui-radar-fix" }!
-    capture("session-detail-expanded", detail, detail: relay.key)
-
-    let scrub = fixture(.session)
-    scrub.sessionStore.deckMode = .blackBox
-    var replayUpdates = 0
-    let subscription = scrub.sessionStore.replayDeckChannel.objectWillChange.sink { replayUpdates += 1 }
-    scrub.sessionStore.liveTPS = .idle
-    precondition(replayUpdates == 0)
-    for (suffix, progress, single) in [("focused-empty", 0.40, true), ("over-label", 0.52, true),
-                                       ("focused-bar", 0.60, true), ("multi-bar", 0.40, false),
-                                       ("multi-label", 0.52, false)] {
-        scrub.sessionStore.replayState = focusedReplay(progress: progress, single: single)
-        precondition(scrub.sessionStore.activeReplayDelegationFocus?.progress == progress)
-        capture("replay-scrub-" + suffix, scrub)
-    }
-    precondition(replayUpdates > 0)
-    subscription.cancel()
+    // Keep the gallery in the same capture order across all three modes.
+    harness.renderPilaUsage(.cost)
+    harness.renderPilaLive(.sessions)
+    harness.renderPilaTimePlan(.plan)
+    harness.renderPilaUsage(.loading)
+    harness.renderPilaTimePlan(.overflow)
+    harness.renderPilaLive(.detailAndScrub)
     if notch {
-        let tokens = fixture(.tokens)
+        let tokens = harness.fixture(.tokens)
         for width in [60, 95, 96, 112] {
-            capture("ear-\(width)", tokens, earWidth: CGFloat(width))
+            harness.capture("ear-\(width)", tokens, earWidth: CGFloat(width))
         }
     }
-    let tokens = fixture(.tokens)
-    precondition(tokens.month!.cacheCliffs == 9 && tokens.dailyBreakdown!.filter { $0.cacheCliffs > 0 }.count == 5)
-    let matrix = PilaTokenMatrixLayout.build(models: tokens.month!.models)
-    precondition(matrix.rows.count == 6 && PanelHeightKey.make(store: tokens).tokenModelRows == 6)
-    capture("tokens", tokens)
-    capture("tokens-focused", tokens, focus: ModelFocusObservable(staticTarget: matrix.rows[0].focusTarget))
-    let narrow = makeStore(tab: .tokens, notch: notch, preset: .google, visualMode: .pila,
-                           usageSources: [.codex, .claudeCode])
-    precondition(PanelHeightKey.make(store: narrow).tokenModelRows == 3)
-    let week = fixture(.time, .week)
-    precondition(!PanelHeightKey.make(store: week).shouldPersistToMemory)
-    let day = PilaTimeSelection(dayKey: "2026-12-11", hour: 14)
-    precondition(week.activeTimeData(for: .week)?.days[day.dayKey]?.intervals.isEmpty == false)
-    capture("time-week", week, day: day)
-    capture("time-month", fixture(.time, .month))
-    capture("time-year", fixture(.time, .year))
-
-    let empty = fixture(.cost)
-    empty.currentMonthLoadPhase = .empty
-    capture("empty", empty)
-
-    // Use a two-source month with three models and three workspaces for the open drawer.
-    let drill = makeStore(tab: .cost, notch: notch, preset: .google, visualMode: .pila, codexWorkspace: "mia",
-                          usageSources: [.codex, .claudeCode])
-    let workspace = drill.month!.workspaces.first { $0.name == "Keel" }!
-    let target = CostDrillDownTarget.workspace(name: workspace.name, expectedCostUSD: workspace.cost)
-    let sessions = [
-        SessionSummaryDigest(id: "s1", title: "Keel usage audit", workspaceLabel: workspace.name,
-                             topology: .solo, dominantModel: .other, durationSec: 940, costUSD: 64.20,
-                             totalTokens: 4_200_000, isPlayable: true, source: .codex),
-    ]
-    drill.costDrillDown = CostDrillDownState(phase: .loaded(target: target, sessions: sessions), generation: 1)
-    capture("drilldown", drill)
-
-    let replay = fixture(.session)
-    replay.sessionStore.deckMode = .blackBox
-    precondition(replay.sessionStore.replayState.activeReplay != nil)
-    capture("replay", replay)
-
-    let plan = fixture(.subscription)
-    let now = Date()
-    let retryAt = now.addingTimeInterval(15 * 60)
-    plan.setPreviewMultiSource(state: plan.dataSources, quotas: [
-        .codex: .ready(snapshot: unobservedCodexQuota(now), source: .live, updatedAt: now, notice: .none, isRefreshing: true),
-        .claudeCode: .failed(error: .rateLimited, retryAt: retryAt)
-    ])
-    precondition(plan.planSourceSummary(for: .antigravity).status == .ready)
-    precondition(plan.planSourceSummary(for: .codex).status == .unobserved)
-    precondition(plan.planSourceSummary(for: .claudeCode).status == .failed(error: .rateLimited, retryAt: retryAt))
-    capture("plan-unobserved-429", plan)
-    precondition(plan.nextPlanBoundary(at: now) == retryAt)
-    plan.reconcilePlanBoundary(at: retryAt)
-    precondition(plan.activePlanRetryAt == nil)
-    if overflow { exit(2) }
+    harness.renderPilaUsage(.tokens)
+    harness.renderPilaTimePlan(.time)
+    harness.renderPilaUsage(.emptyAndDrillDown)
+    harness.renderPilaLive(.replay)
+    harness.renderPilaTimePlan(.retry)
+    if harness.overflow { exit(2) }
 }
 
 @main

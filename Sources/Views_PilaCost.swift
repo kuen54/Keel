@@ -1,71 +1,5 @@
 import SwiftUI
 
-struct PilaCostView: View {
-    let input: PilaCostInput
-
-    var body: some View {
-        PilaUsageBridge(input: input, metric: .cost)
-            .id(input.focusObservable.map(ObjectIdentifier.init))
-    }
-}
-
-/// Legacy shell adapter. Only the period binding is read here. The router and
-/// focus channel have stable identities across equal-snapshot callback changes.
-struct PilaUsageBridge: View {
-    let input: PilaUsageInput
-    let metric: DisplayTab
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    @StateObject private var fallback = ModelFocusBox()
-    @State private var router: PilaUsageRouter
-
-    init(input: PilaUsageInput, metric: DisplayTab) {
-        self.input = input
-        self.metric = metric
-        _router = State(initialValue: PilaUsageRouter(actions: input.actions, onSelectScope: { _ in }, onFocus: { _ in }))
-    }
-
-    var body: some View {
-        let focus = input.focusObservable ?? fallback.observable
-        let snapshot = renderSnapshot(updating: router, focus: focus)
-        Group {
-            if metric == .cost {
-                PilaCostRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
-            } else {
-                PilaTokensRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()
-            }
-        }
-        .background {
-            if input.focusObservable == nil {
-                PilaFocusBinding(id: input.focusedModelId, observable: focus, snapshot: snapshot)
-            }
-        }
-    }
-
-    private func renderSnapshot(updating router: PilaUsageRouter, focus: ModelFocusObservable) -> PilaUsageRenderSnapshot {
-        let actions = input.actions
-        router.actions = actions
-        router.onSelectScope = { [selection = input.selectedScope] in selection?.wrappedValue = $0 }
-        router.onFocus = { [id = input.focusedModelId, usesBinding = input.focusObservable == nil] target in
-            focus.setFocusedTarget(target)
-            if usesBinding, id.wrappedValue != target?.rowId { id.wrappedValue = target?.rowId }
-        }
-        // The legacy input has no epoch. All data and action capabilities are
-        // compared by value, with live callbacks resolved through the router.
-        let context = PilaRenderContext(revision: 0, effectiveUsageSources: input.effectiveUsageSources,
-            usageFilter: input.usageFilter, deviceScopeRevision: input.deviceScopeRevision,
-            theme: theme.cacheKey, language: loc.language)
-        return PilaUsageRenderSnapshot(context: context, metric: metric, usage: input.usage, bundle: input.bundle,
-            daily: input.daily ?? input.bundle?.dailyBreakdown, selectedScope: input.selectedScope?.wrappedValue,
-            year: input.year, month: input.month, todayKey: input.todayKey,
-            sourceBreakdown: input.sourceBreakdown, splitSummary: input.splitSummary,
-            dailyModelSources: input.dailyModelSources, gitOutcomes: input.gitOutcomes,
-            drillDownPhase: input.drillDownPhase, focusedModel: nil, showSourceBadge: input.showSourceBadge,
-            canToggleDay: actions.onToggleDay != nil, canToggleWorkspace: actions.onToggleWorkspace != nil,
-            canCollapseDrillDown: actions.onCollapseDrillDown != nil, canOpenReplay: actions.onOpenReplay != nil)
-    }
-}
-
 extension PilaUsageRenderSnapshot {
     var activeScope: UsagePeriodScope { selectedScope ?? .month }
     var periodLabel: String { String(format: "%04d.%02d", year, month) }
@@ -128,32 +62,6 @@ struct PilaCostRenderedView: View, Equatable {
 }
 
 // MARK: - Narrow focus subscriptions
-
-/// Mirror a standalone binding without making the page depend on its value.
-/// Preserve the full target when an aggregated row writes back just its ID.
-private struct PilaFocusBinding: View {
-    @Binding var id: String?
-    let observable: ModelFocusObservable
-    let snapshot: PilaUsageRenderSnapshot
-    @Environment(\.telemetryPanelVisible) private var visible
-    @Environment(\.telemetryStaticRender) private var staticRender
-
-    var body: some View {
-        let scope = UsageFocusScope(tab: snapshot.metric, period: snapshot.activeScope,
-            monthKey: snapshot.inspectionKey, visualMode: .pila, usageFilter: snapshot.context.usageFilter,
-            effectiveSourcesMask: AGYTheme.sourceMask(snapshot.context.effectiveUsageSources),
-            deviceScopeRevision: snapshot.context.deviceScopeRevision, isPanelVisible: visible && !staticRender)
-        Color.clear
-            .onAppear {
-                observable.syncScope(scope)
-                if visible && !staticRender { observable.setFocusedModelId(id) }
-            }
-            .onChange(of: scope) { observable.syncScope($0) }
-            .onChange(of: id) { next in
-                if observable.focusedModelId != next { observable.setFocusedModelId(next) }
-            }
-    }
-}
 
 @MainActor struct PilaUsageFocus {
     let observable: ModelFocusObservable?
