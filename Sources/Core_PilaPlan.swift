@@ -20,7 +20,7 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
 
     public static func build(value: Int, dialDiameter: Double = 128, includePercent: Bool = true,
                              ringRadiusNorm: Double = PilaDotRingDialLayout.ringRadiusNorm,
-                             ringDotDiameterNorm: Double = 3.5 / 128.0) -> Self {
+                             ringDotDiameterNorm: Double = PilaDotRingDialLayout.filledDotDiameterNorm) -> Self {
         let value = min(100, max(0, value))
         let diameter = dialDiameter.isFinite ? max(0, dialDiameter) : 0
         let center = diameter / 2
@@ -40,7 +40,8 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
                               y: center + Double(point.row - 3) * pitch, diameter: dot)
         }
         let halfWidth = (Double(right) - middle) * pitch + dot / 2
-        let start = halfWidth + unit + 0.75 * scale
+        // Each percent dot is a filled disc. Its radius defines the ink edge, without any stroke.
+        let start = halfWidth + unit + percentDot / 2
         let percentPoints = includePercent ? PilaDotStampFont.glyphPoints(for: "%").points : []
         let percent = percentPoints.map { point in
             let x = start + Double(point.col) * unit
@@ -75,7 +76,7 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
 extension PilaDotStampFont {
     public static func numeralLayout(for value: Int, dialDiameter: Double = 128, includePercent: Bool = true,
                                      ringRadiusNorm: Double = PilaDotRingDialLayout.ringRadiusNorm,
-                                     ringDotDiameterNorm: Double = 3.5 / 128.0) -> PilaDotNumeralLayout {
+                                     ringDotDiameterNorm: Double = PilaDotRingDialLayout.filledDotDiameterNorm) -> PilaDotNumeralLayout {
         .build(value: value, dialDiameter: dialDiameter, includePercent: includePercent,
                ringRadiusNorm: ringRadiusNorm, ringDotDiameterNorm: ringDotDiameterNorm)
     }
@@ -105,13 +106,20 @@ struct PilaPlanPresentationRisk: Equatable, Sendable {
 }
 
 extension PilaPlanWindows {
+    /// Only the canonical two-family, two-duration matrix can share headings.
+    /// A missing, duplicated or custom pool must retain its own complete title.
+    var sharesColumnHeadings: Bool {
+        primary.map(\.poolKind) == [.agyGemini5h, .agyPartner5h, .agyGemini7d, .agyPartner7d]
+            && primary.map(\.durationTag) == ["5H", "5H", "7D", "7D"]
+    }
+
     func presentationRisk(isOverflowExpanded: Bool) -> PilaPlanPresentationRisk? {
         let visibleBands = isOverflowExpanded ? secondary.count : max(0, PilaPlanConstants.maxCollapsedWindows - primary.count)
         let hidden = secondary.dropFirst(visibleBands)
         // min(by:) retains the first pool on a full tie. Compare absolute
         // depletion times because different pools may have different samples.
         let candidate = hidden.lazy.filter {
-            $0.pilaCritical || $0.pilaDepletion(updatedAt: updatedAt) != nil
+            $0.pilaCritical || $0.isLowRisk || $0.pilaDepletion(updatedAt: updatedAt) != nil
         }.min { lhs, rhs in
             if lhs.pilaExhausted != rhs.pilaExhausted { return lhs.pilaExhausted }
             if lhs.pilaRemaining != rhs.pilaRemaining { return lhs.pilaRemaining < rhs.pilaRemaining }
@@ -119,7 +127,7 @@ extension PilaPlanWindows {
             return rhs.pilaDepletion(updatedAt: updatedAt).map { time < $0.time } ?? true
         }
         if let candidate {
-            if candidate.pilaRemaining < 10 || candidate.usedPercent >= 100 {
+            if candidate.isLowRisk || candidate.pilaRemaining < 10 || candidate.usedPercent >= 100 {
                 return .init(window: candidate, kind: .hiddenLow)
             }
             // Ranking by remaining quota can select a later depletion.
@@ -163,7 +171,7 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     public static let startAngleDeg = 130.0
     public static let sweepAngleDeg = 280.0
     public static let ringRadiusNorm = 0.39
-    public static let urgentGlowRadiusNorm = 54.0 / 128.0
+    public static let filledDotDiameterNorm = 2.6 / 128.0
 
     public let dots: [PilaRingDot]
     public let remainingFraction: Double
@@ -174,7 +182,7 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     public var lastFilledDotIndex: Int? { dots.last(where: { $0.fillFraction > 0 })?.index }
 
     public var urgentGlowPoint: Point2D? {
-        lastFilledDotIndex.map { Self.point(Double($0) / Double(Self.dotCount - 1), radius: Self.urgentGlowRadiusNorm) }
+        lastFilledDotIndex.map { Point2D(x: dots[$0].xNorm, y: dots[$0].yNorm) }
     }
 
     public static func ceramicMixFactor(index: Int, endIndex: Int) -> Double {
@@ -218,5 +226,70 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
         return Self(dots: dots, remainingFraction: remaining, expectedRemainingFraction: expected,
                     paceDelta: expected.map { remaining - $0 }, earlyDepletionSeconds: early,
                     expectedMarkerPoint: expected.map(markerPoint), geometryDigest: digest.value)
+    }
+}
+
+// A preference lasts for this launch. An automatic choice lasts for the
+// current presentation only, even if another source changes risk mid-refresh.
+enum PilaPlanAccordion {
+    static func resolve(_ summaries: [PlanSourceSummary], preferred: AgentSource?,
+                        latched: AgentSource?, now: Date) -> AgentSource? {
+        for source in [preferred, latched].compactMap({ $0 }) {
+            if summaries.contains(where: { $0.source == source }) { return source }
+        }
+        // max(by:) retains the first source on ties. Use the full set of
+        // windows here, including the ones behind the overflow disclosure.
+        return summaries.max { priority($0, now: now) < priority($1, now: now) }?.source
+    }
+
+    private enum Priority: Int {
+        case normal, low, early, critical, exhausted, failure
+    }
+
+    private static func priority(_ summary: PlanSourceSummary, now: Date) -> Int {
+        if case .failed = summary.status { return Priority.failure.rawValue }
+        if summary.notice != .none { return Priority.failure.rawValue }
+        guard summary.status == .ready else { return Priority.normal.rawValue }
+        return summary.activeWindows.reduce(Priority.normal.rawValue) { highest, window in
+            let priority: Priority
+            if window.pilaExhausted { priority = .exhausted }
+            else if window.pilaCritical { priority = .critical }
+            else if window.pilaDepletion(updatedAt: summary.updatedAt, now: now) != nil { priority = .early }
+            else if window.isLowRisk { priority = .low }
+            else { priority = .normal }
+            return max(highest, priority.rawValue)
+        }
+    }
+
+    static func showsLoginInfo(hasIdentity: Bool, isStaticRender: Bool) -> Bool {
+        hasIdentity && !isStaticRender
+    }
+}
+
+/// A blocking failure and a non-blocking refresh notice have the same retry
+/// rules. Keep the deadline check live until the store reconciles the phase.
+struct PilaPlanFailure: Equatable, Sendable {
+    let error: CoreQuotaError
+    let retryAt: Date?
+
+    init?(_ summary: PlanSourceSummary) {
+        if case .failed(let error, let deadline) = summary.status {
+            self.error = error
+            retryAt = deadline
+        } else {
+            switch summary.notice {
+            case .none: return nil
+            case .rateLimited(let deadline):
+                error = .rateLimited
+                retryAt = deadline
+            case .staleError(let error):
+                self.error = error
+                retryAt = nil
+            }
+        }
+    }
+
+    func coolingDown(at now: Date) -> Bool {
+        error == .rateLimited && retryAt.map { $0 > now } == true
     }
 }

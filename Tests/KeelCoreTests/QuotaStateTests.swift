@@ -421,3 +421,34 @@ struct QuotaStateTests {
         #expect(noiseProj.willExhaustBeforeReset == false)
     }
 }
+
+extension QuotaStateTests {
+    @Test("Plan blocks retries only before the 429 deadline, both with and without usable data")
+    func pilaPlanRetryDeadline() throws {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let deadline = now.addingTimeInterval(60)
+        let usage = PlanQuotaSnapshot(fiveHour: .init(label: "5h", utilization: 45, resetsAt: now.addingTimeInterval(600)))
+        func summary(_ phase: QuotaPhase<PlanQuotaSnapshot>) -> PlanSourceSummary {
+            PlanSummaryBuilder.buildSourceSummary(source: .antigravity, phase: phase,
+                                                   burnProjector: QuotaBurnProjector(), now: now)
+        }
+        let ready = summary(.ready(snapshot: usage, source: .offlineCache, updatedAt: now,
+                                   notice: .rateLimited(retryAt: deadline)))
+        #expect(ready.status == .ready && ready.activeWindows.count == 1)
+        let failed = summary(.failed(error: .rateLimited, retryAt: deadline))
+        for source in [ready, failed] {
+            let state = try #require(PilaPlanFailure(source))
+            #expect(state.coolingDown(at: now))
+            #expect(!state.coolingDown(at: deadline))
+            #expect(!state.coolingDown(at: deadline.addingTimeInterval(1)))
+        }
+        for error in [CoreQuotaError.rateLimited, .decodeFailure, .networkFailure, .unauthorized] {
+            let stale = summary(.ready(snapshot: usage, source: .live, updatedAt: now, notice: .staleError(error)))
+            #expect(stale.status == .ready && stale.activeWindows.count == 1)
+            let failure = try #require(PilaPlanFailure(stale))
+            #expect(failure.error == error && !failure.coolingDown(at: now))
+        }
+        #expect(PilaPlanFailure(summary(.noAccount)) == nil)
+        #expect(PilaPlanFailure(summary(.loading)) == nil)
+    }
+}

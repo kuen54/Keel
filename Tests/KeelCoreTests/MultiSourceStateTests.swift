@@ -3467,3 +3467,73 @@ struct MultiSourceStateTests {
         #expect(res.batchDataRevision == 2)
     }
 }
+
+extension MultiSourceStateTests {
+    @Test("Plan ranks all pools only on entry, and a manual selection takes precedence over the latch")
+    func pilaAccordionSelection() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        func summary(_ source: AgentSource, _ balances: [Int]) -> PlanSourceSummary {
+            let rows = balances.enumerated().map { index, balance in
+                PlanWindowSummary(id: String(index), source: source, poolKind: .codexScoped, poolId: String(index),
+                    slot: index, trackKey: String(index), label: "test", durationSeconds: 18000, durationTag: "5H",
+                    isMain: false, observation: .observed, usedPercent: 100 - balance, remainingPercent: balance,
+                    resetAt: now.addingTimeInterval(3600), sampledAt: now, pace: nil, burnProjection: nil)
+            }
+            return PlanSourceSummary(source: source, status: .ready, isRefreshing: false, isOfflineCached: false,
+                                     notice: .none, planTier: nil, updatedAt: now, activeWindows: rows, expiredWindows: [])
+        }
+        let agy = summary(.antigravity, [85])
+        let codex = summary(.codex, [70, 55, 41, 72, 54, 90, 14])
+        let claude = summary(.claudeCode, [0])
+        let limited = PlanSummaryBuilder.buildSourceSummary(source: .antigravity,
+            phase: .failed(error: .rateLimited, retryAt: now.addingTimeInterval(125)),
+            burnProjector: QuotaBurnProjector(), now: now)
+        func select(_ list: [PlanSourceSummary], preferred: AgentSource? = nil, latched: AgentSource? = nil) -> AgentSource? {
+            PilaPlanAccordion.resolve(list, preferred: preferred, latched: latched, now: now)
+        }
+        #expect(select([]) == nil)
+        #expect(select([agy, summary(.codex, [90])]) == .antigravity)
+        #expect(select([agy, codex]) == .codex)
+        #expect(select([agy, codex, claude]) == .claudeCode)
+        #expect(select([limited, codex, claude]) == .antigravity)
+        #expect(select([limited, codex, claude], latched: .codex) == .codex)
+        #expect(select([limited, codex, claude], preferred: .claudeCode, latched: .codex) == .claudeCode)
+        #expect(select([limited, claude], preferred: .codex, latched: .claudeCode) == .claudeCode)
+        #expect(select([agy, codex], preferred: .claudeCode, latched: .claudeCode) == .codex)
+        #expect(select([summary(.codex, [0]), claude]) == .codex)
+        let windows = PilaPlanWindows(codex, isSingleSource: false)
+        #expect(windows.presentationRisk(isOverflowExpanded: false)?.kind == .hiddenLow)
+        #expect(windows.presentationRisk(isOverflowExpanded: true) == nil)
+    }
+
+    @Test("Login disclosure is private in static exports and unavailable without an identity")
+    func pilaPlanIdentityVisibility() {
+        for identity in [true, false] {
+            #expect(PilaPlanAccordion.showsLoginInfo(hasIdentity: identity, isStaticRender: false) == identity)
+            #expect(!PilaPlanAccordion.showsLoginInfo(hasIdentity: identity, isStaticRender: true))
+        }
+    }
+}
+
+extension MultiSourceStateTests {
+    @Test("Plan shares headings only for complete matching family columns and duration rows")
+    func pilaDialColumnHeadings() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let short = PlanQuotaWindowInput(label: "5h", utilization: 19, resetsAt: now.addingTimeInterval(7200))
+        let weekly = PlanQuotaWindowInput(label: "7d", utilization: 32, resetsAt: now.addingTimeInterval(86400))
+        func windows(_ gemini: [PlanQuotaWindowInput], _ partner: [PlanQuotaWindowInput],
+                     single: Bool = true) -> PilaPlanWindows {
+            let snapshot = PlanQuotaSnapshot(fiveHour: short, sevenDay: short, agyGeminiWeekly: gemini,
+                                             agyPartnerWeekly: partner)
+            let summary = PlanSummaryBuilder.buildSourceSummary(source: .antigravity,
+                phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
+                burnProjector: QuotaBurnProjector(), now: now)
+            return PilaPlanWindows(summary, isSingleSource: single)
+        }
+        #expect(windows([weekly], [weekly]).sharesColumnHeadings)
+        #expect(!windows([weekly], [weekly], single: false).sharesColumnHeadings)
+        #expect(!windows([weekly], []).sharesColumnHeadings)
+        #expect(!windows([weekly, weekly], []).sharesColumnHeadings)
+        #expect(!windows([], [weekly, weekly]).sharesColumnHeadings)
+    }
+}

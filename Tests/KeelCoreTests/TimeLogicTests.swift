@@ -65,4 +65,42 @@ struct TimeLogicTests {
         #expect(TimeLogic.date(fromDayKey: "0001-01-01") == nil)
         #expect(TimeLogic.date(fromDayKey: "2026-02-29") == nil)
     }
+
+    @Test("Keyboard arrows preserve the other axis. VoiceOver traverses consecutive civil days")
+    func inspectionOrder() {
+        let sunday = PilaGridCoord(col: 3, row: 6)
+        let monday = PilaGridCoord(col: 4, row: 0)
+        func year(_ point: PilaGridCoord, _ move: PilaTimeGridLayout.Move) -> PilaGridCoord? {
+            PilaTimeGridLayout.moving(point, move, columns: 54, rows: 7, columnMajor: true) {
+                $0.col != 0 || $0.row == 6
+            }
+        }
+        #expect(year(sunday, .next) == monday)
+        #expect(year(monday, .previous) == sunday)
+        #expect(year(sunday, .down) == nil)
+        #expect(year(monday, .up) == nil)
+        #expect(year(monday, .left) == PilaGridCoord(col: 3, row: 0))
+        #expect(year(PilaGridCoord(col: 0, row: 6), .previous) == nil)
+        #expect(year(PilaGridCoord(col: 53, row: 0), .right) == nil)
+
+        let midnight = PilaGridCoord(col: 0, row: 1)
+        let previous = PilaTimeGridLayout.moving(midnight, .previous, columns: 24, rows: 7,
+                                                  columnMajor: false) { _ in true }
+        #expect(previous == PilaGridCoord(col: 23, row: 0))
+        #expect(PilaTimeGridLayout.moving(midnight, .left, columns: 24, rows: 7,
+                                           columnMajor: false, accepts: { _ in true }) == nil)
+    }
+
+    @Test("Hour ink area uses a fixed 60-minute denominator even when no hour is full")
+    func relativeAreaAndHitStrips() throws {
+        let key = "2026-12-07"
+        let monday = try #require(TimeLogic.date(fromDayKey: key))
+        let grid = PilaTimeWeekGridLayout.build(monday: monday,
+            days: [key: .init(intervals: [.init(startSec: 0, endSec: 900)], totalSeconds: 900)])
+        #expect(grid.cells.first?.normalizedIntensity == 0.25)
+        #expect(grid.hitTest(normX: 1.0 / 24, normY: 0)?.hour == 1)
+        #expect(grid.hitTest(normX: (1.0 / 24).nextDown, normY: 0)?.hour == 0)
+        #expect(grid.hitTest(normX: 0, normY: 1.0 / 7)?.dayIndex == 1)
+        #expect(grid.hitTest(normX: 0, normY: (1.0 / 7).nextDown)?.dayIndex == 0)
+    }
 }

@@ -164,19 +164,19 @@ public struct PilaTimeNowMarkerLayout: Hashable, Sendable {
 
     public static func build(
         dayKey: String, todayKey: String, now: Date, calendar: Calendar = AppDate.gregorian,
-        axisWidth: Double = 296
+        axisWidth: Double = 296, clockWidth: Double, tickWidth: Double
     ) -> Self? {
         guard dayKey == todayKey, !todayKey.isEmpty, now.timeIntervalSince1970.isFinite,
-              axisWidth.isFinite, axisWidth >= 30 else { return nil }
+              clockWidth > 0, tickWidth > 0, axisWidth.isFinite,
+              axisWidth >= clockWidth, axisWidth >= tickWidth else { return nil }
         let time = calendar.dateComponents([.hour, .minute], from: now)
         guard let hour = time.hour, let minute = time.minute else { return nil }
         // The tape is a civil clock, even on days with 23 or 25 elapsed hours.
         let fraction = Double(hour * 60 + minute) / 1440
         let label = String(format: "%02d:%02d", hour, minute)
-        // 9pt monospaced labels reserve 15pt and 6pt on either side of
-        // their centers. Compare the actual edge-clamped centers with a 3pt gap.
-        let labelHalfWidth = 15.0
-        let tickHalfWidth = 6.0
+        // Compare measured, edge-clamped centers with a 3pt gap.
+        let labelHalfWidth = clockWidth / 2
+        let tickHalfWidth = tickWidth / 2
         let labelX = min(axisWidth - labelHalfWidth, max(labelHalfWidth, fraction * axisWidth))
         var hidden: Set<Int> = []
         for tick in [0, 6, 12, 18, 24] {
@@ -234,6 +234,39 @@ public enum PilaTimeGridLayout {
     static func index(_ coordinate: Double, count: Int) -> Int? {
         guard count > 0, coordinate.isFinite, (0...1).contains(coordinate) else { return nil }
         return min(count - 1, Int(coordinate * Double(count)))
+    }
+
+    enum Move: Sendable, Equatable {
+        case left, right, up, down, next, previous
+    }
+
+    /// Arrows stay on their axis. Adjustable actions traverse the calendar in
+    /// chronological order, wrapping across weeks only for the linear actions.
+    static func moving(_ point: PilaGridCoord, _ move: Move, columns: Int, rows: Int,
+                       columnMajor: Bool, accepts: (PilaGridCoord) -> Bool) -> PilaGridCoord? {
+        guard (0..<columns).contains(point.col), (0..<rows).contains(point.row) else { return nil }
+        var col = point.col
+        var row = point.row
+        switch move {
+        case .left: col -= 1
+        case .right: col += 1
+        case .up: row -= 1
+        case .down: row += 1
+        case .next, .previous:
+            let step = move == .next ? 1 : -1
+            if columnMajor {
+                row += step
+                if row < 0 { row = rows - 1; col -= 1 }
+                if row == rows { row = 0; col += 1 }
+            } else {
+                col += step
+                if col < 0 { col = columns - 1; row -= 1 }
+                if col == columns { col = 0; row += 1 }
+            }
+        }
+        let target = PilaGridCoord(col: col, row: row)
+        guard (0..<columns).contains(col), (0..<rows).contains(row), accepts(target) else { return nil }
+        return target
     }
 }
 
@@ -295,7 +328,7 @@ public struct PilaTimeWeekGridLayout: Hashable, Sendable {
             let minutes = PilaTimeSelection.activeMinutes(sum)
             return .init(dayIndex: index / 24, hour: index % 24, dayKey: key,
                          hourActiveSeconds: sum, hourActiveMinutes: minutes,
-                         normalizedIntensity: Double(sum) / Double(max(1, peak)), containingInterval: containing[index],
+                         normalizedIntensity: Double(sum) / 3600, containingInterval: containing[index],
                          isPeakHour: sum > 0 && sum == peak, isToday: key == todayKey)
         }
         return Self(dayKeys: keys, dayTotals: totals, cells: cells, maxHourSeconds: peak,

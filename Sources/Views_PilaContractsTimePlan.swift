@@ -2,10 +2,9 @@ import SwiftUI
 
 struct PilaTimeActions {
     let onSelectRange: (TimeRange) -> Void
-    let onDecrementRange: () -> Void
-    let onIncrementRange: () -> Void
     let onRetry: () -> Void
     let onSelectDay: (PilaTimeSelection) -> Void
+    let onClearDay: () -> Void
 }
 
 struct PilaPlanSourceActions {
@@ -26,7 +25,6 @@ struct PilaTimeRenderSnapshot: Equatable {
     let yearSecondsByDay: [String: Int]?
     let yearGrid: PilaTimeYearGridLayout?
     let selection: PilaTimeSelection?
-    let canDecrementRange, canIncrementRange: Bool
     let isLoading, loadFailed: Bool
 }
 
@@ -36,7 +34,7 @@ struct PilaPlanSourceRenderSnapshot: Equatable {
     let phase: QuotaPhase<OAuthUsage>
     let summary: PlanSourceSummary
     let isOverflowExpanded, isSingleSource: Bool
-    let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
+    let isAuthDisclosureExpanded: Bool
     let topologyDriver: ActiveTopologyDriver
 }
 

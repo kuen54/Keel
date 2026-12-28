@@ -3,6 +3,30 @@ import Testing
 @testable import KeelCore
 
 extension PilaPrimitivesTests {
+    @Test("Pila walks civil Mondays across months, years, leap days and DST")
+    func civilWeekSteps() throws {
+        let upper = "2026-12-14"
+        for (a, b, count) in [
+            ("2026-11-30", "2026-12-07", 1), ("2025-12-29", "2026-01-05", 1),
+            ("2024-02-26", "2024-03-04", 1), ("2026-03-02", "2026-03-09", 1),
+            ("2026-10-26", "2026-11-02", 1), ("2026-11-23", upper, 3),
+        ] {
+            let first = try #require(TimeLogic.date(fromDayKey: a))
+            let last = try #require(TimeLogic.date(fromDayKey: b))
+            #expect(TimeLogic.steppedWeekMonday(from: first, offset: count, upperBoundKey: upper) == last)
+            #expect(TimeLogic.steppedWeekMonday(from: last, offset: -count, upperBoundKey: upper) == first)
+        }
+        let first = try #require(TimeLogic.date(fromDayKey: "1970-01-05"))
+        let last = try #require(TimeLogic.date(fromDayKey: upper))
+        let partial = try #require(TimeLogic.date(fromDayKey: "1969-12-29"))
+        #expect(TimeLogic.steppedWeekMonday(from: partial, offset: 1, upperBoundKey: upper) == first)
+        #expect(TimeLogic.steppedWeekMonday(from: first, offset: -1, upperBoundKey: upper) == nil)
+        #expect(TimeLogic.steppedWeekMonday(from: first, offset: 1, upperBoundKey: "invalid") == nil)
+        for offset in [Int.min, 0, 1, Int.max] {
+            #expect(TimeLogic.steppedWeekMonday(from: last, offset: offset, upperBoundKey: upper) == nil)
+        }
+    }
+
     @Test("Week inspection never reports an unrelated interval for an empty hour")
     func weekInspection() {
         let day = "2026-12-08"
@@ -205,8 +229,8 @@ extension PilaFoundationTests {
     }
 }
 
-@Suite("Pila v3.6 · ceramic dial")
-struct PilaV36DialTests {
+@Suite("Pila v4 · dot ring")
+struct PilaDotRingTests {
     @Test(arguments: [118.0, 128, 134, 144])
     func opticalBoundsAndWeights(diameter: Double) throws {
         let scale = diameter / 128
@@ -253,7 +277,7 @@ struct PilaV36DialTests {
             let stamp = PilaDotNumeralLayout.build(value: value, includePercent: includePercent)
             #expect(abs((stamp.totalMinX + stamp.totalMaxX) / 2 - 64) < 1e-9, "Value \(value)")
             let radius = try #require(stamp.allDots.map { hypot($0.x - 64, $0.y - 64) + $0.diameter / 2 }.max())
-            #expect(abs(stamp.minRingClearance - (128 * 0.39 - 1.75 - radius)) < 1e-9)
+            #expect(abs(stamp.minRingClearance - (128 * 0.39 - 1.3 - radius)) < 1e-9)
             #expect(stamp.minRingClearance >= 3.7, "Value \(value)")
             #expect(stamp == PilaDotStampFont.numeralLayout(for: value, includePercent: includePercent))
         }
@@ -273,10 +297,10 @@ struct PilaV36DialTests {
             let dial = PilaDotRingDialLayout.build(remainingFraction: fraction)
             #expect(dial.lastFilledDotIndex == index)
             let point = try #require(dial.urgentGlowPoint)
-            #expect(abs(hypot(point.x - 0.5, point.y - 0.5) - 54.0 / 128) < 1e-12)
+            #expect(point.x == dial.dots[index].xNorm && point.y == dial.dots[index].yNorm)
             let angle = (130 + 280 * Double(index) / 39) * .pi / 180
-            #expect(abs(point.x - 0.5 - cos(angle) * 54 / 128) < 1e-12)
-            #expect(abs(point.y - 0.5 - sin(angle) * 54 / 128) < 1e-12)
+            #expect(abs(point.x - 0.5 - cos(angle) * 0.39) < 1e-12)
+            #expect(abs(point.y - 0.5 - sin(angle) * 0.39) < 1e-12)
         }
         let ramp = (0...39).map { PilaDotRingDialLayout.ceramicMixFactor(index: $0, endIndex: 39) }
         #expect(ramp.first == 0 && ramp.last == 1)
@@ -314,8 +338,8 @@ extension PilaV36BoundaryTests {
     }
 }
 
-@Suite("Pila v3.6 · Plan presentation")
-struct PilaV36PlanTests {
+@Suite("Pila v4 · Plan presentation")
+struct PilaPlanPresentationTests {
     let now = Date(timeIntervalSince1970: 1_800_500_000)
 
     func window(_ id: String, source: AgentSource = .codex, remaining: Int = 40,
@@ -481,6 +505,22 @@ struct PilaV36PlanTests {
 struct PilaV12TimeTests {
     private let today = "2026-12-21"
 
+    @Test("Tape collisions use the actual type widths at the same instant")
+    func measuredClockWidths() throws {
+        let calendar = AppDate.utcGregorian
+        let now = try #require(calendar.date(from: .init(year: 2026, month: 12, day: 21, hour: 16, minute: 29)))
+        func marker(clock: Double, tick: Double) -> PilaTimeNowMarkerLayout? {
+            PilaTimeNowMarkerLayout.build(dayKey: today, todayKey: today, now: now, calendar: calendar,
+                                          axisWidth: 352, clockWidth: clock, tickWidth: tick)
+        }
+        #expect(marker(clock: 24, tick: 10)?.hiddenFixedTicks == [])
+        #expect(marker(clock: 32, tick: 10)?.hiddenFixedTicks == [18])
+        #expect(marker(clock: 24, tick: 18)?.hiddenFixedTicks == [18])
+        let midnight = try #require(PilaTimeNowMarkerLayout.build(dayKey: today, todayKey: today,
+            now: calendar.startOfDay(for: now), calendar: calendar, axisWidth: 352, clockWidth: 34, tickWidth: 14))
+        #expect(abs(midnight.clampedLabelFraction * 352 - 17) < 1e-9)
+    }
+
     @Test func clockLabelAndFixedTicks() throws {
         let calendar = AppDate.utcGregorian
         let cases: [(Int, Int, String, Set<Int>)] = [
@@ -492,7 +532,7 @@ struct PilaV12TimeTests {
                 let components = DateComponents(year: 2026, month: 12, day: 21, hour: hour, minute: minute, second: 59)
                 let now = try #require(calendar.date(from: components))
                 let marker = try #require(PilaTimeNowMarkerLayout.build(
-                    dayKey: today, todayKey: today, now: now, calendar: calendar, axisWidth: width))
+                    dayKey: today, todayKey: today, now: now, calendar: calendar, axisWidth: width, clockWidth: 30, tickWidth: 12))
                 #expect(marker.clockLabel == label)
                 #expect(marker.fraction == Double(hour * 60 + minute) / 1440)
                 #expect(marker.hiddenFixedTicks == hidden)
@@ -511,9 +551,9 @@ struct PilaV12TimeTests {
     @Test func historicalAndFutureDaysHaveNoMarker() {
         let now = Date(timeIntervalSince1970: 0)
         for day in ["2026-12-20", "2026-12-22"] {
-            #expect(PilaTimeNowMarkerLayout.build(dayKey: day, todayKey: today, now: now) == nil)
+            #expect(PilaTimeNowMarkerLayout.build(dayKey: day, todayKey: today, now: now, axisWidth: 352, clockWidth: 30, tickWidth: 12) == nil)
         }
-        #expect(PilaTimeNowMarkerLayout.build(dayKey: today, todayKey: today, now: now, axisWidth: 0) == nil)
+        #expect(PilaTimeNowMarkerLayout.build(dayKey: today, todayKey: today, now: now, axisWidth: 0, clockWidth: 30, tickWidth: 12) == nil)
     }
 
     @Test func daylightSavingGapAndRepeatedHour() throws {
@@ -522,7 +562,8 @@ struct PilaV12TimeTests {
         func marker(_ day: String, month: Int, date: Int, utcHour: Int) throws -> PilaTimeNowMarkerLayout {
             let components = DateComponents(year: 2026, month: month, day: date, hour: utcHour, minute: 30)
             let now = try #require(AppDate.utcGregorian.date(from: components))
-            return try #require(PilaTimeNowMarkerLayout.build(dayKey: day, todayKey: day, now: now, calendar: calendar))
+            return try #require(PilaTimeNowMarkerLayout.build(dayKey: day, todayKey: day, now: now,
+                calendar: calendar, axisWidth: 296, clockWidth: 30, tickWidth: 12))
         }
 
         let spring = try marker("2026-03-08", month: 3, date: 8, utcHour: 10)
@@ -542,7 +583,7 @@ extension PilaV12TimeCostTokensTests {
         calendar.timeZone = zone
         let identity = ScanCalendarIdentity.make(now: now, timeZone: zone)
         return PilaTimeNowMarkerLayout.build(dayKey: day, todayKey: identity.localDayKey,
-                                             now: now, calendar: calendar, axisWidth: width)
+                                             now: now, calendar: calendar, axisWidth: width, clockWidth: 30, tickWidth: 12)
     }
 
     @Test func localMidnightRetiresPreviousRowBeforeSnapshotRefresh() throws {

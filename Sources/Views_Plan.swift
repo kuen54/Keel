@@ -76,26 +76,7 @@ func formatQuotaBurnTooltip(
 
 // MARK: - Plan Tab View
 
-@MainActor private final class PilaPlanRoutes: ObservableObject {
-    private var routers = [AgentSource: PilaPlanSourceRouter]()
-
-    func bind(_ source: AgentSource, store: UsageStore) -> PilaPlanSourceRouter {
-        let actions = PilaPlanSourceActions(
-            onRetry: { store.refreshQuota(for: source, force: true) },
-            onToggleOverflow: { store.togglePlanOverflow(for: source) },
-            onToggleAuthDisclosure: { store.isPlanAuthDisclosureExpanded.toggle() })
-        if let router = routers[source] {
-            router.actions = actions
-            return router
-        }
-        let router = PilaPlanSourceRouter(actions: actions)
-        routers[source] = router
-        return router
-    }
-}
-
 struct SubscriptionView: View {
-    @StateObject private var pilaRoutes = PilaPlanRoutes()
     @ObservedObject var store: UsageStore
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -111,18 +92,7 @@ struct SubscriptionView: View {
 
     var body: some View {
         if store.visualMode == .pila {
-            let now = Date()
-            let boundary = isPanelVisible && !isStaticRender ? store.nextPlanBoundary(at: now) : nil
-            planBody(now: now)
-                .task(id: boundary) {
-                    guard let boundary else { return }
-                    while boundary > Date() {
-                        do { try await Task.sleep(for: .seconds(min(604800, max(0, boundary.timeIntervalSinceNow)))) }
-                        catch { return }
-                    }
-                    guard !Task.isCancelled else { return }
-                    store.reconcilePlanBoundary(at: Date())
-                }
+            PilaPlanDeckView(store: store)
         } else if isPanelVisible && !isStaticRender {
             let now = Date()
             let retry = store.activePlanRetryAt
@@ -149,56 +119,24 @@ struct SubscriptionView: View {
     @ViewBuilder
     private func planBody(now: Date) -> some View {
         let sources = store.dataSources.orderedActiveSources
-        let sections = ForEach(Array(sources.enumerated()), id: \.element) { index, source in
-            sourceSection(source, index: index, now: now, isSingleSource: sources.count == 1)
-        }
-        switch store.visualMode {
-        case .pila:
-            VStack(spacing: 8) { sections }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-        case .classic, .instrument:
-            VStack(spacing: 0) {
-                sections
-                HairlineRule(showCrosshairs: false)
-                SpecimenColophon(
-                    note: sources != [.antigravity] ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
-                    figure: "FIG. 05"
-                )
+        VStack(spacing: 0) {
+            ForEach(Array(sources.enumerated()), id: \.element) { index, source in
+                legacySection(store.effectiveQuotaPhase(for: source),
+                              summary: store.planPresentationSummary(for: source, now: now),
+                              isFirst: index == 0, now: now,
+                              topologyDriver: store.activeTopologyDriver(for: source),
+                              usesDials: store.visualMode == .instrument)
             }
+            HairlineRule(showCrosshairs: false)
+            SpecimenColophon(
+                note: sources != [.antigravity] ? sources.map(sourceName).joined(separator: "  /  ") : "* Rolling 5h & 7d quota buckets synced from Antigravity quota service",
+                figure: "FIG. 05"
+            )
         }
     }
 
     private func sourceName(_ source: AgentSource) -> String {
         source == .antigravity ? "AGY" : source.displayName
-    }
-
-    @ViewBuilder
-    private func sourceSection(_ source: AgentSource, index: Int, now: Date, isSingleSource: Bool) -> some View {
-        let phase = store.effectiveQuotaPhase(for: source)
-        let summary = store.planPresentationSummary(for: source, now: now)
-        let topologyDriver = store.activeTopologyDriver(for: source)
-        switch store.visualMode {
-        case .pila:
-            let context = PilaRenderContext(
-                revision: store.quotaClockRevision, effectiveUsageSources: store.dataSources.effectiveUsageSources,
-                usageFilter: store.dataSources.usageFilter, deviceScopeRevision: store.deviceScopeRevision,
-                theme: theme.cacheKey, language: loc.language)
-            let snapshot = PilaPlanSourceRenderSnapshot(
-                context: context, source: source, phase: phase, summary: summary,
-                isOverflowExpanded: store.expandedPlanSources.contains(source), isSingleSource: isSingleSource,
-                isAlternateCoolCard: !index.isMultiple(of: 2),
-                isAuthDisclosureExpanded: store.isPlanAuthDisclosureExpanded,
-                compact: !isSingleSource, topologyDriver: topologyDriver)
-            PilaPlanSourceRenderedView(snapshot: snapshot, router: pilaRoutes.bind(source, store: store))
-                .equatable()
-        case .classic:
-            legacySection(phase, summary: summary, isFirst: index == 0, now: now,
-                          topologyDriver: topologyDriver, usesDials: false)
-        case .instrument:
-            legacySection(phase, summary: summary, isFirst: index == 0, now: now,
-                          topologyDriver: topologyDriver, usesDials: true)
-        }
     }
 
     @ViewBuilder
