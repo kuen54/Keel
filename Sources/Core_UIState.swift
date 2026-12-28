@@ -162,7 +162,7 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
         self.hasExpandedOrphanDetail = hasExpandedOrphanDetail
         self.hasExpandedMore = hasExpandedMore
         self.hasPilaTopology = hasPilaTopology
-        self.pilaListHeightPt = isEmpty || isOverflow ? 0 : min(Int(PanelHeightBudget.notchMaxWindowHeight), max(0, pilaListHeightPt))
+        self.pilaListHeightPt = isOverflow && !isEmpty ? 0 : min(Int(PanelHeightBudget.notchMaxWindowHeight), max(0, pilaListHeightPt))
         self.viewportHeightBucket = min(2, max(0, viewportHeightBucket))
         if isEmpty {
             self.sectionBucket = 0
@@ -270,21 +270,19 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
                         sectionHeaderPt: 34, parentRowPt: 42, compactChildRowPt: 32,
                         tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
         case .pila:
-            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: 144,
-                        sectionHeaderPt: 18, parentRowPt: 62,
-                        compactChildRowPt: 34, tallChildRowPt: 38, moreRowPt: 28, detailDrawerPt: 96)
+            return Self(filterStripPt: 56 + PilaLiveGeometry.spacing, topDeckPt: 168,
+                        sectionHeaderPt: 27, parentRowPt: 34,
+                        compactChildRowPt: 24, tallChildRowPt: 24, moreRowPt: 24, detailDrawerPt: 108)
         }
     }
 }
 
-/// The strip includes its top inset. In the deck one gap separates the strip
-/// from the overview, and one precedes each section, card and navigation hint.
-/// The vertical seam does not change the overview height. Children and
-/// expanded details share the parent's card with one bottom inset.
+/// Two 28pt selectors and a top inset. The list budget includes the gap
+/// between selectors and throughput, one gap per card, and the bottom hint.
 enum PilaLiveGeometry {
     static let metrics = LiveLayoutHeightMetrics.forVisualMode(.pila)
-    static let spacing = 8.0, hintHeight = 18.0
-    static let branchBottomInset = 6.0, relayInset = 6.0
+    static let spacing = 10.0, hintHeight = 14.0, cardInset = 20.0
+    static let emptyCardHeight = 162.0, filteredCardHeight = 156.0, relaySpacing = 4.0
 
     static func topDeckHeight(hasTopology _: Bool) -> Double {
         metrics.topDeckPt
@@ -304,13 +302,13 @@ enum PilaLiveGeometry {
 
     static func branchHeight(_ group: LiveRootGroupProjection, orphan: DelegationItem?,
                              expandedDetailKey: DelegationKey?, codexAvailable: Bool) -> Double {
-        var height = branchBottomInset
+        var height = 0.0
         if let orphan { height += orphan.pilaDetailHeight(codexAvailable: codexAvailable) }
         for child in group.visibleChildren {
             height += childHeight(child)
             if child.key == expandedDetailKey { height += child.pilaDetailHeight(codexAvailable: codexAvailable) }
         }
-        if group.hiddenOrdinaryCount > 0 { height += metrics.moreRowPt }
+        if group.hiddenOrdinaryCount > 0 || group.canCollapseMore { height += metrics.moreRowPt }
         return height
     }
 }
@@ -334,19 +332,18 @@ extension DelegationItem {
         [model, effort].compactMap(CoreKit.nonEmpty).joined(separator: " · ")
     }
 
-    func pilaSeparateCopyRow(codexAvailable: Bool) -> Bool {
-        let navigationCount = 1 + (codexAvailable && codexThreadURL != nil ? 1 : 0) + (parentSessionKey == nil ? 0 : 1)
-        return navigationCount + pilaCopyActions.count > 4
-    }
-
     func pilaDetailHeight(codexAvailable: Bool) -> Double {
-        // Header, STATE/ROUND, controls and insets form the minimum 96pt drawer.
-        var height = PilaLiveGeometry.metrics.detailDrawerPt
-        if !pilaModelLabel.isEmpty { height += 17 }
-        if workDir != nil { height += 17 }
-        if !pilaCopyActions.isEmpty || handoffOnlyCommand != nil { height += 28 }
-        if pilaSeparateCopyRow(codexAvailable: codexAvailable) { height += 28 }
-        return height
+        // Reserve space for the contact specimen even on sparse manifests.
+        var fields = 1
+        if !pilaModelLabel.isEmpty { fields += 1 }
+        if workDir != nil { fields += 1 }
+        if !pilaCopyActions.isEmpty || handoffOnlyCommand != nil { fields += 1 }
+        if timings?.pilaBootDuration != nil { fields += 1 }
+        if waitOrigin?.minutes ?? 0 > 0 { fields += 1 }
+        if isWorktree || managedWorktree || backend == "app-server" { fields += 1 }
+        let navigation = 1 + (codexAvailable && codexThreadURL != nil ? 1 : 0) + (parentSessionKey == nil ? 0 : 1)
+        let wraps = navigation + pilaCopyActions.count > 3
+        return PilaLiveGeometry.metrics.detailDrawerPt + Double(max(4, fields)) * 17 + (wraps ? 24 : 0)
     }
 }
 
@@ -705,7 +702,8 @@ public struct LiveProjection: Equatable, Sendable {
         let estHeight: Double
         if visualMode == .pila {
             let gap = PilaLiveGeometry.spacing
-            var height = Double(sectionCount) * (metrics.sectionHeaderPt + gap) + 2 * gap + PilaLiveGeometry.hintHeight
+            var height = Double(sectionCount) * (metrics.sectionHeaderPt + 2 * PilaLiveGeometry.cardInset)
+                + 2 * gap + PilaLiveGeometry.hintHeight
             for group in rootGroupByKey.values {
                 height += gap + metrics.parentRowPt
                 let orphan = expandedOrphanKey == group.id ? group.orphanDelegation : nil
@@ -714,13 +712,23 @@ public struct LiveProjection: Equatable, Sendable {
                         group, orphan: orphan, expandedDetailKey: expandedDetailKey, codexAvailable: codexAvailable)
                 }
             }
+            // Pass-through children share a compact register within their section.
+            let relaySections = workspaceRelays.count + (attentionRelays.isEmpty ? 0 : 1)
+            height += Double(relaySections) * gap
+            height += Double(visibleRelays.count - relaySections) * PilaLiveGeometry.relaySpacing
             for relay in visibleRelays {
-                height += gap + 2 * PilaLiveGeometry.relayInset + PilaLiveGeometry.childHeight(relay.item)
+                height += PilaLiveGeometry.childHeight(relay.item)
                 if relay.item.key == expandedDetailKey {
                     height += relay.item.pilaDetailHeight(codexAvailable: codexAvailable)
                 }
             }
-            estHeight = height
+            if orderedRowKeys.isEmpty {
+                // A truly empty deck fits inside chrome. A filter miss retains
+                // both selectors and GLOBAL, and adds a reset card and hint.
+                estHeight = filterCounts.all == 0 ? 0 : height + gap + PilaLiveGeometry.filteredCardHeight
+            } else {
+                estHeight = height
+            }
         } else {
             estHeight = Double(sectionCount) * metrics.sectionHeaderPt
                 + Double(visibleParentCount) * metrics.parentRowPt
@@ -736,7 +744,7 @@ public struct LiveProjection: Equatable, Sendable {
         let listHeight = visualMode == .pila ? pilaContentBudget.map {
             PilaLiveGeometry.listHeight(budget: $0, hasTopology: hasTopology)
         } ?? availableListHeightPt : availableListHeightPt
-        // A short Pila viewport may fit less than a single 114pt pass-through row.
+        // A short Pila viewport may fit less than a single pass-through row.
         let available = listHeight.flatMap { height in
             height.isFinite && (visualMode == .pila ? height >= 0 : height > 0) ? height : nil
         }

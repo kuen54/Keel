@@ -35,10 +35,14 @@ extension PilaRenderHarness {
     mutating func renderPilaLive(_ scene: LiveFixture) {
         switch scene {
         case .sessions:
+            validateSelectors()
             capture("session", fixture(.session))
             let compact = fixture(.session)
             compact.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]))
             capture("session-compact", compact)
+            capture("session-alerts", relayFixture(count: 12))
+            capture("session-passthrough", relayFixture(count: 1))
+            capture("session-empty", relayFixture(count: 0))
 
         case .detailAndScrub:
             let detail = fixture(.session)
@@ -67,7 +71,42 @@ extension PilaRenderHarness {
             replay.sessionStore.deckMode = .blackBox
             precondition(replay.sessionStore.replayState.activeReplay != nil)
             capture("replay", replay)
+            replay.sessionStore.replayState = historicalReplay()
+            validatePlaybackChannels(replay.sessionStore.replayState.timelinePhase.timeline!)
+            capture("replay-history", replay)
+            replay.sessionStore.replayState = .init(indexPhase: .loading(cached: [], generation: 1))
+            capture("replay-loading", replay)
+            replay.sessionStore.replayState = .init(indexPhase: .loaded([], loadedAt: demoDate))
+            capture("replay-empty", replay)
+            replay.sessionStore.replayState = .init(timelinePhase: .unavailable(missionId: "missing"))
+            capture("replay-error", replay)
         }
+    }
+
+    /// Advance within a single work interval without a run loop or timer.
+    /// Neither a cursor tick nor crossing an event via scrub rebuilds the deck.
+    private func validatePlaybackChannels(_ timeline: ReplayTimeline) {
+        let box = ReplayTimelineBox(timeline: timeline, focus: 0.10)
+        box.usesPila = true
+        let index = box.index(for: timeline)
+        box.activeIndex = index
+        _ = box.reduce(.togglePlay(durationSec: timeline.totalDurationSec, isActive: true, reduceMotion: true))
+        var bodies = 0, cursors = 0, epochs = 0
+        let subscriptions = [
+            box.objectWillChange.sink { bodies += 1 },
+            box.cursor.objectWillChange.sink { cursors += 1 },
+            box.epoch.objectWillChange.sink { epochs += 1 }
+        ]
+        defer { subscriptions.forEach { $0.cancel() } }
+        for _ in 0..<8 {
+            _ = box.reduce(.tick(dt: 0.001, timeline: timeline, isActive: true, reduceMotion: true))
+        }
+        precondition(cursors == 8 && bodies == 0 && epochs == 0)
+        _ = box.reduce(.beginScrub)
+        let before = bodies
+        _ = box.reduce(.scrub(progress: 0.50, index: index.scrub))
+        precondition(bodies == before && epochs == 1 && box.cursor.value == 0.50 && box.clock.value == 50)
+        print("Replay channels: 8 ticks, 0 deck updates, 1 crossed event interval")
     }
 
     func validateLive(name: String, suffix: String, store: UsageStore, detail: DelegationKey?) {
@@ -81,14 +120,14 @@ extension PilaRenderHarness {
         let signature = projection.layoutSignature
         let topology = PilaTopologyStripLayout.build(projection: projection, titlesByKey: snapshot.titlesByKey)
         precondition(!signature.isOverflow && signature.hasPilaTopology == topology.shouldShowTopology)
-        precondition(signature.hasPilaTopology == (suffix != "session-compact"))
+        precondition(signature.hasPilaTopology == (suffix != "session-compact" && suffix != "session-empty"))
         let estimate = PilaLiveGeometry.chromeHeight(hasTopology: signature.hasPilaTopology) + Double(signature.pilaListHeightPt)
-        func measure(_ preview: LiveSessionSnapshot) -> CGFloat {
+        func measure(_ preview: LiveSessionSnapshot, status: SessionStatusFilter = filter, expected: Double = estimate) -> CGFloat {
             let deck = SessionTabView(sessionStore: store.sessionStore, visualMode: .pila,
                                       showSourceBadges: store.dataSources.hasMultipleSources,
                                       availableListHeightPt: PilaLiveGeometry.listHeight(
                                           budget: contentBudget, hasTopology: signature.hasPilaTopology),
-                                      previewSnapshot: preview, initialFilter: filter, initialExpandedDetailKey: detail)
+                                      previewSnapshot: preview, initialFilter: status, initialExpandedDetailKey: detail)
                 .environment(\.localizer, loc)
                 .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
                 .environment(\.telemetryStaticRender, true)
@@ -98,18 +137,36 @@ extension PilaRenderHarness {
             let measured = renderer.nsImage!.size
             precondition(measured.width == AGYTheme.panelWidth, "Live width mismatch for \(name)")
             let height = measured.height
-            precondition(abs(height - estimate) <= 0.5, "Live height mismatch \(height) vs \(estimate)")
+            precondition(abs(height - expected) <= 0.5, "Live height mismatch \(height) vs \(expected)")
             return height
         }
         let baseline = measure(snapshot)
+        if suffix == "session-compact" {
+            let filtered = LiveProjection.build(
+                resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
+                filter: .waiting, activeSources: store.dataSources.activeSources,
+                visualMode: .pila, pilaContentBudget: contentBudget)
+            precondition(filtered.filteredLiveCount > 0 && filtered.orderedRowKeys.isEmpty)
+            let resetHeight = PilaLiveGeometry.chromeHeight(hasTopology: false) + Double(filtered.layoutSignature.pilaListHeightPt)
+            let height = measure(snapshot, status: .waiting, expected: resetHeight)
+            print("Live filtered measured \(height)pt, estimated \(resetHeight)pt")
+        }
         print("Live measured \(baseline)pt, estimated \(estimate)pt")
         let roots = projection.orderedRowKeys.compactMap { row -> SessionKey? in
             if case .root(let key) = row { return key }
             return nil
         }
         let children = projection.delegationByKey.values.compactMap(\.childSessionKey)
-        precondition(roots.count == (signature.hasPilaTopology && detail == nil ? 3 : 1))
-        precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
+        switch suffix {
+        case "session-alerts", "session-passthrough":
+            let count = suffix == "session-alerts" ? 12 : 1
+            precondition(roots.isEmpty && children.count == count && projection.filterCounts.waiting == count)
+            precondition(projection.attentionPassthroughRows.count == count)
+        case "session-empty": precondition(roots.isEmpty && children.isEmpty && projection.filteredLiveCount == 0)
+        default:
+            precondition(roots.count == (signature.hasPilaTopology && detail == nil ? 3 : 1))
+            precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
+        }
         var titleCases = [roots]
         if roots.count > 1 { titleCases.append([roots[0]]) }
         if !children.isEmpty { titleCases += [children, roots + children] }
@@ -126,5 +183,91 @@ extension PilaRenderHarness {
             precondition(height == baseline, "Long titles changed height from \(baseline) to \(height)")
         }
         print("Live long titles (\(roots.count) parents, \(children.count) relays): 0px drift @2x")
+    }
+}
+
+private func historicalReplay() -> ReplayStoreState {
+    let anatomy = ReplayPhaseAnatomy(ttftSec: 1.4, decodeSec: 14.2, toolSec: 5.8, gateWaitSec: 0.6)
+    let tracks = [
+        ReplayTrack(id: "review", name: "review", roleLabel: "ROOT", kind: .root, parentTrackId: nil,
+                    depth: 0, modelClass: .carbon, segments: [
+                        .init(id: "work", kind: .work, startSec: 0, endSec: 20, stepCount: 30, estimatedCostUSD: 1),
+                        .init(id: "gate", kind: .work, startSec: 20, endSec: 20.6, stepCount: 1,
+                              digest: .init(gateToolName: "edit_file")),
+                        .init(id: "human", kind: .humanWait, startSec: 21, endSec: 99, stepCount: 0)
+                    ], totalTokens: 1000, outputTokens: 500, estimatedCostUSD: 1, retryCount: 0,
+                    retryWasteUSD: 0, anatomy: anatomy),
+        ReplayTrack(id: "manifest", name: "relay", roleLabel: "WORKER", kind: .swarmWorker, parentTrackId: "review",
+                    depth: 1, modelClass: .other, segments: [
+                        .init(id: "relay", kind: .work, startSec: 5, endSec: 15, stepCount: 0, isSyntheticManifestOnly: true)
+                    ], totalTokens: 0, outputTokens: 0, estimatedCostUSD: 0, retryCount: 0, retryWasteUSD: 0,
+                    source: .codex, isSyntheticManifestOnly: true)
+    ]
+    let timeline = ReplayTimeline(id: "review", title: "Release review", workspaceLabel: "Keel", topology: .swarm,
+                                  dateLabel: "2026-12-02", totalDurationSec: 100, tracks: tracks, beams: [],
+                                  totalCostUSD: 1, totalTokens: 1000, retryWasteUSD: 0, retryWastePercent: 0,
+                                  humanWaitSec: 78, humanWaitPercent: 78, totalRetryLoops: 0, anatomy: anatomy)
+    let summary = ReplayMissionSummary(id: timeline.id, title: timeline.title, workspaceLabel: timeline.workspaceLabel,
+        topology: timeline.topology, startedAt: demoDate.timeIntervalSince1970 - 100,
+        lastActiveAt: demoDate.timeIntervalSince1970, durationSec: 100, trackCount: 2, stepCount: 31, isLive: false)
+    let focus = ReplayDelegationFocusResolution(delegationKey: .init(childSource: .codex, jobId: "verify", round: 1),
+        trackId: "review", beamId: "focus", timestampSec: 50, progress: 0.50)
+    return ReplayStoreState(indexPhase: .loaded([summary], loadedAt: demoDate), timelinePhase: .loaded(timeline),
+                            selectedMissionId: timeline.id, resolvedDelegationFocus: focus)
+}
+
+extension PilaRenderHarness {
+    /// Publish through the same scan callback as populateSessions, with no monitor or timer started.
+    private func relayFixture(count: Int) -> UsageStore {
+        let store = fixture(.session)
+        store.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.codex]))
+        let sessions = store.sessionStore
+        let parent = SessionInfo(pid: 1, sessionId: "owner", cwd: "/Keel", status: .busy)
+        let items: [DelegationItem] = (0..<count).map { i in
+            let key = DelegationKey(childSource: .codex, jobId: "job-\(i)", round: i + 1)
+            var item = DelegationItem(key: key, parentSessionKey: parent.sessionKey,
+                childSessionKey: .init(source: .codex, rawId: key.jobId), childSource: .codex, round: key.round,
+                state: i == 1 ? .failed : .running, kind: i == 1 ? .faultRecord : .matchedLive,
+                urgency: i == 1 ? .error : .waiting,
+                waitReason: i == 0 ? .needsConfirmation : i == 2 ? .needsInput : nil,
+                title: count == 1 ? "Review export" : "Job \(i + 1)")
+            if i == 0 {
+                item.wait = .init(origin: EvidencedWaitOrigin(startedAt: 100, evidence: .observed).measured(at: 280)!,
+                                  visibility: nil)
+            }
+            return item
+        }
+        let resolution = DelegationResolution(sessions: count == 0 ? [] : [parent],
+            delegationsByParent: count == 0 ? [:] : [parent.sessionKey: items],
+            itemByKey: Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0) }))
+        guard let monitor = Mirror(reflecting: sessions).children.compactMap({ $0.value as? SessionMonitor }).first,
+              let publish = Mirror(reflecting: monitor).descendant("onChange") as? (SessionScan) -> Void else {
+            fatalError("SessionMonitor preview callback unavailable")
+        }
+        publish(SessionScan(scannedAt: demoDate.timeIntervalSince1970, sessions: resolution.sessions,
+                            resolution: resolution, labels: [:], enabledSources: demoSources,
+                            sourceAuthEpoch: sessions.liveSnapshot.sourceAuthEpoch))
+        precondition(sessions.liveSnapshot.resolution == resolution)
+        return store
+    }
+
+    private func validateSelectors() {
+        for language in AppLanguage.allCases {
+            let local = Localizer(language: language)
+            let title = PilaType.title.text(local("pilaLiveThroughput"), language: language).fixedSize()
+            let width = ImageRenderer(content: title).nsImage!.size.width
+            print("Throughput \(language.rawValue) \(width)pt")
+            precondition(width <= 146)
+            let selector = PilaTypeSelector(options: SessionStatusFilter.allCases, selection: .waiting,
+                counts: [.all: 999, .running: 999, .waiting: 999, .done: 999], onSelect: { _ in }) {
+                switch $0 {
+                case .all: local("filterAll")
+                case .running: local("filterRunning")
+                case .waiting: local("filterWaiting")
+                case .done: local("filterDone")
+                }
+            }.frame(width: 352).environment(\.telemetryStaticRender, true).environment(\.localizer, local)
+            precondition(ImageRenderer(content: selector).nsImage!.size.height == 28)
+        }
     }
 }

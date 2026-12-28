@@ -195,9 +195,9 @@ extension PilaFoundationTests {
         #expect(!running.hasPilaTopology)
         #expect(all.viewportHeightBucket == 0)
         #expect(running.viewportHeightBucket == all.viewportHeightBucket)
-        #expect(running.pilaListHeightPt == 130)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 178)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 178)
+        #expect(running.pilaListHeightPt == 145)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 234)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 234)
     }
 
     @Test func topology() throws {
@@ -240,8 +240,8 @@ extension PilaFoundationTests {
     }
 }
 
-@Suite("Pila v3.6 · chromatic halftone mist")
-struct PilaV36MistTests {
+@Suite("Pila v4 · monochrome LIVE and replay")
+struct PilaV4LiveTests {
     private func snapshot(_ samples: [Double], current: Double = 95, working: Bool = true,
                           thinking: Bool = false) -> LiveTPSSnapshot {
         .init(currentTPS: current, peakTPS: 999, perSessionTPS: [:], sparkline: samples,
@@ -275,89 +275,85 @@ struct PilaV36MistTests {
         #expect(abs(rising.interpolatedRate(atSamplePosition: 0.5) - 2.0 / 3) < 1e-12)
     }
 
+    private func field(_ input: LiveTPSSnapshot) -> PilaHalftonePathLayout {
+        .build(snapshot: input, width: 190, height: 168, bleed: true)
+    }
+
     @Test func quietGuard() {
         let rates = [50.0, 100, 60]
-        let flat = PilaLiveHalftoneMistLayout.build(snapshot: .idle)
-        let inputs = [snapshot(rates, working: false), snapshot(rates, thinking: true),
+        let flat = field(.idle)
+        let stale = LiveTPSSnapshot(currentTPS: 60, peakTPS: 100, perSessionTPS: [:], sparkline: rates,
+                                    isWorking: true, shouldShowInNotch: true, isStale: true)
+        for input in [snapshot(rates, working: false), snapshot(rates, thinking: true), stale,
                       snapshot(rates, current: 0), snapshot(rates, current: .nan),
-                      snapshot([]), snapshot([0, 0]), snapshot([.nan, -4, .infinity])]
-        let stale = PilaLiveHalftoneMistLayout.build(snapshot: snapshot(rates), isStale: true)
-        for mist in inputs.map({ PilaLiveHalftoneMistLayout.build(snapshot: $0) }) + [stale] {
-            #expect(mist.isFlat && !mist.isActive)
-            #expect(mist.geometryDigest == flat.geometryDigest)
-            #expect(mist.interpolatedRate(atSamplePosition: 1) == 0)
-            #expect(mist.normalizedCrest(atNormalizedX: 0.5) == 0)
-            #expect(mist.frontierBeads.isEmpty && mist.mintSpillWeight(distancePt: 0) == 0)
-            let weight = mist.frontierChromaticWeight(atSamplePosition: 1)
-            #expect(weight.fade == 0 && weight.rampMix == 0)
-            let grid = mist.sampleGrid(width: 224, height: 144)
-            #expect(!grid.isEmpty)
-            #expect(grid.allSatisfy { $0.chromaticOpacity == 0 && $0.mintSpillOpacity == 0 })
-            #expect(grid == flat.sampleGrid(width: 224, height: 144))
+                      snapshot([]), snapshot([0, 0]), snapshot([.nan, -4, .infinity])] {
+            let path = field(input)
+            #expect(input.pilaStreamCandidate == nil)
+            #expect(!path.isActive && path.nodes.isEmpty)
+            #expect(path.geometryDigest == flat.geometryDigest)
+            #expect(path.sampleCount == min(20, input.pilaPresentation.sparkline.count))
+            #expect(!path.dots.isEmpty && path.dots == flat.dots)
+            #expect(path.dots.allSatisfy { $0.density == 0 && $0.diameter == 1 })
         }
     }
 
     @Test func samplingAndCapacity() {
-        let input = snapshot([42, -5, .nan, .infinity, 8])
-        let mist = PilaLiveHalftoneMistLayout.build(snapshot: input, capacity: 4)
-        #expect(mist.samples == [0, 0, 0, 8] && mist.peakSampleTPS == 8)
-        #expect(mist.normalizedCrest(atNormalizedX: 1) == 1)
-        let single = PilaLiveHalftoneMistLayout.build(snapshot: input, capacity: 0)
-        #expect(single.samples == [8] && single.isActive)
-        #expect(single.interpolatedRate(atSamplePosition: 0.5) == 8)
-        #expect(single.frontierBeads.count == 1 && single.frontierBeads.first?.xNorm == 1)
-        for bad in [0.0, -1, .infinity, .nan, .leastNonzeroMagnitude] {
-            #expect(mist.sampleGrid(width: 224, height: 144, pitch: bad).isEmpty)
+        let rates = (0...24).map(Double.init)
+        for n in 1...rates.count {
+            let samples = Array(rates.suffix(n))
+            let path = field(snapshot(samples))
+            #expect(path.sampleCount == min(n, 20))
+            #expect(path.nodes.count == min(n, 8))
+            #expect(path.nodes.last == .init(x: 178, y: 12))
+            for (point, rate) in zip(path.nodes, samples.suffix(8)) {
+                #expect(abs(point.y - (12 + 144 * (1 - rate / 24))) < 1e-9)
+            }
+            #expect(path.geometryDigest == field(snapshot(Array(samples.suffix(8)))).geometryDigest)
         }
+        let path = field(snapshot([-5, .nan, .infinity, 8]))
+        #expect(path.nodes.map(\.y) == [156, 156, 156, 12])
+        #expect(path.dots.contains { $0.density > 0.7 })
+        #expect(path.dots.allSatisfy { (1...4.6).contains($0.diameter) })
     }
 
-    @Test func chromaticFrontier() {
-        let input = snapshot((0...24).map(Double.init))
-        let mist = PilaLiveHalftoneMistLayout.build(snapshot: input, capacity: 40)
-        #expect(mist.samples.count == 20 && mist.samples.first == 5)
-        #expect(mist.frontierStartIndex == 16 && mist.mintSpillRadiusPt == 16)
-        #expect(mist.frontierBeads.map(\.sampleIndex) == [16, 17, 18, 19])
-        #expect(mist.frontierBeads.map(\.isLatest) == [false, false, false, true])
-        for bead in mist.frontierBeads {
-            let index = Double(bead.sampleIndex)
-            #expect(bead.rampMix == (index - 16) / 3)
-            #expect(bead.xNorm == index / 19 && bead.valueNorm == (index + 5) / 24)
-            let weight = mist.frontierChromaticWeight(atSamplePosition: index)
-            #expect(weight.fade == 1 && weight.rampMix == bead.rampMix)
-        }
-        #expect(mist.frontierChromaticWeight(atSamplePosition: 15).fade == 0)
-        #expect(abs(mist.frontierChromaticWeight(atSamplePosition: 15.475).fade - 0.5) < 1e-12)
-        for (requested, expected) in [(0.0, 12.0), (14, 14), (20, 16)] {
-            let layout = PilaLiveHalftoneMistLayout.build(snapshot: input, mintSpillRadiusPt: requested)
-            #expect(layout.mintSpillRadiusPt == expected)
-            let weights = (0...20).map { layout.mintSpillWeight(distancePt: Double($0)) }
-            #expect(weights == weights.sorted(by: >))
-            #expect(weights[0] == 1 && weights[Int(expected)] == 0 && weights[20] == 0)
-            #expect(layout.mintSpillWeight(distancePt: expected - 3.5) == 0.5)
-        }
-        let short = PilaLiveHalftoneMistLayout.build(snapshot: input, frontierSampleCount: 2)
-        #expect(short.frontierBeads.map(\.sampleIndex) == [18, 19])
-        #expect(short.geometryDigest != mist.geometryDigest)
+    @Test func stableStreamAndMostSpecificAlert() throws {
+        let stream = try #require(snapshot([1]).pilaStreamCandidate)
+        #expect(stream == snapshot([56, 3, 99], current: 99).pilaStreamCandidate)
+        #expect(stream.priority == .p2 && stream.semantic == .blue)
+        let key = LiveRowKey.delegation(.init(childSource: .codex, jobId: "same", round: 2))
+        let other = LiveRowKey.delegation(.init(childSource: .codex, jobId: "same", round: 3))
+        #expect(key.pilaAlertKey != other.pilaAlertKey)
+        let row = PilaLiveAlert.confirm.candidate(for: key, faceId: "row", specificity: 3, order: 1)
+        let preview = PilaLiveAlert.confirm.candidate(for: key, faceId: "live-readout", specificity: 2, order: 0)
+        let tab = PilaLiveAlert.confirm.candidate(for: key, faceId: "tab", specificity: 1, order: 0)
+        let later = PilaLiveAlert.input.candidate(for: other, faceId: "second", specificity: 3, order: 2)
+        let fault = PilaLiveAlert.error.candidate(for: other, faceId: "second", specificity: 3, order: 9)
+        #expect(row.semantic == .rose && fault.semantic == .coral)
+        #expect(PilaOrbBudget.grants(for: [tab, preview]) == [preview.id])
+        #expect(PilaOrbBudget.grants(for: [later, stream, tab, preview, row]) == [row.id, stream.id])
+        #expect(PilaOrbBudget.grants(for: [row, preview, tab, fault]) == [fault.id])
     }
 
-    @Test func gaussianEnvelope() throws {
-        let mist = PilaLiveHalftoneMistLayout.build(snapshot: snapshot(Array(repeating: 95, count: 20)))
-        let grid = mist.sampleGrid(width: 224, height: 144)
-        #expect(grid.count == 45 * 29)
-        let crest = 144.0 * (0.91 - 0.77)
-        for dot in grid {
-            let dy = dot.y - crest
-            let distance = dy / (dy < 0 ? 18 : 33)
-            let density = exp(-0.5 * distance * distance)
-            #expect(abs(dot.density - density) < 1e-12)
-            #expect(abs(dot.diameter - (0.96 + 3.85 * density)) < 1e-12)
-            let spill = min(1, max(0, (16 - hypot(dot.x - 212, dy)) / 7))
-            #expect(abs(dot.mintSpillOpacity - 0.96 * spill) < 1e-12)
-            if dot.x < 160 || dot.x > 213 { #expect(dot.chromaticOpacity == 0) }
-        }
-        let tip = try #require(grid.first { $0.x > 207 && $0.y > 20 })
-        #expect(abs(tip.chromaticOpacity - exp(-pow((tip.y - crest) / 9, 2))) < 1e-12)
-        #expect(tip.mintSpillOpacity == 0.96)
+    @Test func bothDetailOwnersDismissBeforePanel() {
+        var stack = PilaEscapeStack()
+        stack.push(id: "panel")
+        stack.push(id: PilaLiveDetail.delegation.rawValue, ownerTrack: "C")
+        stack.push(id: PilaLiveDetail.orphan.rawValue, ownerTrack: "C")
+        #expect(stack.top?.id == PilaLiveDetail.orphan.rawValue)
+        stack.dismissTop()
+        #expect(stack.top?.id == PilaLiveDetail.delegation.rawValue)
+        stack.dismissTop()
+        #expect(stack.top?.id == "panel")
+    }
+
+    @Test func humanGapIsNeverAToolGate() throws {
+        let human = ReplaySegment(id: "human", kind: .humanWait, startSec: 0, endSec: 9, stepCount: 0)
+        let gate = ReplaySegment(id: "tool", kind: .work, startSec: 9, endSec: 10, stepCount: 1,
+                                 digest: .init(gateToolName: "edit_file"))
+        #expect(PilaReplayBand.segment(human) == .humanWait)
+        #expect(PilaReplayBand.segment(gate) == .wait)
+        let folded = try #require(ReplayLogic.foldEpisodes(segments: [human]).first)
+        #expect(PilaReplayBand.episode(folded) == .humanWait)
     }
 }
 

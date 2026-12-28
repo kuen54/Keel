@@ -589,3 +589,75 @@ public struct PilaReplayPhaseRulerLayout: Hashable, Sendable {
         return Self(recordedTotalSec: total, tickBudget: budget, segments: segments, digest: digest.value)
     }
 }
+
+// MARK: - Track C presentation policy
+
+extension LiveTPSSnapshot {
+    var pilaStreamCandidate: PilaOrbCandidate? {
+        let live = pilaPresentation
+        guard live.isWorking, !live.isPrefillThinking, live.currentTPS.isFinite, live.currentTPS > 0,
+              live.sparkline.contains(where: { $0.isFinite && $0 > 0 }) else { return nil }
+        return .init(id: "live-stream-frontier", priority: .p2, semantic: .blue, faceId: "live-halftone")
+    }
+}
+
+extension LiveRowKey {
+    /// Stable across status, hover, expansion, filtering and pass-through.
+    var pilaAlertKey: String {
+        switch self {
+        case .root(let key): "live-root-\(key.source.rawValue)-\(key.rawId)"
+        case .delegation(let key): "live-child-\(key.childSource.rawValue)-\(key.round)-\(key.jobId)"
+        case .more(let key): "live-more-\(key.source.rawValue)-\(key.rawId)"
+        }
+    }
+}
+
+extension PilaLiveAlert {
+    func candidate(for row: LiveRowKey, faceId: String, specificity: Int, order: Int) -> PilaOrbCandidate {
+        let severity: Int
+        switch self {
+        case .error: severity = 4
+        case .stalled: severity = 3
+        case .confirm, .input: severity = 2
+        case .waiting: severity = 1
+        }
+        let key = row.pilaAlertKey
+        return .init(id: "\(key)-\(specificity)", priority: .p1, semantic: severity >= 3 ? .coral : .rose,
+                     faceId: faceId, dedupKey: key, specificity: specificity,
+                     rank: severity * 1_000_000 - min(999_999, max(0, order)))
+    }
+}
+
+enum PilaLiveDetail: String, CaseIterable, Sendable {
+    case delegation = "live-delegation-detail"
+    case orphan = "live-orphan-detail"
+
+    /// A retained expansion key must not intercept Escape after its row
+    /// leaves the active projection (filter, source or round changed).
+    func isVisible(in signature: LiveLayoutSignature) -> Bool {
+        switch self {
+        case .delegation: signature.hasExpandedDetail
+        case .orphan: signature.hasExpandedOrphanDetail
+        }
+    }
+}
+
+/// ReplayLogic's legacy .gateWait episode groups *human* gaps. Only a
+/// measured gate tool or the anatomy's gateWaitSec evidences a tool gate.
+enum PilaReplayBand: String, Equatable, Sendable {
+    case work, wait, retry, verify, humanWait
+
+    static func segment(_ segment: ReplaySegment) -> Self {
+        if segment.kind == .humanWait { return .humanWait }
+        if segment.kind == .retryLoop || segment.isError || segment.errorCount > 0 { return .retry }
+        if segment.digest?.gateToolName != nil { return .wait }
+        return segment.kind == .verify ? .verify : .work
+    }
+
+    static func episode(_ episode: ReplayEpisode) -> Self {
+        if episode.kind == .gateWait { return .humanWait }
+        if episode.errorCount > 0 { return .retry }
+        if episode.digest?.gateToolName != nil { return .wait }
+        return episode.kind == .verifyFix ? .verify : .work
+    }
+}

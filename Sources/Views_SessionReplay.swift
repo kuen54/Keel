@@ -10,7 +10,7 @@ struct ReplayKeyboardTrigger: Equatable { let id: UInt64, command: ReplayKeyboar
 
 // The clock, playhead and deck have different invalidation rates. Only the
 // small cursor canvases subscribe to every tick.
-private final class ReplayValue<Value: Equatable>: ObservableObject {
+final class ReplayValue<Value: Equatable>: ObservableObject {
     @Published private(set) var value: Value
     init(_ value: Value) { self.value = value }
     func update(_ next: Value) {
@@ -18,13 +18,13 @@ private final class ReplayValue<Value: Equatable>: ObservableObject {
     }
 }
 
-private struct ReplayReadout<Value: Equatable, Content: View>: View {
+struct ReplayReadout<Value: Equatable, Content: View>: View {
     @ObservedObject var channel: ReplayValue<Value>
     @ViewBuilder let content: (Value) -> Content
     var body: some View { content(channel.value) }
 }
 
-private final class ReplayTimelineBox: ObservableObject {
+final class ReplayTimelineBox: ObservableObject {
     let objectWillChange = ObservableObjectPublisher()
     var activeIndex: ReplayTimelineIndex? {
         didSet { syncEpoch() }
@@ -32,6 +32,13 @@ private final class ReplayTimelineBox: ObservableObject {
     var isActive = false, reduceMotion = false, hapticsEnabled = false, usesPila = false
     var lastTickUptime: TimeInterval = 0
     private(set) var playback: ReplayPlaybackState
+    enum Edge {
+        case start, inside, end
+        init(_ progress: Double) {
+            self = progress <= 0 ? .start : progress >= 1 ? .end : .inside
+        }
+    }
+    let edges: ReplayValue<Edge>
     let cursor: ReplayValue<Double>
     let clock: ReplayValue<Double>
     let epoch = ReplayValue<Int?>(nil)
@@ -45,6 +52,7 @@ private final class ReplayTimelineBox: ObservableObject {
         let initial = focus ?? timeline.map(ReplayPlaybackState.suggestedInitialProgress) ?? 0
         let duration = timeline?.totalDurationSec ?? 0
         playback = ReplayPlaybackState(progress: initial, loadedTimelineId: timeline?.id, loadedDurationSec: duration)
+        edges = ReplayValue(Edge(playback.progress))
         cursor = ReplayValue(playback.progress)
         clock = ReplayValue(floor(playback.progress * duration))
     }
@@ -63,6 +71,7 @@ private final class ReplayTimelineBox: ObservableObject {
         let effects = ReplayPlaybackMachine.reduce(&playback, event: event)
         guard playback != previous else { return effects }
         let seconds = playback.progress * playback.loadedDurationSec
+        edges.update(Edge(playback.progress))
         cursor.update(playback.progress)
         clock.update(floor(seconds))
         if usesPila { syncEpoch() }
@@ -79,7 +88,7 @@ private struct ReplayPlaybackGate: Equatable {
     let isActive, reduceMotion, usesPila: Bool
 }
 
-private final class ReplayTimelineIndex {
+final class ReplayTimelineIndex {
     struct Connector {
         let timestampSec: Double
         let fromIndex, toIndex: Int
@@ -382,7 +391,7 @@ private final class ReplayRadarHoverModel: ObservableObject {
     }
 }
 
-private struct ReplayWaterfallHoverTarget: Equatable {
+struct ReplayWaterfallHoverTarget: Equatable {
     let trackId: String
     let isOverBar: Bool
     let segmentId: String?
@@ -391,7 +400,7 @@ private struct ReplayWaterfallHoverTarget: Equatable {
 }
 
 @MainActor
-private final class ReplayWaterfallHoverModel: ObservableObject {
+final class ReplayWaterfallHoverModel: ObservableObject {
     @Published private(set) var target: ReplayWaterfallHoverTarget? = nil
 
     private weak var sampledIndex: ReplayTimelineIndex?
@@ -546,40 +555,20 @@ struct SessionReplayDeckView: View {
         switch theme.visualMode {
         case .classic, .instrument: legacyDeck
         case .pila:
-            VStack(spacing: 8) {
-                if sessionStore.isReplayIndexLoading && missions.isEmpty && timelinePhase.timeline == nil {
-                    PilaSkeletonCard(title: loc("replayLoadingIndex"))
-                } else if let notice = sessionStore.activeReplayTargetNotice, timelinePhase == .idle || timelinePhase.isUnavailable {
-                    if !missions.isEmpty { PilaCard(tone: .cool) { missionSelectorStrip } }
-                    PilaStateCard(glyph: .flag, title: loc(notice.localizationKey))
-                } else if missions.isEmpty && timelinePhase == .idle {
-                    PilaStateCard(title: loc("replayEmpty"))
-                } else {
-                    PilaCard(tone: .cool) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            missionSelectorStrip
-                            if let notice = sessionStore.activeReplayTargetNotice {
-                                replayTargetNoticeBanner(notice)
-                            }
-                            if case .loaded(let tl) = timelinePhase {
-                                let index = timerBox.index(for: tl)
-                                scrubberSection(tl: tl, progress: progress, currentSec: progress * max(0, tl.totalDurationSec),
-                                                scrub: index.scrub)
-                            }
-                        }
-                        .padding(.vertical, 5)
-                    }
-                    switch timelinePhase {
-                    case .loaded(let tl): replayBody(for: tl)
-                    case .loading: PilaSkeletonCard(title: loc("replayLoadingTimeline"))
-                    case .unavailable: PilaStateCard(glyph: .flag, title: loc("replayTimelineUnavailable"))
-                    case .idle: PilaStateCard(title: loc("replayEmpty"))
-                    }
-                }
-                monoText(loc("replayColophonHint"), 8.5, color: theme.pila.readableMetaInk)
-                    .padding(.bottom, 4)
-            }
-            .padding(.horizontal, 12)
+            PilaReplayDeck(
+                missions: missions, current: currentMissionIndex, phase: timelinePhase,
+                loading: sessionStore.isReplayIndexLoading, notice: sessionStore.activeReplayTargetNotice,
+                focus: sessionStore.activeReplayDelegationFocus, timer: timerBox,
+                hover: hoverBox.waterfallHover, folded: $episodeFoldingEnabled,
+                active: isPlaybackActive, reduceMotion: reduceMotion,
+                select: { id in
+                    CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
+                    sessionStore.selectReplayMission(id)
+                },
+                retry: { sessionStore.refreshBlackBox() },
+                dispatch: dispatchPlayback, seek: seekImmediate, seekTrack: seekToTrack
+            )
+
         }
     }
 
@@ -686,15 +675,8 @@ struct SessionReplayDeckView: View {
             HairlineRule(showCrosshairs: false)
             forensicsKPIStrip(tl: tl)
         case .pila:
-            PilaCard(tone: .warm) {
-                VStack(spacing: 4) {
-                    ReplayReadout(channel: timerBox.epoch) { _ in
-                        waterfall(index: index, legacy: nil)
-                    }
-                    forensicsKPIStrip(tl: tl)
-                }
-                .padding(.vertical, 5)
-            }
+            EmptyView()
+
         }
     }
 
@@ -848,7 +830,7 @@ struct SessionReplayDeckView: View {
                 HStack(spacing: 6) {
                     switch theme.visualMode {
                     case .pila:
-                        PilaOvalBadge(text: topology.badgeCode, tone: .cool).fixedSize()
+                        EmptyView()
                     case .classic, .instrument:
                         let topoCol: Color = topology == .swarm ? theme.accent
                             : (topology == .dynamicWorkflow ? (theme.isDark ? Color(rgb: 0x75A8E6) : Color(rgb: 0x3D6BA8))
@@ -881,11 +863,8 @@ struct SessionReplayDeckView: View {
                     }
                     switch theme.visualMode {
                     case .pila:
-                        Text(title).font(.system(size: 16, weight: .medium)).tracking(-0.3)
-                            .foregroundStyle(theme.pila.inkPrimary).lineLimit(1).truncationMode(.tail)
-                        if summary?.isLive == true {
-                            PilaOvalBadge(text: loc("replayLivePill"), tone: .cool).fixedSize()
-                        }
+                        EmptyView()
+
                     case .classic, .instrument:
                         monoText(title, 10.5, weight: .semibold, color: theme.inkPrimary).lineLimit(1).truncationMode(.tail)
                         if summary?.isLive == true { DiamondTagBadge(text: loc("replayLivePill"), color: theme.signalGreen, fontSize: 6.5, showDiamond: false, tracking: 0.5).fixedSize() }
@@ -1295,20 +1274,7 @@ struct SessionReplayDeckView: View {
                 GeometryReader { geo in
                     ZStack {
                         scrubberCanvas(tl: tl, progress: theme.usesPilaReplay ? 0 : progress, waits: scrub.waits, retries: scrub.retries).allowsHitTesting(false)
-                        if theme.usesPilaReplay {
-                            ReplayReadout(channel: timerBox.cursor) { fraction in
-                                let width = geo.size.width
-                                let x = fraction * width
-                                let y = geo.size.height - 9
-                                ZStack {
-                                    Rectangle().fill(theme.pila.inkPrimary)
-                                        .frame(width: x, height: 2).position(x: x / 2, y: y)
-                                    PilaGlowDot(color: theme.pila.glowIndigo, size: 14)
-                                        .position(x: min(width - 3.5, max(3.5, x)), y: y)
-                                }
-                                .allowsHitTesting(false)
-                            }
-                        }
+
                         if !isStaticRender {
                             Color.clear.contentShape(Rectangle()).pointingCursor("replay-scrubber")
                                 .onDisappear { dispatchPlayback(.endScrub(isActive: isPlaybackActive, reduceMotion: reduceMotion)) }
@@ -1327,21 +1293,14 @@ struct SessionReplayDeckView: View {
                     monoText("00:00", 7.5, color: theme.inkMuted, tabular: true)
                     Spacer(minLength: 4)
                     HStack(spacing: 4) {
-                        if theme.usesPilaReplay {
-                            ReplayReadout(channel: timerBox.clock) { seconds in
-                                monoText("\(ReplayLogic.formatClock(seconds)) / \(ReplayLogic.formatClock(tl.totalDurationSec))",
-                                         8, weight: .semibold, color: theme.pila.inkPrimary, tabular: true).lineLimit(1)
-                            }
-                        } else {
-                            monoText("▲ \(ReplayLogic.formatClock(currentSec)) / \(ReplayLogic.formatClock(tl.totalDurationSec))",
-                                     8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
-                        }
+
+                        monoText("▲ \(ReplayLogic.formatClock(currentSec)) / \(ReplayLogic.formatClock(tl.totalDurationSec))",
+                                 8, weight: .semibold, color: theme.accent, tabular: true).lineLimit(1)
+
                         if playback.isPlaying && !isStaticRender && playback.isSkippingIdle {
-                            if theme.usesPilaReplay {
-                                PilaOvalBadge(text: loc("replaySmartSkipPill"), tone: .cool).fixedSize()
-                            } else {
-                                DiamondTagBadge(text: loc("replaySmartSkipPill"), color: theme.signalAmber, fontSize: 6.4, showDiamond: false, tracking: 0.3).fixedSize()
-                            }
+
+                            DiamondTagBadge(text: loc("replaySmartSkipPill"), color: theme.signalAmber, fontSize: 6.4, showDiamond: false, tracking: 0.3).fixedSize()
+
                         }
                     }
                     Spacer(minLength: 4)
@@ -1372,8 +1331,8 @@ struct SessionReplayDeckView: View {
                     ctx.fillRect(CGRect(x: x0, y: railY - 2, width: min(max(minW, CGFloat(s.endSec / total) * cw - x0), cw - x0), height: railH), color: color)
                 }
             }
-            let waitInk = theme.usesPilaReplay ? theme.pila.readableMetaInk : theme.signalAmber
-            let retryInk = theme.usesPilaReplay ? theme.pila.inkPrimary : theme.signalRed
+            let waitInk = theme.signalAmber
+            let retryInk = theme.signalRed
             fillSpans(waits, minW: 2.5, color: waitInk.opacity(theme.isDark ? 0.60 : 0.55))
             fillSpans(retries, minW: 3.0, color: retryInk.opacity(theme.isDark ? 0.72 : 0.62))
             func drawPin(_ seg: ReplaySegment?, tag: String, charW: CGFloat, color: Color, avoid: CGRect?) -> CGRect? {
@@ -1583,20 +1542,8 @@ private struct ReplayWaterfallSection: View, Equatable {
     }
 
     private let rowSpacing: CGFloat = 4
-    @Namespace private var pilaViewport
+
     @Environment(\.layoutDirection) private var layoutDirection
-
-    private struct PilaRowsSpanKey: PreferenceKey {
-        struct Span: Equatable {
-            let minX, width: CGFloat
-            var maxX: CGFloat { minX + width }
-        }
-
-        static var defaultValue: Span? { nil }
-        static func reduce(value: inout Span?, nextValue: () -> Span?) {
-            value = nextValue() ?? value
-        }
-    }
 
     let index: ReplayTimelineIndex
     let indexID: ObjectIdentifier
@@ -1710,37 +1657,14 @@ private struct ReplayWaterfallSection: View, Equatable {
                 )
             }
         }
-        .background {
-            if theme.usesPilaReplay {
-                ZStack {
-                    VStack(spacing: rowSpacing) {
-                        ForEach(tl.tracks) { track in
-                            let selected = focusedTrackId == track.id || effHoverTrack == track.id
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(selected ? theme.pila.cardElevated : .clear)
-                                .padding(.horizontal, -6)
-                        }
-                    }
-                    if !index.crossTrackConnectors.isEmpty { pilaConnectors }
-                    if tl.tracks.count > 1 { pilaCursor(.gaps) } else { pilaCursor(.row) }
-                }
-                .allowsHitTesting(false)
-            }
-        }
+
         .overlay { if !theme.usesPilaReplay { waterfallCursor } }
 
         let viewport = Group {
             if tl.tracks.count > 5 && !isStaticRender {
                 ScrollView(.vertical, showsIndicators: true) {
-                    rows.background {
-                        if theme.usesPilaReplay {
-                            GeometryReader { geometry in
-                                let frame = geometry.frame(in: .named(pilaViewport))
-                                Color.clear.preference(key: PilaRowsSpanKey.self,
-                                                       value: .init(minX: frame.minX, width: frame.width))
-                            }
-                        }
-                    }
+                    rows
+
                 }
                 .frame(maxHeight: 116)
             } else {
@@ -1751,33 +1675,8 @@ private struct ReplayWaterfallSection: View, Equatable {
         VStack(alignment: .leading, spacing: 6) {
             switch theme.visualMode {
             case .pila:
-                let selecting = explicitID != nil || isScrubbing
-                let ruler = selecting ? inspectedTrack.flatMap { index.pilaRulers[$0.id] } : nil
-                HStack(spacing: 6) {
-                    monoText(loc("replayWaterfallTitle"), 8.5, weight: .medium, color: theme.pila.readableMetaInk,
-                             tracking: ruler != nil && canFoldEpisodes ? 0.25 : 0.8)
-                        .lineLimit(1).minimumScaleFactor(0.94)
-                    Spacer(minLength: 4)
-                    if let ruler {
-                        PilaReplayRecorded(total: ruler.recordedTotalSec, thinkingShare: inspectedTrack?.anatomy?.thinkingShare,
-                                           theme: theme, loc: loc).equatable()
-                    }
-                    if canFoldEpisodes {
-                        ReplayEpisodeFoldToggleChip(isEpisodeMode: isEpisodeMode, onToggle: toggleEpisodes)
-                    }
-                }
-                Group {
-                    if let ruler {
-                        PilaReplayPhaseRuler(layout: ruler, theme: theme, loc: loc).equatable()
-                    } else if showInlineAnatomy, inspectedTrack?.isSyntheticManifestOnly != true,
-                              let text = pilaAnatomyText(inspectedAnatomy, span: inspectedSpan, loc: loc) {
-                        monoText(text, 8, color: theme.pila.inkSecondary, tabular: true).lineLimit(1)
-                    } else {
-                        pilaLegend(episodes: isEpisodeMode)
-                    }
-                }
-                // Keep row hit targets stationary as hover swaps the legend for a ruler.
-                .frame(height: !isStaticRender && !index.pilaRulers.isEmpty ? PilaReplayPhaseRuler.height : nil)
+                EmptyView()
+
             case .classic, .instrument:
                 PlateHeaderRow(index: "04.2", title: loc("replayWaterfallTitle")) {
                     HStack(spacing: 6) {
@@ -1815,26 +1714,8 @@ private struct ReplayWaterfallSection: View, Equatable {
                 }
                 .frame(height: canFoldEpisodes ? 14 : 12)
             }
-            if theme.usesPilaReplay {
-                // Legacy scrollers reserve horizontal space. Only the overlay consumes
-                // the rows' span, so it cannot resize the viewport or feed back into layout.
-                viewport
-                    .padding(.top, 5)
-                    .overlayPreferenceValue(PilaRowsSpanKey.self) { span in
-                        GeometryReader { viewport in
-                            // The span is measured from the left, but leading mirrors in RTL.
-                            let leading = span.map {
-                                layoutDirection == .rightToLeft ? max(0, viewport.size.width - $0.maxX) : $0.minX
-                            } ?? 0
-                            pilaCursor(.cap)
-                                .frame(width: span?.width, height: 5)
-                                .padding(.leading, leading)
-                        }
-                    }
-                    .coordinateSpace(name: pilaViewport)
-            } else {
-                viewport
-            }
+            viewport
+
             HStack(spacing: 6) {
                 Spacer().frame(width: labelColW)
                 HStack(spacing: 0) {
@@ -1855,62 +1736,6 @@ private struct ReplayWaterfallSection: View, Equatable {
         .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
-    // Match the row HStack exactly. The same leading/trailing columns mirror
-    // in RTL, and the plot inherits the actual scrolled content width.
-    private var pilaConnectors: some View {
-        HStack(spacing: 6) {
-            Color.clear.frame(width: labelColW)
-            Canvas { context, size in
-                guard tl.totalDurationSec > 0, size.width > 0, !tl.tracks.isEmpty else { return }
-                let pitch = (size.height + rowSpacing) / CGFloat(tl.tracks.count)
-                for marker in index.crossTrackConnectors {
-                    let ink = marker.isCrossSource ? theme.pila.signalTextBlue : theme.pila.inkSecondary
-                    let x = CoreKit.clamp01(marker.timestampSec / tl.totalDurationSec) * size.width
-                    let direction: CGFloat = marker.toIndex > marker.fromIndex ? 1 : -1
-                    let inset = max(0, (pitch - rowSpacing) / 2 - 1)
-                    let start = CGFloat(marker.fromIndex) * pitch + inset + 1 + direction * inset
-                    let end = CGFloat(marker.toIndex) * pitch + inset + 1 - direction * inset
-                    context.strokeLine(CGPoint(x: x, y: start), CGPoint(x: x, y: end),
-                                       color: ink.opacity(0.48), lineWidth: 0.8)
-                    for y in [start, end] {
-                        context.fill(Path(ellipseIn: CGRect(x: x - 1.6, y: y - 1.6, width: 3.2, height: 3.2)),
-                                     with: .color(ink))
-                    }
-                }
-            }
-            Color.clear.frame(width: costColW)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private enum PilaCursorPart { case cap, row, gaps }
-
-    // One observer for the stationary cap, one for the entire scrolling
-    // stem. Draw the row and gap portions as a single continuous stroke.
-    private func pilaCursor(_ part: PilaCursorPart) -> some View {
-        HStack(spacing: 6) {
-            Color.clear.frame(width: labelColW)
-            ReplayReadout(channel: cursor) { progress in
-                Canvas { ctx, size in
-                    guard size.width > 4, size.height > 0 else { return }
-                    let x = min(max(1, CGFloat(progress) * size.width), size.width - 1)
-                    let ink = theme.pila.inkPrimary
-                    switch part {
-                    case .cap:
-                        ctx.fillTriangle(CGPoint(x: x - 3, y: 0), CGPoint(x: x + 3, y: 0),
-                                         CGPoint(x: x, y: size.height), color: ink)
-                    case .row, .gaps:
-                        ctx.strokeLine(CGPoint(x: x, y: 0), CGPoint(x: x, y: size.height), color: ink, lineWidth: 1.25)
-                    }
-                }
-            }
-            Color.clear.frame(width: costColW)
-        }
-        .allowsHitTesting(false)
-    }
-
-
     private var waterfallCursor: some View {
         HStack(spacing: 6) {
             Color.clear.frame(width: labelColW)
@@ -1930,26 +1755,6 @@ private struct ReplayWaterfallSection: View, Equatable {
         CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
         waterfallHover.clear()
         onToggleEpisodes()
-    }
-
-    private func pilaLegend(episodes: Bool) -> some View {
-        let entries: [(String, PilaReplayBand)] = episodes
-            ? [("replayEpisodeExplore", .explore), ("replayEpisodeImplement", .work),
-               ("replayEpisodeVerifyFix", .verify), ("replayEpisodeWait", .wait)]
-            : [("replayLegendWork", .work), ("replayLegendWait", .wait),
-               ("replayLegendRetry", .retry), ("replayLegendVerify", .verify)]
-        return HStack(spacing: 12) {
-            ForEach(entries, id: \.0) { key, band in
-                HStack(spacing: 4) {
-                    Canvas { context, size in
-                        band.draw(in: &context, rect: CGRect(origin: .zero, size: size), tokens: theme.pila)
-                    }
-                    .frame(width: 12, height: 6)
-                    monoText(loc(key), 8, color: theme.pila.readableMetaInk)
-                }
-            }
-        }
-        .lineLimit(1)
     }
 
     private func episodeKindStyle(_ ep: ReplayEpisode) -> (code: String, color: Color) {
@@ -2137,17 +1942,9 @@ private struct ReplayWaterfallSection: View, Equatable {
         }()
 
         // Exact 76pt track label column: 4.5pt dot + 3.5pt gap + 12pt icon + 3.5pt gap + 52.5pt text (never invades 42pt cost column).
-        let pilaDot: Color = {
-            switch liveState {
-            case .idle: return theme.pila.decorativeInk
-            case .working, .verify: return theme.pila.signalTextBlue
-            case .retrying: return theme.pila.signalTextRed
-            case .waiting: return theme.pila.signalTextAmber
-            case .done: return theme.pila.inkSecondary
-            }
-        }()
+
         let labelView = HStack(spacing: isCross ? 3.5 : 5) {
-            Circle().fill(theme.usesPilaReplay ? pilaDot : dotCol).frame(width: 4.5, height: 4.5)
+            Circle().fill(dotCol).frame(width: 4.5, height: 4.5)
             if isCross {
                 AgentSourceIcon(source: track.source, size: 12, color: (isFocusedTarget || hov) ? theme.inkPrimary : theme.inkSecondary)
                     .equatable()
@@ -2247,151 +2044,6 @@ private struct ReplayWaterfallSection: View, Equatable {
     }
 }
 
-// MARK: - Pila selected-track phase ruler
-
-private extension PilaReplayPhaseRulerLayout.Kind {
-    var labelKey: String {
-        switch self {
-        case .ttft: "pilaPhaseTTFT"
-        case .decode: "pilaPhaseDecode"
-        case .tool: "pilaPhaseTool"
-        case .gateWait: "pilaPhaseGate"
-        }
-    }
-
-    func ink(_ tokens: PilaSurfaceTokens) -> Color {
-        switch self {
-        case .ttft: Color(rgb: tokens.isDark ? 0x8E939E : 0x6A6C70)
-        case .decode: tokens.ceramicCobalt
-        case .tool: tokens.ceramicIndigo
-        case .gateWait: tokens.signalTextRed
-        }
-    }
-}
-
-private func pilaPhaseDuration(_ seconds: Double) -> String {
-    if seconds < 0.001 { return "<1ms" }
-    if seconds < 0.1 { return String(format: "%.0fms", seconds * 1000) }
-    if seconds >= 10_000 { return String(format: "%.3gh", seconds / 3600) }
-    return String(format: "%.1fs", seconds)
-}
-
-private func pilaThinkingLabel(_ share: Double?) -> String? {
-    guard let share, share > 0 else { return nil }
-    return share < 0.01 ? "THK <1%" : String(format: "THK %.0f%%", 100 * share)
-}
-
-private struct PilaReplayRecorded: View, Equatable {
-    let total: Double
-    let thinkingShare: Double?
-    let theme: AGYTheme
-    let loc: Localizer
-
-    var body: some View {
-        HStack(spacing: 10) {
-            if let label = pilaThinkingLabel(thinkingShare) {
-                monoText(label, 8, color: theme.pila.readableMetaInk, tabular: true)
-            }
-            monoText(String(format: loc("pilaReplayRecordedFmt"), pilaPhaseDuration(total)),
-                     8, weight: .medium, color: theme.pila.readableMetaInk, tabular: true)
-        }
-        .fixedSize()
-    }
-}
-
-private struct PilaReplayPhaseRuler: View, Equatable {
-    static let height: CGFloat = 35
-    let layout: PilaReplayPhaseRulerLayout
-    let theme: AGYTheme
-    let loc: Localizer
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layout.digest == rhs.layout.digest && lhs.theme.cacheKey == rhs.theme.cacheKey && lhs.loc == rhs.loc
-    }
-
-    private var explanation: String {
-        let exclusion = switch loc.language {
-        case .en: "Shares of recorded time exclude unrecorded and idle gaps."
-        case .zhHans: "占比按记录累计时长计算，未记录时段和空闲间隔不计入。"
-        case .zhHant: "佔比按記錄累計時間計算，未記錄時段和閒置間隔不計入。"
-        case .ja: "割合は記録時間に対するものです。未記録の時間とアイドル時間は含みません。"
-        }
-        func precise(_ seconds: Double) -> String { String(format: "%.15gs", seconds) }
-        let total = String(format: loc("pilaReplayRecordedFmt"), precise(layout.recordedTotalSec))
-        let phases = layout.segments.map { segment in
-            let percent = segment.share < 0.0001 ? "<0.01%" : String(format: "%.2f%%", segment.share * 100)
-            return "\(loc(segment.kind.labelKey)) \(precise(segment.seconds)) (\(percent))"
-        }
-        return ([total] + phases + [exclusion]).joined(separator: "\n")
-    }
-
-    var body: some View {
-        let tokens = theme.pila
-        let description = explanation
-        HStack(spacing: 10) {
-            Canvas { context, size in
-                let pitch = size.width / CGFloat(layout.tickBudget)
-                for segment in layout.segments {
-                    let ink = segment.kind.ink(tokens)
-                    for offset in 0..<segment.tickCount {
-                        let x = CGFloat(segment.firstTickIndex + offset) * pitch + 0.5
-                        let tick = CGRect(x: x, y: 0, width: 1.5, height: 8)
-                        context.fill(Path(roundedRect: tick, cornerRadius: 0.75), with: .color(ink))
-                    }
-                }
-            }
-            .frame(width: 84, height: 8)
-            HStack(spacing: 4) {
-                ForEach(layout.segments, id: \.kind) { segment in
-                    VStack(alignment: .leading, spacing: 0) {
-                        monoText(loc(segment.kind.labelKey), 8, color: tokens.inkSecondary)
-                        monoText(pilaPhaseDuration(segment.seconds), 9.5, weight: .semibold,
-                                 color: tokens.inkPrimary, tabular: true)
-                    }
-                    .padding(.leading, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(segment.kind.ink(tokens)).frame(width: 1.5, height: 21)
-                    }
-                }
-            }
-            .lineLimit(1)
-        }
-        .environment(\.layoutDirection, .leftToRight)
-        .padding(.horizontal, 9)
-        .frame(height: Self.height)
-        .background(tokens.cardElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(description)
-        .help(description)
-    }
-}
-
-// The legacy anatomy formatter always prints three durations, including
-// absent ones. Keep the Pila fallback sparse even for token-only tracks.
-private func pilaAnatomyText(_ anatomy: ReplayPhaseAnatomy?, span: ReplaySegment?, loc: Localizer) -> String? {
-    var parts: [String] = []
-    if span?.isError == true || (span?.errorCount ?? 0) > 0 || (anatomy?.errorStepCount ?? 0) > 0 {
-        parts.append("ERR")
-    }
-    let measurements: [(PilaReplayPhaseRulerLayout.Kind, Double?)] = [
-        (.ttft, anatomy?.ttftSec ?? span?.ttftSec), (.decode, anatomy?.decodeSec ?? span?.decodeSec),
-        (.tool, anatomy?.toolSec), (.gateWait, anatomy?.gateWaitSec)
-    ]
-    for (kind, seconds) in measurements {
-        if let seconds, seconds.isFinite, seconds > 0 {
-            parts.append("\(loc(kind.labelKey)) \(pilaPhaseDuration(seconds))")
-        }
-    }
-    if let label = pilaThinkingLabel(anatomy?.thinkingShare) {
-        parts.append(label)
-    } else if let span, span.thinkingTokens > 0 {
-        parts.append("THK \(formatTokensShort(span.thinkingTokens).uppercased())")
-    }
-    if let tool = span?.toolName ?? anatomy?.dominantToolName { parts.append(shortDisplayLabel(tool, maxLen: 14)) }
-    return parts.isEmpty ? nil : parts.joined(separator: " · ")
-}
-
 private struct ReplayDigestSurface: ViewModifier {
     let barColor: Color
     @Environment(\.agyTheme) private var theme
@@ -2399,8 +2051,8 @@ private struct ReplayDigestSurface: ViewModifier {
     func body(content: Content) -> some View {
         switch theme.visualMode {
         case .pila:
-            content.frame(height: 44)
-                .background(theme.pila.cardElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            EmptyView()
+
         case .classic, .instrument:
             content.frame(height: 34)
                 .background(theme.surface.opacity(theme.isDark ? 0.72 : 0.65))
@@ -2419,7 +2071,7 @@ private struct ReplayDigestTag: ViewModifier {
 
     func body(content: Content) -> some View {
         switch theme.visualMode {
-        case .pila: content.background(theme.pila.cardWarm, in: Capsule())
+        case .pila: EmptyView()
         case .classic, .instrument:
             content.background(fill.opacity(theme.isDark ? 0.16 : 0.10))
                 .overlay(Rectangle().stroke(edge.opacity(opacity), lineWidth: 0.55))
@@ -2440,11 +2092,8 @@ private struct ReplayEpisodeFoldToggleChip: View {
         let visual = Group {
             switch theme.visualMode {
             case .pila:
-                monoText(loc(isEpisodeMode ? "replayModeEpisodes" : "replayModeSteps"), 8.5, weight: .medium,
-                         color: isEpisodeMode || hov ? theme.pila.inkPrimary : theme.pila.inkSecondary)
-                    .padding(.horizontal, 8).frame(height: 24)
-                    .background(hov ? theme.pila.cardCool : theme.pila.cardElevated, in: Capsule())
-                    .fixedSize()
+                EmptyView()
+
             case .classic, .instrument:
                 HStack(spacing: 3) {
                     Rectangle().fill(isEpisodeMode ? theme.accent : theme.inkMuted.opacity(0.55)).frame(width: 3.5, height: 3.5)
@@ -2494,7 +2143,7 @@ private func replayEpisodePriority(_ ep: ReplayEpisode) -> Int {
     }
 }
 
-private func replayBestOverlappingEpisode(in episodes: [ReplayEpisode], at sec: Double) -> ReplayEpisode? {
+func replayBestOverlappingEpisode(in episodes: [ReplayEpisode], at sec: Double) -> ReplayEpisode? {
     guard sec.isFinite else { return nil }
     var best: ReplayEpisode?
     var bestPrio = -1
@@ -2508,7 +2157,7 @@ private func replayBestOverlappingEpisode(in episodes: [ReplayEpisode], at sec: 
     return best
 }
 
-private func replayInspectedEpisode(
+func replayInspectedEpisode(
     in timeline: ReplayTimeline,
     episodesByTrack: [String: [ReplayEpisode]],
     currentSec: Double,
@@ -2650,36 +2299,6 @@ private func replayFormatAnatomyTooltip(_ a: ReplayPhaseAnatomy) -> String {
 
 // MARK: - Equatable Static Waterfall Track Bar, Control Box & Formatters
 
-private enum PilaReplayBand {
-    case work, verify, explore, wait, retry
-
-    func draw(in context: inout GraphicsContext, rect: CGRect, tokens: PilaSurfaceTokens, synthetic: Bool = false) {
-        let path = Path(roundedRect: rect, cornerRadius: min(rect.width / 2, rect.height / 2, 4))
-        let ink = fill(tokens)
-        // Keep the lighter synthetic treatment opaque to the playhead.
-        if synthetic { context.fill(path, with: .color(tokens.cardWarm)) }
-        context.fill(path, with: .color(synthetic ? ink.opacity(0.35) : ink))
-        guard self == .retry || self == .wait else { return }
-        var hatch = Path()
-        for x in stride(from: rect.minX - 4, to: rect.maxX, by: 4) {
-            hatch.addSegment(CGPoint(x: x, y: rect.maxY), CGPoint(x: x + 5, y: rect.minY))
-        }
-        var clipped = context
-        clipped.clip(to: path)
-        clipped.stroke(hatch, with: .color(self == .retry ? tokens.cardWarm : tokens.inkSecondary), lineWidth: 0.8)
-    }
-
-    private func fill(_ tokens: PilaSurfaceTokens) -> Color {
-        switch self {
-        case .work: return tokens.inkPrimary
-        case .verify: return tokens.readableMetaInk
-        case .explore: return tokens.inkSecondary
-        case .wait: return tokens.decorativeInk
-        case .retry: return tokens.inkPrimary
-        }
-    }
-}
-
 private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
     let track: ReplayTrack, totalDurationSec: Double, highlightedSegmentId: String?
     var episodes: [ReplayEpisode]? = nil
@@ -2697,58 +2316,8 @@ private struct ReplayWaterfallTrackBarCanvas: View, Equatable {
         switch theme.visualMode {
         case .classic, .instrument: legacyBars
         case .pila:
-            Canvas { context, size in
-                guard size.width > 4, size.height > 4 else { return }
-                func draw(_ band: PilaReplayBand, start: Double, end: Double, label: String?,
-                          highlighted: Bool, synthetic: Bool = false) {
-                    let x = CGFloat(CoreKit.clamp01(start / totalDurationSec)) * size.width
-                    let width = min(size.width - x, max(2, CGFloat(end / totalDurationSec) * size.width - x))
-                    guard width > 0 else { return }
-                    let height = size.height - (highlighted ? 0 : 5)
-                    let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
-                    band.draw(in: &context, rect: rect, tokens: theme.pila, synthetic: synthetic)
-                    if let label {
-                        let labelWidth = CGFloat(label.count) * 5 + 8
-                        guard labelWidth + 4 <= width else { return }
-                        let chip = CGRect(x: rect.midX - labelWidth / 2, y: rect.midY - 5, width: labelWidth, height: 10)
-                        context.fill(Path(roundedRect: chip, cornerRadius: 5), with: .color(theme.pila.cardElevated))
-                        context.drawMono(label, size: 7.5, weight: .medium, color: theme.pila.inkPrimary,
-                                         at: CGPoint(x: chip.midX, y: chip.midY))
-                    }
-                }
-                if let episodes {
-                    for ep in episodes {
-                        let band: PilaReplayBand
-                        switch ep.kind {
-                        case .explore: band = .explore
-                        case .implement: band = .work
-                        case .verifyFix: band = ep.errorCount > 0 ? .retry : .verify
-                        case .gateWait: band = .wait
-                        }
-                        draw(band, start: ep.startSec, end: ep.endSec, label: ep.kind.badgeLabel,
-                             highlighted: ep.id == highlightedEpisodeId, synthetic: track.isSyntheticManifestOnly)
-                    }
-                } else {
-                    for seg in track.segments {
-                        let band: PilaReplayBand
-                        let label: String?
-                        switch seg.kind {
-                        case .humanWait:
-                            band = .wait
-                            label = loc("replayHumanWaitBar")
-                        case .retryLoop:
-                            band = .retry
-                            label = loc("replayLegendRetry") + (seg.errorCount > 0 ? " ×\(seg.errorCount)" : "")
-                        case .work, .verify:
-                            let failed = seg.isError || seg.errorCount > 0
-                            band = failed ? .retry : (seg.kind == .verify ? .verify : .work)
-                            label = failed ? "ERR" : (seg.kind == .verify ? loc("replayVerifyBar") : nil)
-                        }
-                        draw(band, start: seg.startSec, end: seg.endSec, label: label,
-                             highlighted: seg.id == highlightedSegmentId, synthetic: track.isSyntheticManifestOnly || seg.isSyntheticManifestOnly)
-                    }
-                }
-            }
+            EmptyView()
+
         }
     }
 
@@ -2914,9 +2483,8 @@ private struct ReplayControlBox<Content: View>: View {
                 content(hov)
                     .frame(width: width, height: height).background(bg).overlay(Rectangle().stroke(stroke, lineWidth: isActive ? 1.0 : 0.8))
             case .pila:
-                content(hov)
-                    .frame(width: max(24, width), height: max(24, height))
-                    .background(hov || isActive ? theme.pila.canvas : theme.pila.cardElevated, in: Capsule())
+                EmptyView()
+
             }
         }
         if isStaticRender {
@@ -2942,19 +2510,19 @@ private func replayTrackCountText(topology: SessionTopologyKind, trackCount: Int
     }
 }
 
-private func formatReplayDuration(_ sec: Double) -> String {
+func formatReplayDuration(_ sec: Double) -> String {
     let t = max(0, Int(sec.rounded())), h = t / 3600, m = (t % 3600) / 60, s = t % 60
     return h > 0 ? "\(h)h \(m)m" : (m > 0 ? (s > 0 ? "\(m)m \(s)s" : "\(m)m") : "\(s)s")
 }
 
-private func formatWaitKPI(_ sec: Double) -> String {
+func formatWaitKPI(_ sec: Double) -> String {
     let t = max(0, Int(sec.rounded()))
     if t == 0 { return "0s" }
     let m = t / 60, s = t % 60
     return m >= 60 ? "\(m / 60)h \(m % 60)m" : (m > 0 ? "\(m)m \(String(format: "%02d", s))s" : "\(s)s")
 }
 
-private func formatPhaseSec(_ sec: Double) -> String {
+func formatPhaseSec(_ sec: Double) -> String {
     guard sec.isFinite, sec > 0 else { return "0s" }
     if sec < 10.0 { return String(format: "%.1fs", sec) }
     let t = Int(sec.rounded())
@@ -2963,7 +2531,7 @@ private func formatPhaseSec(_ sec: Double) -> String {
     return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m \(String(format: "%02d", s))s"
 }
 
-private func formatSpeedMultiplier(_ mult: Double) -> String {
+func formatSpeedMultiplier(_ mult: Double) -> String {
     guard mult.isFinite, mult > 0 else { return "1×" }
     if mult >= 100 { return "\(Int(mult.rounded()))×" }
     if mult >= 10 { return String(format: "%.0f×", mult) }
@@ -2982,7 +2550,7 @@ private func digestManyCount(_ total: Int, language: AppLanguage) -> Int {
     }
 }
 
-private func formatSegmentDigestLine(segment seg: ReplaySegment, loc: Localizer) -> (text: String, isFallback: Bool) {
+func formatSegmentDigestLine(segment seg: ReplaySegment, loc: Localizer) -> (text: String, isFallback: Bool) {
     let d = seg.digest
     if seg.kind == .retryLoop {
         let errCat = d?.errorCategory ?? "STEP_ERROR"
@@ -3047,7 +2615,7 @@ private func formatSegmentDigestLine(segment seg: ReplaySegment, loc: Localizer)
     return (loc("replayDigestNoToolMeta"), true)
 }
 
-private func formatEpisodeDigestLine(episode ep: ReplayEpisode, loc: Localizer) -> (text: String, isFallback: Bool) {
+func formatEpisodeDigestLine(episode ep: ReplayEpisode, loc: Localizer) -> (text: String, isFallback: Bool) {
     let d = ep.digest
     if ep.kind == .gateWait {
         if let gate = d?.gateToolName {

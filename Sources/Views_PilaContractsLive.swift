@@ -33,6 +33,9 @@ struct PilaLiveRenderSnapshot: Equatable {
     let expandedOrphanKey: SessionKey?
     let showSourceBadges, codexAvailable: Bool
 
+    var compactKeys: Set<SessionKey> = []
+    var replayableDelegations: Set<DelegationKey> = []
+
     func fingerprint(for item: DelegationItem, copyAction: LiveCopyAction? = nil) -> DelegationActionFingerprint {
         let command = copyAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) }
         return .init(item: item, expectedCommand: command, sourceAuthEpoch: sourceAuthEpoch)
@@ -45,38 +48,12 @@ struct PilaLiveRenderSnapshot: Equatable {
 }
 
 @MainActor final class PilaLiveTPSChannel: ObservableObject {
-    struct ScopeKey: Hashable, Sendable {
-        var sources: Set<AgentSource> = []
-        var filter: SessionStatusFilter = .all
-        var sourceAuthEpoch: UInt64 = 0
-        var isFilteredScope = false
-    }
+    @Published private(set) var snapshot: LiveTPSSnapshot = .idle
 
-    @Published private(set) var snapshot: LiveTPSSnapshot
-    private(set) var isFilteredScope: Bool
-    private var history = PilaSparklineHistory<ScopeKey>()
-
-    init(snapshot: LiveTPSSnapshot = .idle, isFilteredScope: Bool = false) {
-        let snapshot = snapshot.pilaPresentation
-        self.snapshot = snapshot
-        self.isFilteredScope = isFilteredScope
-        _ = history.update(snapshot.sparkline, isWorking: snapshot.isWorking,
-                           scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
-    }
-
-    func update(_ next: LiveTPSSnapshot, isFilteredScope: Bool) {
-        update(next, scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
-    }
-
-    func update(_ next: LiveTPSSnapshot, scopeKey: ScopeKey) {
-        let next = next.pilaPresentation
-        let curve = history.update(next.sparkline, isWorking: next.isWorking, scopeKey: scopeKey)
-        let display = next == .idle && !curve.isEmpty
-            ? LiveTPSSnapshot(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: curve, isWorking: false)
-            : next
-        guard snapshot != display || isFilteredScope != scopeKey.isFilteredScope else { return }
-        // A scope-only change still needs to refresh the strip. Publish once.
-        isFilteredScope = scopeKey.isFilteredScope
-        snapshot = display
+    // The scanner owns the GLOBAL sample window. Never restore a previous
+    // curve on idle, or reset the window on a list-only filter change.
+    func update(_ next: LiveTPSSnapshot) {
+        let display = next.pilaPresentation
+        if snapshot != display { snapshot = display }
     }
 }
