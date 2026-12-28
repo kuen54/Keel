@@ -1348,6 +1348,34 @@ extension PilaTimeSelection {
     }
 }
 
+enum PilaWeekdayInk: Equatable, Sendable {
+    case ink, inkQuiet, inkMuted
+
+    static func resolve(day: PilaTimeSelection?, isToday: Bool, selection: PilaTimeSelection?) -> Self {
+        guard let day else { return .inkMuted }
+        return isToday || selection?.dayKey == day.dayKey ? .ink : .inkQuiet
+    }
+}
+
+enum PopoverEscapeRoute: Equatable, Sendable {
+    enum Responder: Equatable, Sendable { case editableText, button, nativeControl, view, none }
+    enum Focus: Equatable, Sendable { case canvas, action, barcode, matrix }
+
+    case passToResponder, clearFocus, unwind
+
+    static func resolve(mode: TelemetryVisualMode, isUsageTab: Bool, responder: Responder, focus: Focus) -> Self {
+        guard mode == .pila else { return responder == .editableText ? .passToResponder : .unwind }
+        switch responder {
+        case .editableText, .nativeControl: return .passToResponder
+        case .button: return .clearFocus
+        case .none: return .unwind
+        case .view:
+            // TIME reuses the barcode but owns its own focus-exit command.
+            return isUsageTab && focus != .action ? .unwind : .passToResponder
+        }
+    }
+}
+
 struct PilaBarcodeInspection: Equatable, Sendable {
     private(set) var pointer: String?
     private(set) var keyboard: String?

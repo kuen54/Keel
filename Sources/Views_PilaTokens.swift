@@ -157,6 +157,7 @@ private struct PilaMatrixControl: View {
                 Button { select(current) } label: { sheet }
                     .buttonStyle(.plain)
                     .focused($focused)
+                    .focusedValue(\.pilaChartFocus, .matrix)
                     .overlay {
                         Color.clear.contentShape(Rectangle())
                             .onTapGesture { point in
@@ -201,7 +202,6 @@ private struct PilaMatrixControl: View {
     private func exit() {
         cursor = nil
         hover.clear()
-        // Layer one only releases keyboard focus. Model focus is owned by the page.
         focused = false
     }
 

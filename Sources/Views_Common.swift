@@ -916,10 +916,34 @@ private struct TelemetryActionFocusKey: FocusedValueKey {
     typealias Value = Bool
 }
 
+private struct PilaChartFocusKey: FocusedValueKey {
+    typealias Value = PopoverEscapeRoute.Focus
+}
+
 extension FocusedValues {
     var telemetryAction: Bool? {
         get { self[TelemetryActionFocusKey.self] }
         set { self[TelemetryActionFocusKey.self] = newValue }
+    }
+
+    var pilaChartFocus: PopoverEscapeRoute.Focus? {
+        get { self[PilaChartFocusKey.self] }
+        set { self[PilaChartFocusKey.self] = newValue }
+    }
+}
+
+struct PilaActionFocus: ViewModifier {
+    @FocusState private var focused: Bool
+    @Environment(\.telemetryStaticRender) private var isStatic
+
+    func body(content: Content) -> some View {
+        if isStatic {
+            content
+        } else {
+            content.focused($focused)
+                .focusedValue(\.telemetryAction, true)
+                .onExitCommand { focused = false }
+        }
     }
 }
 
@@ -984,18 +1008,24 @@ struct TelemetryStaticSafeActionModifier: ViewModifier {
 
     private struct KeyboardActivate: ViewModifier {
         let enabled: Bool, onActivate: () -> Void
+        @Environment(\.agyTheme) private var theme
+
         @ViewBuilder
         func body(content: Content) -> some View {
             if #available(macOS 14.0, *) {
-                content
+                let control = content
                     .focusable(enabled)
-                    .focusedValue(\.telemetryAction, true)
                     .focusEffectDisabled(true)
                     .onKeyPress(keys: [.return, .space]) { _ in
                         guard enabled else { return .ignored }
                         onActivate()
                         return .handled
                     }
+                if theme.visualMode == .pila {
+                    control.modifier(PilaActionFocus())
+                } else {
+                    control.focusedValue(\.telemetryAction, true)
+                }
             } else {
                 content.background(LegacyKeyboardActionView(enabled: enabled, onActivate: onActivate))
             }

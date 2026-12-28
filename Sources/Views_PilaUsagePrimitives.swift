@@ -11,6 +11,9 @@ struct PilaUsagePage: ViewModifier {
     func body(content: Content) -> some View {
         let animated = gate.allows(true)
         content
+            // Cover plain actions too, including the inline drawer's close button.
+            // A focused barcode or matrix publishes its more specific role.
+            .modifier(PilaActionFocus())
             .padding(.horizontal, 12)
             .allowsHitTesting(visible && !staticRender)
             .transaction { transaction in
@@ -165,7 +168,11 @@ struct PilaUsageListHeader<Accessory: View>: View {
                     .foregroundStyle(theme.pila.ink).fixedSize().frame(minHeight: 24)
                     .contentShape(Rectangle())
                 if isStatic { label }
-                else { Button { expanded.wrappedValue.toggle() } label: { label }.buttonStyle(.plain) }
+                else {
+                    Button { expanded.wrappedValue.toggle() } label: { label }
+                        .buttonStyle(.plain)
+                        .modifier(PilaActionFocus())
+                }
             }
             Spacer(minLength: 0)
             accessory()

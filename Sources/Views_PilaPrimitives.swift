@@ -789,6 +789,7 @@ struct PilaRegister: View {
                 if let action = rows[i].action, !isStatic {
                     Button(action: action) { row(rows[i], at: i) }
                         .buttonStyle(.plain)
+                        .modifier(PilaActionFocus())
                         .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
                 } else { row(rows[i], at: i) }
             }
@@ -1005,6 +1006,7 @@ struct PilaBarcode: View {
             } label: { artwork }
                 .buttonStyle(.plain)
                 .focused($focused)
+                .focusedValue(\.pilaChartFocus, .barcode)
                 .overlay {
                     // Pointer selection uses a cell, keyboard activation uses the current day.
                     Color.clear.contentShape(Rectangle()).onTapGesture { point in

@@ -410,6 +410,11 @@ struct PopoverView: View {
             if presentation.usesArchivalGrain { ArchivalGrainOverlay() }
         })
         .pilaPanelRoot(store: store)
+        .background {
+            if !isStaticRender {
+                PopoverShortcutHost(monitor: shortcutMonitor).frame(width: 0, height: 0)
+            }
+        }
         .onChange(of: store.selectedTab) { nextTab in
             if store.isPanelVisible { CraftEngine.shared.perform(.tabDetent, enabled: tactileHapticsEnabled) }
             var next = tabTransition
@@ -733,6 +738,20 @@ struct PopoverView: View {
 
 // MARK: - Zero-Layer Local KeyDown Shortcut Monitor (Replaces 12 Hidden SwiftUI Buttons)
 
+/// The monitor is local to the app, but focus belongs to one popover or expanded notch.
+struct PopoverShortcutHost: NSViewRepresentable {
+    let monitor: PopoverKeyboardShortcutMonitor
+    @FocusedValue(\.telemetryAction) private var action
+    @FocusedValue(\.pilaChartFocus) private var chart
+
+    func makeNSView(context: Context) -> NSView { NSView(frame: .zero) }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        monitor.host = view
+        monitor.focus = chart ?? (action == true ? .action : .canvas)
+    }
+}
+
 final class PopoverKeyboardShortcutMonitor: ObservableObject {
     private static let canonicalTabOrder: [DisplayTab] = [.cost, .tokens, .time, .session, .subscription]
     private static let significantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
@@ -740,6 +759,8 @@ final class PopoverKeyboardShortcutMonitor: ObservableObject {
     private var monitor: Any?
     private weak var store: UsageStore?
     private var onClose: (() -> Void)?
+    fileprivate weak var host: NSView?
+    fileprivate(set) var focus: PopoverEscapeRoute.Focus = .canvas
 
     deinit {
         if let monitor { NSEvent.removeMonitor(monitor) }
@@ -775,29 +796,35 @@ final class PopoverKeyboardShortcutMonitor: ObservableObject {
     func handleKeyDown(_ event: NSEvent) -> Bool {
         guard let store, store.isPanelVisible else { return false }
         guard NSApp.modalWindow == nil else { return false }
-        guard let window = event.window, window is FloatingOverlayPanel else { return false }
-        if let text = window.firstResponder as? NSText, text.isEditable { return false }
+        guard let window = event.window, window is FloatingOverlayPanel, window === host?.window else { return false }
+        let responder = window.firstResponder
+        let editing = (responder as? NSText)?.isEditable == true
 
         let mods = event.modifierFlags.intersection(Self.significantModifiers)
 
         if mods.isEmpty && event.keyCode == 53 {
-            // Barcode and matrix focus must not consume an extra Esc before page layers.
-            if store.visualMode == .pila, store.selectedTab == .cost || store.selectedTab == .tokens,
-               !(window.firstResponder is NSControl) {
+            let native: PopoverEscapeRoute.Responder
+            if editing { native = .editableText }
+            else if responder is NSButton || responder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView {
+                native = .button
+            } else if responder is NSControl { native = .nativeControl }
+            else if responder is NSView { native = .view }
+            else { native = .none }
+
+            switch PopoverEscapeRoute.resolve(mode: store.visualMode,
+                isUsageTab: store.selectedTab == .cost || store.selectedTab == .tokens,
+                responder: native, focus: focus) {
+            case .passToResponder:
+                // A declined SwiftUI exit continues to FloatingOverlayPanel.cancelOperation.
+                return false
+            case .clearFocus:
+                return window.makeFirstResponder(nil)
+            case .unwind:
                 if !store.handlePilaEscape() { onClose?() }
                 return true
             }
-            // Local monitors run before keyDown / SwiftUI onExitCommand.
-            // Let a focused view handle Esc first. An unhandled cancel travels
-            // up to FloatingOverlayPanel.cancelOperation (same fallback below).
-            if store.visualMode == .pila, let focused = window.firstResponder as? NSView {
-                // The two AppKit toolbar buttons have no SwiftUI exit command.
-                if focused is NSButton { return window.makeFirstResponder(nil) }
-                return false
-            }
-            if !store.handlePilaEscape() { onClose?() }
-            return true
         }
+        if editing { return false }
         if mods == .option {
             let keyCodes: [UInt16] = [29, 18, 19, 20]
             guard let digit = keyCodes.firstIndex(of: event.keyCode) ?? Int(event.charactersIgnoringModifiers ?? ""),

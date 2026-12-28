@@ -58,6 +58,61 @@ struct PilaInteractionTests {
         #expect(PilaTimeSelection.fullDay("1969-12-31", today: today) == nil)
     }
 
+    @Test func weekdayContrastFollowsSelectabilityEvenForStaticLabels() {
+        let today = "2026-12-16"
+        let selected = PilaTimeSelection(dayKey: "2026-12-14", hour: 9)
+        func ink(_ key: String) -> PilaWeekdayInk {
+            .resolve(day: .fullDay(key, today: today), isToday: key == today, selection: selected)
+        }
+        #expect(ink(today) == .ink)
+        #expect(ink(selected.dayKey) == .ink)
+        #expect(ink("2026-12-15") == .inkQuiet)
+        #expect(ink("2026-12-17") == .inkMuted)
+        #expect(ink("2026-11-31") == .inkMuted)
+        #expect(PilaWeekdayInk.resolve(day: nil, isToday: false, selection: nil) == .inkMuted)
+    }
+
+    @Test func usageEscapeExitsActionsBeforeUnwindingChartsAndCanvas() {
+        func route(_ focus: PopoverEscapeRoute.Focus) -> PopoverEscapeRoute {
+            .resolve(mode: .pila, isUsageTab: true, responder: .view, focus: focus)
+        }
+        for focus in [PopoverEscapeRoute.Focus.barcode, .matrix, .canvas] {
+            var stack = PilaEscapeStack()
+            for layer in PilaUsageEscape.allCases { stack.push(id: layer.rawValue) }
+            for layer in [PilaUsageEscape.drillDown, .modelFocus, .pinnedDay] {
+                // Period selectors and ordinary SwiftUI actions both publish telemetryAction.
+                #expect(route(.action) == .passToResponder)
+                #expect(route(focus) == .unwind)
+                #expect(stack.top?.id == layer.rawValue)
+                let dismissed = stack.dismissTop()
+                #expect(dismissed)
+            }
+            #expect(route(.action) == .passToResponder)
+            #expect(route(focus) == .unwind)
+            let dismissed = stack.dismissTop()
+            #expect(!dismissed) // No remaining layer, so the panel closes.
+        }
+    }
+
+    @Test func escapeRespectsNativeRespondersAndNonUsagePages() {
+        for usage in [false, true] {
+            for focus in [PopoverEscapeRoute.Focus.canvas, .action, .barcode, .matrix] {
+                func route(_ responder: PopoverEscapeRoute.Responder) -> PopoverEscapeRoute {
+                    .resolve(mode: .pila, isUsageTab: usage, responder: responder, focus: focus)
+                }
+                #expect(route(.editableText) == .passToResponder)
+                #expect(route(.button) == .clearFocus)
+                #expect(route(.nativeControl) == .passToResponder)
+                #expect(route(.none) == .unwind)
+                if !usage { #expect(route(.view) == .passToResponder) }
+            }
+            for mode in [TelemetryVisualMode.classic, .instrument] {
+                #expect(PopoverEscapeRoute.resolve(mode: mode, isUsageTab: usage, responder: .view, focus: .action) == .unwind)
+                #expect(PopoverEscapeRoute.resolve(mode: mode, isUsageTab: usage, responder: .editableText, focus: .canvas) == .passToResponder)
+            }
+        }
+    }
+
     @Test func focusLossRestoresPointerThenPinOrSummary() {
         var state = PilaBarcodeInspection()
         let pin = "2026-12-11"

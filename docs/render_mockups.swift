@@ -1218,13 +1218,15 @@ struct RenderApp {
         if let themeIdx = args.firstIndex(of: "--themes"), themeIdx + 1 < args.count {
             let dir = args[themeIdx + 1]
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            for preset in TelemetryThemePreset.allCases {
-                render("theme-\(preset.rawValue)-light",
-                       DemoPopover(store: makeStore(tab: .cost, preset: preset), loc: loc, dark: false),
-                       to: dir)
-                render("theme-\(preset.rawValue)-dark",
-                       DemoPopover(store: makeStore(tab: .cost, preset: preset), loc: loc, dark: true),
-                       to: dir)
+            GalleryClock.$instant.withValue(GalleryClock.instrument) {
+                for preset in TelemetryThemePreset.allCases {
+                    render("theme-\(preset.rawValue)-light",
+                           DemoPopover(store: makeStore(tab: .cost, preset: preset), loc: loc, dark: false),
+                           to: dir)
+                    render("theme-\(preset.rawValue)-dark",
+                           DemoPopover(store: makeStore(tab: .cost, preset: preset), loc: loc, dark: true),
+                           to: dir)
+                }
             }
             return
         }
@@ -1232,9 +1234,9 @@ struct RenderApp {
         if let classicIdx = args.firstIndex(of: "--classic"), classicIdx + 1 < args.count {
             let dir = args[classicIdx + 1]
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            render("classic-cost", DemoPopover(store: makeStore(tab: .cost, visualMode: .classic), loc: loc), to: dir)
-            render("classic-tokens", DemoPopover(store: makeStore(tab: .tokens, visualMode: .classic), loc: loc), to: dir)
             GalleryClock.$instant.withValue(GalleryClock.classic) {
+                render("classic-cost", DemoPopover(store: makeStore(tab: .cost, visualMode: .classic), loc: loc), to: dir)
+                render("classic-tokens", DemoPopover(store: makeStore(tab: .tokens, visualMode: .classic), loc: loc), to: dir)
                 render("classic-plan", DemoPopover(store: makeStore(tab: .subscription, visualMode: .classic), loc: loc), to: dir)
             }
             render("classic-time-week", DemoPopover(store: makeStore(tab: .time, range: .week, visualMode: .classic), loc: loc), to: dir)
@@ -1246,9 +1248,9 @@ struct RenderApp {
         if let darkIdx = args.firstIndex(of: "--dark-instruments"), darkIdx + 1 < args.count {
             let dir = args[darkIdx + 1]
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            render("dark-cost-blueprint", DemoPopover(store: makeStore(tab: .cost, preset: .blueprint), loc: loc, dark: true), to: dir)
-            render("dark-tokens-risograph", DemoPopover(store: makeStore(tab: .tokens, preset: .risograph), loc: loc, dark: true), to: dir)
             GalleryClock.$instant.withValue(GalleryClock.instrument) {
+                render("dark-cost-blueprint", DemoPopover(store: makeStore(tab: .cost, preset: .blueprint), loc: loc, dark: true), to: dir)
+                render("dark-tokens-risograph", DemoPopover(store: makeStore(tab: .tokens, preset: .risograph), loc: loc, dark: true), to: dir)
                 render("dark-plan-amber", DemoPopover(store: makeStore(tab: .subscription, preset: .amber), loc: loc, dark: true), to: dir)
                 render("dark-time-week-racing", DemoPopover(store: makeStore(tab: .time, range: .week, preset: .racing), loc: loc, dark: true), to: dir)
             }
@@ -2362,11 +2364,36 @@ private extension PilaAuditCLI {
 
 // MARK: - Track D. Exercise the production shell with isolated, registered state cards.
 
+/// Use real SwiftUI focus without depending on the Mac's Tab navigation preference.
+private struct PilaEscapeFixture: View {
+    let monitor: PopoverKeyboardShortcutMonitor
+    var requested: PopoverEscapeRoute.Focus = .canvas
+    @FocusState private var focused: PopoverEscapeRoute.Focus?
+
+    var body: some View {
+        HStack {
+            Button("TODAY") {}
+                .buttonStyle(.plain).focusable()
+                .focused($focused, equals: .action)
+                .modifier(PilaActionFocus())
+            HStack {
+                Text("Barcode").focusable().focused($focused, equals: .barcode)
+                    .focusedValue(\.pilaChartFocus, .barcode)
+                Text("Matrix").focusable().focused($focused, equals: .matrix)
+                    .focusedValue(\.pilaChartFocus, .matrix)
+            }
+            .modifier(PilaActionFocus())
+        }
+        .background { PopoverShortcutHost(monitor: monitor).frame(width: 0, height: 0) }
+        .onChange(of: requested) { focused = $0 == .canvas ? nil : $0 }
+    }
+}
+
 private extension PilaRenderHarness {
     mutating func renderPilaShell() throws {
         let store = fixture(.cost)
         verifyEscape()
-        verifyResponderOrder(fixture(.session))
+        for tab in DisplayTab.allCases { verifyResponderOrder(fixture(tab)) }
         store.currentMonthLoadPhase = .empty
         for language in AppLanguage.allCases {
             store.language = language
@@ -2440,34 +2467,51 @@ private extension PilaRenderHarness {
             panel.isInteractive = true
             let monitor = PopoverKeyboardShortcutMonitor()
             var closes = 0
+            panel.onCancelOperation = { if !store.handlePilaEscape() { closes += 1 } }
             store.isPanelVisible = true
             monitor.configure(store: store, onClose: { closes += 1 }, active: true)
             defer {
                 monitor.uninstall()
                 store.isPanelVisible = false
+                panel.onCancelOperation = nil
                 panel.close()
             }
-            let host = NSHostingView(rootView: Color.clear)
+            let host = NSHostingView(rootView: PilaEscapeFixture(monitor: monitor))
             panel.contentView = host
-            precondition(panel.makeFirstResponder(host))
-            func escape() {
-                let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                    timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "",
-                    charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53)!
-                precondition(monitor.handleKeyDown(event))
+            host.layoutSubtreeIfNeeded()
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+            func focus(_ role: PopoverEscapeRoute.Focus) {
+                host.rootView.requested = role
+                host.layoutSubtreeIfNeeded()
+                precondition(monitor.focus == role, "Expected \(role), got \(monitor.focus) on \(tab)")
+                precondition(panel.firstResponder === host)
             }
-            router.focusModel(target)
-            router.actions.onToggleDay!(day.day, day)
-            precondition(store.pilaEscape.stack.entries.map(\.id) == PilaUsageEscape.allCases.map(\.rawValue))
-            precondition(store.costDrillDown.isExpanded)
-            escape()
-            precondition(!store.costDrillDown.isExpanded && model.focusedTarget == target && store.pilaPinnedDay == day.dateString)
-            escape()
-            precondition(model.focusedTarget == nil && store.pilaPinnedDay == day.dateString)
-            escape()
-            precondition(store.pilaPinnedDay == nil && closes == 0)
-            escape()
-            precondition(closes == 1)
+            let roles: [PopoverEscapeRoute.Focus] = tab == .cost ? [.canvas, .barcode] : [.canvas, .barcode, .matrix]
+            precondition(panel.makeFirstResponder(host))
+            for role in roles {
+                closes = 0
+                router.focusModel(target)
+                router.actions.onToggleDay!(day.day, day)
+                if role != .canvas {
+                    focus(.action)
+                    precondition(!monitor.handleKeyDown(event))
+                    host.keyDown(with: event)
+                    host.layoutSubtreeIfNeeded()
+                    precondition(monitor.focus == .canvas && closes == 0)
+                }
+                focus(role)
+                precondition(store.pilaEscape.stack.entries.map(\.id) == PilaUsageEscape.allCases.map(\.rawValue))
+                precondition(store.costDrillDown.isExpanded)
+                precondition(monitor.handleKeyDown(event))
+                precondition(!store.costDrillDown.isExpanded && model.focusedTarget == target && store.pilaPinnedDay == day.dateString)
+                precondition(monitor.handleKeyDown(event))
+                precondition(model.focusedTarget == nil && store.pilaPinnedDay == day.dateString)
+                precondition(monitor.handleKeyDown(event))
+                precondition(store.pilaPinnedDay == nil && closes == 0)
+                precondition(monitor.handleKeyDown(event) && closes == 1)
+            }
             router.actions.onToggleDay!(day.day, day)
             router.actions.onToggleDay!(day.day, day)
             precondition(!store.costDrillDown.isExpanded && store.pilaPinnedDay == nil && !store.handlePilaEscape())
@@ -2565,6 +2609,9 @@ private extension PilaRenderHarness {
 
         var dismissed = 0
         store.pilaEscape.push(id: "focus") { dismissed += 1 }
+        let host = NSHostingView(rootView: PilaEscapeFixture(monitor: monitor))
+        panel.contentView = host
+        host.layoutSubtreeIfNeeded()
         let field = NSTextView(frame: panel.contentView!.bounds)
         panel.contentView?.addSubview(field)
         precondition(panel.makeFirstResponder(field))
@@ -2573,16 +2620,20 @@ private extension PilaRenderHarness {
         panel.contentView?.addSubview(control)
         precondition(panel.makeFirstResponder(control))
         precondition(key(53) && panel.firstResponder !== control)
-        let host = NSHostingView(rootView: PilaLink(title: "TEST", action: {}))
-        panel.contentView?.addSubview(host)
-        precondition(panel.makeFirstResponder(host))
-        precondition(!key(53))
+        host.rootView.requested = .action
+        host.layoutSubtreeIfNeeded()
+        precondition(panel.firstResponder === host && monitor.focus == .action && !key(53))
         precondition(!key(48) && !key(48, modifiers: .shift))
         for arrow: UInt16 in 123...126 { precondition(!key(arrow, modifiers: [.numericPad, .function])) }
         precondition(dismissed == 0 && closes == 0)
         // A declined exit propagates to the panel's cancelOperation.
         panel.cancelOperation(nil)
         precondition(dismissed == 1 && closes == 0)
+        if store.selectedTab == .time {
+            host.rootView.requested = .barcode
+            host.layoutSubtreeIfNeeded()
+            precondition(monitor.focus == .barcode && !key(53) && closes == 0)
+        }
         precondition(panel.makeFirstResponder(nil))
         precondition(key(53) && closes == 1)
     }

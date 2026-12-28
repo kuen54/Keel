@@ -551,31 +551,42 @@ private struct WeekPage: View {
     private func edges(symbols: [String], totals: Bool) -> some View {
         VStack(spacing: 0) {
             ForEach(week.rows, id: \.dayKey) { row in
+                let day = PilaTimeSelection.fullDay(row.dayKey, today: snapshot.todayKey)
                 let label = HStack(spacing: 6) {
                     if totals {
                         PilaType.value.text(timeDuration(row.totalSeconds)).foregroundStyle(theme.pila.ink)
                     } else {
                         if row.isToday { Circle().fill(theme.pila.ink).frame(width: 4, height: 4) }
                         let name = PilaType.uppercase(symbols[row.index], language: loc.language)
+                        let ink = weekdayInk(day, isToday: row.isToday)
                         (row.isToday ? PilaType.emphasis : .label).text(name, language: loc.language)
-                            .foregroundStyle(row.isToday ? theme.pila.ink : theme.pila.inkMuted)
+                            .foregroundStyle(ink)
                     }
                 }
                 .fixedSize()
                 .frame(width: totals ? 50 : 34, height: 24, alignment: totals ? .trailing : .leading)
                 .contentShape(Rectangle())
-                if interactive, let day = PilaTimeSelection.fullDay(row.dayKey, today: snapshot.todayKey) {
+                if interactive, let day {
                     if totals {
                         label.onTapGesture { router.actions.onSelectDay(day) }
                     } else {
                         Button { router.actions.onSelectDay(day) } label: { label }
                             .buttonStyle(.plain)
+                            .modifier(PilaActionFocus())
                             .accessibilityLabel(Text(verbatim: timeDay(day.dayKey, language: loc.language)
                                 + " · " + timeDuration(row.totalSeconds)))
                             .accessibilityAddTraits(day == snapshot.selection ? .isSelected : [])
                     }
                 } else { label }
             }
+        }
+    }
+
+    private func weekdayInk(_ day: PilaTimeSelection?, isToday: Bool) -> Color {
+        switch PilaWeekdayInk.resolve(day: day, isToday: isToday, selection: snapshot.selection) {
+        case .ink: theme.pila.ink
+        case .inkQuiet: theme.pila.inkQuiet
+        case .inkMuted: theme.pila.inkMuted
         }
     }
 
