@@ -159,107 +159,146 @@ extension PilaFoundationTests {
     }
 }
 
-@Suite("Pila v3.6 · bilateral aperture")
-struct PilaV36ApertureTests {
+@Suite("Pila v4 · daily barcode and registers")
+struct PilaUsageBarcodeTests {
     private func day(_ d: Int, _ value: Double, missing: Bool = false, future: Bool = false,
                      today: Bool = false) -> PilaCalendarBarInput {
         .init(dayKey: String(format: "2026-12-%02d", d), dayOfMonth: d, value: value,
               isMissing: missing, isFuture: future, isToday: today)
     }
 
-    @Test func statesAndGeometry() throws {
+    @Test func statesAndGeometry() {
         let inputs = [day(1, 0), day(2, 20), day(3, 100, missing: true), day(4, 10, today: true),
                       day(5, 200, future: true)]
-        let chart = PilaBilateralApertureLayout.build(slots: inputs.reversed(), availableWidth: 100)
+        let widths = Dictionary(uniqueKeysWithValues: inputs.map { ($0.dayKey, 8.0) })
+        let chart = PilaBarcodeLayout.build(slots: inputs.reversed(), availableWidth: 100, mode: .bilateral, labelWidths: widths)
         #expect(chart.slots.map(\.state) == [.zero, .value, .missing, .value, .future])
-        #expect(chart.slots.map(\.openingFraction) == [0, 1, 0, 0.5, 0])
+        #expect(chart.slots.map(\.height) == [0, 56, 0, 28, 0])
         #expect(chart.peakSlot?.index == 1 && chart.todaySlot?.index == 3)
-        #expect(chart.keyLabelIndices == [0, 1, 3, 4])
+        #expect(chart.labels.map(\.index) == [0, 1, 3, 4])
         #expect(chart.activeSpanMaxX == 80 && chart.maxValue == 20)
-        #expect(chart.activeAverageValue == 15 && chart.activeAverageOpeningFraction == 0.75)
-        let mean = try #require(chart.averageBounds(midY: 31, maxHalfHeight: 28))
-        #expect(mean.upperY == 10 && mean.lowerY == 52)
+        #expect(chart.activeAverageValue == 15 && chart.averageYs == [7, 49])
+        #expect(chart.costPeakCandidate == .init(id: "cost.peak", priority: .p3, semantic: .indigo, faceId: "cost.daily", rank: 10))
         for slot in chart.slots {
-            let bounds = chart.openingBounds(for: slot, midY: 31, maxHalfHeight: 28)
-            #expect(31 - bounds.topY == bounds.bottomY - 31)
-            #expect(bounds.bottomY - 31 == 28 * slot.openingFraction)
-            #expect(chart.innerShutterBounds(for: slot, midY: 31, maxHalfHeight: 28) == nil)
+            #expect(slot.topY + slot.height / 2 == 28)
         }
-        let tied = PilaBilateralApertureLayout.build(slots: [day(1, 20, today: true), day(2, 20)], availableWidth: 30)
+        let tied = PilaBarcodeLayout.build(slots: [day(1, 20, today: true), day(2, 20)], availableWidth: 30,
+                                           mode: .bilateral, labelWidths: widths)
         #expect(tied.slots.filter(\.isPeak).map(\.index) == [0])
-        #expect(tied.keyLabelIndices == [0, 1])
-        let zero = PilaBilateralApertureLayout.build(slots: [day(1, .nan), day(2, -1)], availableWidth: 60)
+        #expect(tied.labels.map(\.index) == [0, 1])
+        let zero = PilaBarcodeLayout.build(slots: [day(1, .nan), day(2, -1)], availableWidth: 60, mode: .bilateral)
         #expect(zero.peakSlot == nil && zero.activeAverageValue == 0)
-        #expect(zero.averageBounds(midY: 31, maxHalfHeight: 28) == nil)
+        #expect(zero.averageYs.isEmpty && zero.costPeakCandidate == nil)
+        let tokens = PilaBarcodeLayout.build(slots: inputs, availableWidth: 352, mode: .baseline, plotHeight: 44,
+                                             cliffDayKeys: Set(inputs.map(\.dayKey)))
+        #expect(tokens.averageYs == [11] && tokens.costPeakCandidate == nil)
+        #expect(tokens.todaySlot?.todayY == 47 && tokens.todaySlot?.cliffY == 53)
+        #expect(tokens.slots[2].cliffY == nil && tokens.slots.last?.cliffY == nil)
     }
 
     @Test(arguments: [28, 29, 30, 31])
     func hitIntervals(count: Int) {
         let inputs = (1...count).map { day($0, Double($0), future: $0 > 16) }
-        for width in [0.1, 137.3, 368.0] {
-            let chart = PilaBilateralApertureLayout.build(slots: inputs, availableWidth: width)
+        for width in [0.1, 137.3, 352.0] {
+            let chart = PilaBarcodeLayout.build(slots: inputs, availableWidth: width, mode: .bilateral)
             #expect(chart.slots.count == count)
             #expect(chart.activeSpanMaxX == chart.slotPitch * 16)
             #expect(chart.hitTest(x: 0) == chart.slots.first)
-            #expect(chart.hitTest(x: width) == chart.slots.last)
+            #expect(chart.hitTest(x: width) == nil)
             for slot in chart.slots {
-                #expect(slot.channelWidth == min(6, max(2, chart.slotPitch * 0.56)))
+                #expect(slot.width == min(8, max(4, chart.slotPitch * 0.56)))
                 #expect(chart.slot(dayKey: slot.dayKey) == slot)
-                #expect(chart.hitTest(x: slot.hitMinX) == slot)
-                #expect(chart.hitTest(x: slot.centerX) == slot)
-                #expect(chart.hitTest(x: slot.hitMaxX.nextDown) == slot)
-                #expect(chart.hitTest(x: slot.hitMaxX)?.index == min(count - 1, slot.index + 1))
+                let expected = slot.state == .future ? nil : slot
+                #expect(chart.hitTest(x: slot.hitMinX) == expected)
+                #expect(chart.hitTest(x: slot.centerX) == expected)
+                #expect(chart.hitTest(x: slot.hitMaxX.nextDown) == expected)
+                #expect(chart.hitTest(x: slot.hitMaxX)?.index == (slot.index < 15 ? slot.index + 1 : nil))
             }
             for x in [-1, width.nextUp, .nan, .infinity] { #expect(chart.hitTest(x: x) == nil) }
         }
         for width in [0.0, -1, .infinity, .nan] {
-            let chart = PilaBilateralApertureLayout.build(slots: inputs, availableWidth: width)
-            #expect(chart.hitTest(x: 0) == nil && chart.keyLabelIndices.isEmpty)
+            let chart = PilaBarcodeLayout.build(slots: inputs, availableWidth: width, mode: .bilateral)
+            #expect(chart.hitTest(x: 0) == nil && chart.labels.isEmpty)
         }
     }
 
-    @Test func sparseModelFocus() throws {
+    @Test func sparseModelFocus() {
         let inputs = [day(5, 20), day(1, 8), day(4, 10), day(3, 6)]
-        let base = PilaBilateralApertureLayout.build(slots: inputs, availableWidth: 300)
-        let sparse = PilaBilateralApertureLayout.build(slots: inputs, availableWidth: 300, fillInternalDayGaps: false)
+        let base = PilaBarcodeLayout.build(slots: inputs, availableWidth: 300, mode: .bilateral)
+        let sparse = PilaBarcodeLayout.build(slots: inputs, availableWidth: 300, mode: .bilateral, fillInternalDayGaps: false)
         #expect(base.slots[1].state == .missing && sparse.slots.count == 4)
         #expect(base.geometryDigest != sparse.geometryDigest)
-        let focus = base.focusing(["2026-12-01": 9, "2026-12-02": 1, "2026-12-03": -2,
-                                   "2026-12-04": .nan, "2026-12-05": 7])
-        #expect(focus == .build(slots: inputs, availableWidth: 300, focusedValues: [7, 9, .nan, -2]))
-        #expect(focus.geometryDigest == base.geometryDigest)
+        let values: [String: Double] = ["2026-12-01": 9, "2026-12-02": 1, "2026-12-03": -2,
+                                        "2026-12-04": .nan, "2026-12-05": 7]
+        let focus = base.focusing(values)
+        #expect(focus == .build(slots: inputs, availableWidth: 300, mode: .bilateral, focusedValuesByDayKey: values))
+        #expect(focus.geometryDigest == base.geometryDigest && focus.averageYs == base.averageYs)
         #expect(focus.focusDigest != base.focusDigest && focus.focusDigest != focus.focusing([:]).focusDigest)
         #expect(!base.hasFocusedOverlay && focus.hasFocusedOverlay)
-        #expect(focus.slots.map(\.focusedOpeningFraction) == [0.4, 0, 0, 0, 0.35])
+        #expect(focus.slots.map(\.focusedValue) == [8, 0, 0, 0, 7])
         #expect(focus.peakSlot?.focusedValue == 7)
         for slot in focus.slots {
-            #expect(slot.focusedOpeningFraction >= 0 && slot.focusedOpeningFraction <= slot.openingFraction)
-            let inner = focus.innerShutterBounds(for: slot, midY: 31, maxHalfHeight: 20)
-            if slot.focusedValue > 0 {
-                let bounds = try #require(inner)
-                #expect(31 - bounds.upperY == bounds.lowerY - 31)
-                #expect(bounds.lowerY - 31 == slot.focusedValue)
-            } else {
-                #expect(inner == nil)
-            }
+            #expect(slot.focusedHeight >= 0 && slot.focusedHeight <= slot.height)
+            #expect(slot.focusedTopY + slot.focusedHeight / 2 == 28)
         }
     }
-}
 
-extension PilaV36BoundaryTests {
-    @Test func bladesStayInsideTinyOpenings() throws {
-        let days = [100.0, 1, 0.01, 0.00001].enumerated().map { index, value in
-            PilaCalendarBarInput(dayKey: "2026-12-0\(index + 1)", dayOfMonth: index + 1, value: value)
+    @Test func tinyContributionsAndAdjacentLabels() {
+        let days = (1...31).map { day($0, $0 == 15 ? 100 : 0.00001, today: $0 == 16) }
+        let widths = Dictionary(uniqueKeysWithValues: days.map { ($0.dayKey, 14.0) })
+        for mode in [PilaBarcodeLayout.Mode.bilateral, .baseline] {
+            let chart = PilaBarcodeLayout.build(slots: days, availableWidth: 352, mode: mode, labelWidths: widths)
+            let focused = chart.focusing([days[0].dayKey: 0.000001])
+            #expect(focused.slots[0].focusedHeight == (mode == .bilateral ? 3 : 2.5))
+            #expect(focused.slots[0].height == focused.slots[0].focusedHeight)
+            #expect(chart.labels.map(\.index) == [0, 15, 30])
         }
-        let chart = PilaBilateralApertureLayout.build(slots: days, availableWidth: 368,
-                                                       focusedValues: [100, 0.5, 0.01, 0.000001])
-        for day in chart.slots {
-            let edge = chart.openingBounds(for: day, midY: 36, maxHalfHeight: 28)
-            let blades = try #require(chart.innerBlades(for: day, midY: 36, maxHalfHeight: 28))
-            #expect(blades.thickness > 0 && blades.top > edge.topY)
-            #expect(blades.top + blades.thickness <= 36 && blades.bottom >= 36)
-            #expect(blades.bottom + blades.thickness < edge.bottomY)
+    }
+
+    @Test func historicalLockAndActiveDays() {
+        let key = "2026-12-16"
+        let historical = PilaUsageScope(nil)
+        #expect(historical.selection == .month && historical.disabledOptions == [.today, .week])
+        #expect(historical.activeKeys(today: key).isEmpty)
+        #expect(PilaUsageScope(.month).disabledOptions.isEmpty)
+        #expect(PilaUsageScope(.today).activeKeys(today: key) == [key])
+        #expect(PilaUsageScope(.week).activeKeys(today: key) == Set((14...20).map { "2026-12-\($0)" }))
+    }
+
+    @Test func workspaceShareUsesSelectedScopeOnly() {
+        let rows = [WorkspaceUsage(name: "Keel", cost: 42.6, tokens: 12, sessions: 1)]
+        func resolve(_ total: Double, _ selected: String?, _ breakdown: UsageSourceBreakdown? = nil) -> PilaWorkspaceAttribution {
+            PilaWorkspaceAttribution(workspaces: rows, selected: selected, totalCost: total, breakdown: breakdown)
         }
+        #expect(resolve(100, "Keel") == .selectedShare(42.6 / 100))
+        #expect(resolve(0, "Keel") == .none && resolve(100, nil) == .none)
+        for truncated in [true, false] {
+            let split = UsageSourceBreakdown(requestedSources: [.codex], entries: [], totalCostUSD: 100, totalTokens: 12,
+                workspaceAttributionIsTop5Truncated: truncated, workspaceSharesAreApproximate: !truncated)
+            #expect(resolve(100, "Keel", split) == .knownSources)
+        }
+    }
+
+    @Test func matrixNavigationAndColumnHitBands() {
+        let metrics = PilaMatrixMetrics(count: 6, longestName: 150, longestHeader: 58)
+        #expect(metrics.nameWidth == 110 && metrics.pitch == 47.5 && metrics.header == 34)
+        let short = PilaMatrixMetrics(count: 1, longestName: 60, longestHeader: 57)
+        #expect(short.nameWidth == 72 && short.pitch == 57 && short.header == 17)
+        #expect(metrics.hit(x: 109, y: 34) == .row(0))
+        #expect(metrics.hit(x: 110, y: 34) == .cell(row: 0, col: 0))
+        #expect(metrics.hit(x: 157.5, y: 0) == .column(1))
+        #expect(metrics.hit(x: 299, y: metrics.header + metrics.height) == .column(3))
+        #expect(metrics.hit(x: 300, y: 34) == .row(0))
+        #expect(metrics.hit(x: 352, y: 34) == nil && metrics.hit(x: .nan, y: 0) == nil)
+        #expect(metrics.move(from: .cell(row: 1, col: 3), steps: 1) == .cell(row: 2, col: 0))
+        #expect(metrics.move(from: .cell(row: 1, col: 3), columns: 1) == .cell(row: 1, col: 3))
+        #expect(metrics.move(from: .cell(row: 1, col: 3), rows: -1) == .cell(row: 0, col: 3))
+        let matrix = PilaTokenMatrixLayout.build(models: (1...8).map {
+            ModelUsage(id: "m\($0)", name: "M\($0)", cost: 1, messages: 1, inputTokens: $0, outputTokens: 0, cacheRead: 0)
+        })
+        #expect(matrix.focusTarget(at: .column(0)) == nil)
+        #expect(matrix.focusTarget(at: .cell(row: 5, col: 3)) == matrix.focusTarget(at: .row(5)))
+        #expect(matrix.focusTarget(at: .row(5))?.memberIds == ["m1", "m2", "m3"])
     }
 }
 
@@ -342,17 +381,17 @@ extension PilaV12TimeCostTokensTests {
     }
 
     @Test func costAndTokenScalesStayFixedUntilTodaySetsANewPeak() throws {
-        let initial = PilaBilateralApertureLayout.build(slots: inputs(25), availableWidth: 368)
+        let initial = PilaBarcodeLayout.build(slots: inputs(25), availableWidth: 352, mode: .bilateral)
         let old = try #require(initial.todaySlot)
         let previous = Key(inspectionKey: "cost-month", todayKey: today, scalePeak: initial.maxValue,
                            isValidCompleteSnapshot: true)
         for amount in [20.0, 25, 50, 100, 101] {
-            let cost = PilaBilateralApertureLayout.build(slots: inputs(amount), availableWidth: 368)
-            let tokens = PilaDailyColumnLayout.build(slots: inputs(amount), availableWidth: 368)
+            let cost = PilaBarcodeLayout.build(slots: inputs(amount), availableWidth: 352, mode: .bilateral)
+            let tokens = PilaBarcodeLayout.build(slots: inputs(amount), availableWidth: 352, mode: .baseline, plotHeight: 44)
             let slot = try #require(cost.todaySlot)
-            let column = try #require(tokens.column(dayKey: today))
+            let column = try #require(tokens.slot(dayKey: today))
             #expect(cost.maxValue == tokens.maxValue)
-            #expect(slot.openingFraction == column.heightFraction)
+            #expect(abs(slot.height / 56 - column.height / 44) < 1e-12)
             let next = Key(inspectionKey: "cost-month", todayKey: today, scalePeak: cost.maxValue,
                            isValidCompleteSnapshot: true)
             let animate = Key.shouldAnimateTodayEndpoint(previous: previous, current: next,
@@ -362,17 +401,16 @@ extension PilaV12TimeCostTokensTests {
             if animate {
                 #expect(cost.slots.first == initial.slots.first)
                 #expect(cost.activeAverageValue != initial.activeAverageValue)
-                let bounds = cost.openingBounds(for: slot, midY: 36, maxHalfHeight: 28)
-                #expect(36 - bounds.topY == bounds.bottomY - 36)
-                #expect(bounds.bottomY - 36 == 28 * column.heightFraction)
+                #expect(slot.topY + slot.height / 2 == 28)
+                #expect(column.topY + column.height == 44)
             }
         }
     }
 
     @Test func missingDayDoesNotAnimateAsRecordedZero() throws {
         for amount in [nil, 0.0] {
-            let plot = PilaDailyColumnLayout.build(slots: inputs(amount), availableWidth: 368)
-            let day = try #require(plot.column(dayKey: today))
+            let plot = PilaBarcodeLayout.build(slots: inputs(amount), availableWidth: 352, mode: .baseline, plotHeight: 44)
+            let day = try #require(plot.slot(dayKey: today))
             #expect(day.value == 0)
             let previous = Key(inspectionKey: "tokens", todayKey: today, scalePeak: plot.maxValue,
                                isValidCompleteSnapshot: day.state == .zero)

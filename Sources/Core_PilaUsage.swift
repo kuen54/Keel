@@ -192,132 +192,45 @@ public struct PilaDailyColumnLayout: Hashable, Sendable {
     }
 }
 
-// MARK: - Bilateral mechanical aperture
+// MARK: - Page scope and attribution
 
-public struct PilaBilateralApertureSlot: Hashable, Sendable {
-    public let index: Int
-    public let dayKey: String
-    public let dayOfMonth: Int
-    public let centerX, hitMinX, hitMaxX, channelWidth: Double
-    public let state: PilaDailyColumnState
-    public let value, openingFraction: Double
-    public fileprivate(set) var focusedValue = 0.0
-    public fileprivate(set) var focusedOpeningFraction = 0.0
-    public let isPeak, isToday: Bool
+struct PilaUsageScope: Equatable, Sendable {
+    let selection: UsagePeriodScope
+    let disabledOptions: Set<UsagePeriodScope>
+
+    init(_ selected: UsagePeriodScope?) {
+        selection = selected ?? .month
+        disabledOptions = selected == nil ? [.today, .week] : []
+    }
+
+    func activeKeys(today: String) -> Set<String> {
+        switch selection {
+        case .month: return []
+        case .today: return [today]
+        case .week: return Set(ScanCalendarIdentity.weekDayKeys(containingDayKey: today))
+        }
+    }
 }
 
-public struct PilaBilateralApertureLayout: Hashable, Sendable {
-    public private(set) var slots: [PilaBilateralApertureSlot]
-    public let availableWidth, slotPitch, maxValue, activeAverageValue, activeAverageOpeningFraction, activeSpanMaxX: Double
-    public let keyLabelIndices: [Int]
-    public let geometryDigest: UInt64
-    public private(set) var hasFocusedOverlay = false
-    public private(set) var focusDigest: UInt64 = 0
-    private let indexByKey: [String: Int]
-    private let peakIndex, todayIndex: Int?
+extension PilaBarcodeLayout {
+    var costPeakCandidate: PilaOrbCandidate? {
+        guard mode == .bilateral, peakSlot != nil else { return nil }
+        return PilaOrbCandidate(id: "cost.peak", priority: .p3, semantic: .indigo, faceId: "cost.daily", rank: 10)
+    }
+}
 
-    public var peakSlot: PilaBilateralApertureSlot? { peakIndex.map { slots[$0] } }
-    public var todaySlot: PilaBilateralApertureSlot? { todayIndex.map { slots[$0] } }
+enum PilaWorkspaceAttribution: Equatable, Sendable {
+    case knownSources, selectedShare(Double), none
 
-    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
-                             focusedValues: [Double]?, fillInternalDayGaps: Bool = true) -> Self {
-        let lookup = focusedValues.map {
-            Dictionary(zip(slots.map(\.dayKey), $0), uniquingKeysWith: { first, _ in first })
+    init(workspaces: [WorkspaceUsage], selected: String?, totalCost: Double, breakdown: UsageSourceBreakdown?) {
+        if breakdown?.workspaceSharesAreApproximate == true || breakdown?.workspaceAttributionIsTop5Truncated == true {
+            self = .knownSources
+        } else if let selected, let item = workspaces.first(where: { $0.name == selected }),
+                  totalCost.isFinite, totalCost > 0, item.cost.isFinite, item.cost >= 0 {
+            self = .selectedShare(item.cost / totalCost)
+        } else {
+            self = .none
         }
-        return build(slots: slots, availableWidth: availableWidth, focusedValuesByDayKey: lookup,
-                     fillInternalDayGaps: fillInternalDayGaps)
-    }
-
-    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double,
-                             focusedValuesByDayKey: [String: Double]? = nil, fillInternalDayGaps: Bool = true) -> Self {
-        // Share calendar gap completion, state precedence, mean and hit intervals with daily columns.
-        let calendar = PilaDailyColumnLayout.build(slots: slots, availableWidth: availableWidth,
-                                                   fillInternalDayGaps: fillInternalDayGaps)
-        let columns = calendar.columns
-        let pitch = columns.isEmpty ? 0 : calendar.availableWidth / Double(columns.count)
-        let channelWidth = min(6, max(2, pitch * 0.56))
-        let peak = columns.firstIndex(where: \.isPeak)
-        let today = columns.firstIndex(where: \.isToday)
-        let labels = [columns.indices.first, peak, today, columns.indices.last].compactMap { $0 }
-        var lookup = [String: Int]()
-        let apertures = columns.enumerated().map { index, column in
-            lookup[column.dayKey] = index
-            return PilaBilateralApertureSlot(index: index, dayKey: column.dayKey, dayOfMonth: column.dayOfMonth,
-                centerX: column.hitMinX + (column.hitMaxX - column.hitMinX) / 2,
-                hitMinX: column.hitMinX, hitMaxX: column.hitMaxX, channelWidth: channelWidth,
-                state: column.state, value: column.value, openingFraction: column.heightFraction,
-                isPeak: index == peak, isToday: column.isToday)
-        }
-        let base = Self(slots: apertures, availableWidth: calendar.availableWidth, slotPitch: pitch,
-                        maxValue: calendar.maxValue, activeAverageValue: calendar.activeAverageValue,
-                        activeAverageOpeningFraction: calendar.activeAverageFraction,
-                        activeSpanMaxX: columns.last(where: { $0.state != .future })?.hitMaxX ?? 0,
-                        keyLabelIndices: Set(labels).sorted(), geometryDigest: calendar.geometryDigest,
-                        indexByKey: lookup, peakIndex: peak, todayIndex: today)
-        return focusedValuesByDayKey.map(base.focusing) ?? base
-    }
-
-    public func slot(dayKey: String) -> PilaBilateralApertureSlot? {
-        indexByKey[dayKey].map { slots[$0] }
-    }
-
-    public func hitTest(x: Double) -> PilaBilateralApertureSlot? {
-        guard x.isFinite, x >= 0, x <= availableWidth, !slots.isEmpty else { return nil }
-        if x == availableWidth { return slots.last }
-        var i = min(slots.count - 1, Int(x / slotPitch))
-        // Correct a one-ULP division error against the actual half-open interval.
-        if x < slots[i].hitMinX { i -= 1 }
-        else if x >= slots[i].hitMaxX { i += 1 }
-        return slots[i]
-    }
-
-    public func focusing(_ values: [String: Double]) -> Self {
-        var overlay = self
-        var digest = PilaGeometryDigest()
-        digest.combine(geometryDigest)
-        for slot in slots {
-            let raw = values[slot.dayKey] ?? 0
-            let amount = raw.isFinite ? min(slot.value, max(0, raw)) : 0
-            overlay.slots[slot.index].focusedValue = amount
-            overlay.slots[slot.index].focusedOpeningFraction = maxValue > 0 ? amount / maxValue : 0
-            digest.combine(amount)
-        }
-        overlay.hasFocusedOverlay = true
-        overlay.focusDigest = digest.value
-        return overlay
-    }
-
-    public func openingBounds(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
-        -> (topY: Double, bottomY: Double) {
-        let half = max(0, maxHalfHeight) * slot.openingFraction
-        return (midY - half, midY + half)
-    }
-
-    public func averageBounds(midY: Double, maxHalfHeight: Double) -> (upperY: Double, lowerY: Double)? {
-        guard activeAverageOpeningFraction > 0 else { return nil }
-        let half = max(0, maxHalfHeight) * activeAverageOpeningFraction
-        return (midY - half, midY + half)
-    }
-
-    func innerBlades(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
-        -> (top: Double, bottom: Double, thickness: Double)? {
-        guard let inner = innerShutterBounds(for: slot, midY: midY, maxHalfHeight: maxHalfHeight) else { return nil }
-        let bounds = openingBounds(for: slot, midY: midY, maxHalfHeight: maxHalfHeight)
-        let half = min(midY - bounds.topY, bounds.bottomY - midY)
-        guard half > 0 else { return nil }
-        // Scale both the inset and blade on days smaller than a full stroke.
-        let inset = min(0.35, half * 0.2)
-        let thickness = min(1.3, max(0.85, half * 0.5), half * 0.6)
-        let top = min(midY - thickness, max(bounds.topY + inset, inner.upperY - thickness))
-        let bottom = max(midY, min(bounds.bottomY - inset - thickness, inner.lowerY))
-        return (top, bottom, thickness)
-    }
-
-    public func innerShutterBounds(for slot: PilaBilateralApertureSlot, midY: Double, maxHalfHeight: Double)
-        -> (upperY: Double, lowerY: Double)? {
-        guard hasFocusedOverlay, slot.focusedOpeningFraction > 0 else { return nil }
-        let half = max(0, maxHalfHeight) * slot.focusedOpeningFraction
-        return (midY - half, midY + half)
     }
 }
 
@@ -404,5 +317,72 @@ public struct PilaTokenMatrixLayout: Hashable, Sendable {
                                                        cacheRead: totals[TokenChannel.cacheRead.rawValue])
         return Self(rows: rows, columns: columns, totalTokens: total, maxCellValue: peak,
                     inputCacheHitPercent: hit, geometryDigest: digest.value)
+    }
+}
+
+enum PilaTokenMatrixHoverTarget: Equatable, Sendable {
+    case row(Int)
+    case column(Int)
+    case cell(row: Int, col: Int)
+
+    var rowIndex: Int? {
+        switch self {
+        case .row(let row), .cell(let row, _): return row
+        case .column: return nil
+        }
+    }
+
+    var columnIndex: Int? {
+        switch self {
+        case .column(let col), .cell(_, let col): return col
+        case .row: return nil
+        }
+    }
+
+    func includes(row: Int, col: Int) -> Bool {
+        (rowIndex ?? row) == row && (columnIndex ?? col) == col
+    }
+}
+
+/// The hit bands, keyboard cursor and drawing use the same measured geometry.
+struct PilaMatrixMetrics: Equatable, Sendable {
+    let count: Int
+    let nameWidth, pitch, header: Double
+    let totalWidth = 52.0
+    let rowHeight = 19.0
+    let footer = 34.0
+    var height: Double { rowHeight * Double(count) }
+    var fullHeight: Double { header + height + footer }
+
+    init(count: Int, longestName: Double, longestHeader: Double) {
+        self.count = count
+        nameWidth = min(110, max(72, ceil(longestName)))
+        pitch = (352 - nameWidth - totalWidth) / 4
+        header = longestHeader > pitch ? 34 : 17
+    }
+
+    func hit(x: Double, y: Double) -> PilaTokenMatrixHoverTarget? {
+        guard count > 0, x >= 0, x < 352, y >= 0, y < fullHeight else { return nil }
+        let inRows = y >= header && y < header + height
+        let row = Int((y - header) / rowHeight)
+        guard x >= nameWidth, x < 352 - totalWidth else { return inRows ? .row(row) : nil }
+        let col = Int((x - nameWidth) / pitch)
+        return inRows ? .cell(row: row, col: col) : .column(col)
+    }
+
+    func move(from target: PilaTokenMatrixHoverTarget?, rows: Int = 0, columns: Int = 0,
+              steps: Int = 0) -> PilaTokenMatrixHoverTarget? {
+        guard count > 0 else { return nil }
+        let row = min(count - 1, max(0, (target?.rowIndex ?? 0) + rows))
+        let col = min(3, max(0, (target?.columnIndex ?? 0) + columns))
+        let index = min(count * 4 - 1, max(0, row * 4 + col + steps))
+        return .cell(row: index / 4, col: index % 4)
+    }
+}
+
+extension PilaTokenMatrixLayout {
+    func focusTarget(at target: PilaTokenMatrixHoverTarget) -> ModelFocusTarget? {
+        guard let i = target.rowIndex, rows.indices.contains(i) else { return nil }
+        return rows[i].focusTarget
     }
 }
