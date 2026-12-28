@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -65,6 +66,11 @@ class UsageStore: ObservableObject {
     }
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
+    let pilaEscape = PilaEscapeStackBox()
+    @Published var pilaPlanPrimarySource: AgentSource? = nil
+    @Published var pilaIncreasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    private var pilaContrastObserver: NSObjectProtocol?
+
     @Published var themePreset: TelemetryThemePreset = .monolith
     @Published var visualMode: TelemetryVisualMode = .instrument {
         didSet {
@@ -1617,6 +1623,12 @@ class UsageStore: ObservableObject {
             self?.scannerQueue.async(execute: item)
             return item
         }
+        pilaContrastObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            let increased = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            if self?.pilaIncreasedContrast != increased { self?.pilaIncreasedContrast = increased }
+        }
         if !skipInitialSystemProbes {
             tzObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
                 self?.handleTimeZoneChanged()
@@ -1673,6 +1685,7 @@ class UsageStore: ObservableObject {
     deinit {
         panelOpenStaggerWorkItem?.cancel()
         codexExpiryWorkItem?.cancel()
+        if let pilaContrastObserver { NSWorkspace.shared.notificationCenter.removeObserver(pilaContrastObserver) }
         if let tzObserver { NotificationCenter.default.removeObserver(tzObserver) }
         cancelAllPendingScanWorkItems()
     }

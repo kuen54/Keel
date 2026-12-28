@@ -4,29 +4,79 @@ import SwiftUI
 
 // MARK: - Paper and bridge tickets
 
-enum PilaCardTone: Hashable {
-    case warm, cool, elevated
+enum PilaCardTone: String, Hashable, Codable {
+    case warm, cool
 
     func fill(_ tokens: PilaSurfaceTokens) -> Color {
-        switch self {
-        case .warm: return tokens.cardWarm
-        case .cool: return tokens.cardCool
-        case .elevated: return tokens.cardElevated
+        self == .warm ? tokens.paperWarm : tokens.paperCool
+    }
+}
+
+private struct PilaFace: ViewModifier {
+    let id: String
+    let tone: PilaCardTone
+    let kind: PilaFaceKind
+    @Environment(\.agyTheme) private var theme
+
+    func body(content: Content) -> some View {
+        let paper = NSColor(tone.fill(theme.pila)).usingColorSpace(.sRGB) ?? .clear
+        let rgb = [paper.redComponent, paper.greenComponent, paper.blueComponent]
+            .reduce(0) { ($0 << 8) | Int(($1 * 255).rounded()) }
+        content.background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: PilaFaceRegistry.self, value: [
+                    .init(id: id, frame: proxy.frame(in: .global), kind: kind, tone: tone, paperRGB: rgb)
+                ])
+            }
         }
     }
 }
 
+extension View {
+    func pilaFace(id: String, tone: PilaCardTone, kind: PilaFaceKind = .register) -> some View {
+        modifier(PilaFace(id: id, tone: tone, kind: kind))
+    }
+}
+
 struct PilaCard<Content: View>: View {
-    var tone: PilaCardTone = .warm
-    var cornerRadius: CGFloat = 13
-    @ViewBuilder let content: () -> Content
+    let tone: PilaCardTone
+    let faceId: String
+    let kind: PilaFaceKind
+    let content: Content
+    private let inset: Bool
     @Environment(\.agyTheme) private var theme
 
+    init(tone: PilaCardTone = .warm, faceId: String, kind: PilaFaceKind = .register,
+         @ViewBuilder content: () -> Content) {
+        self.tone = tone
+        self.faceId = faceId
+        self.kind = kind
+        self.content = content()
+        inset = true
+    }
+
+    init(@ViewBuilder content: () -> Content) {
+        self.init(faceId: "", content: content)
+    }
+
+    // v3.6 pages already include their own insets in fixed row heights.
+    // New pages identify the face explicitly, as required for orb accounting.
+    init(tone: PilaCardTone, cornerRadius: CGFloat = 20, @ViewBuilder content: () -> Content) {
+        self.tone = tone
+        faceId = ""
+        kind = .register
+        self.content = content()
+        inset = false
+    }
+
     var body: some View {
-        content()
+        content
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, inset ? 22 : 0)
+            .padding(.vertical, inset ? 20 : 0)
             .background(tone.fill(theme.pila))
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .pilaFace(id: faceId, tone: tone, kind: kind)
     }
 }
 
@@ -69,14 +119,64 @@ struct PilaBridgeTicketShape: Shape {
 }
 
 /// The parent supplies the ticket height. splitFraction locates the center of the cut.
-struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
-    var metrics = PilaBridgeTicketMetrics()
-    var splitFraction: CGFloat = 0.5
-    var tone: PilaCardTone = .warm
-    var secondaryTone: PilaCardTone?
-    @ViewBuilder let primary: () -> Primary
-    @ViewBuilder let secondary: () -> Secondary
+struct PilaDuplexCard<Primary: View, Secondary: View>: View {
+    enum Axis { case stacked, sideBySide }
+    let metrics: PilaBridgeTicketMetrics
+    let splitFraction: CGFloat
+    let tone, secondaryTone: PilaCardTone
+    let primaryId, secondaryId: String
+    let primaryKind, secondaryKind: PilaFaceKind
+    let primary: Primary
+    let secondary: Secondary
+    private let inset: Bool
     @Environment(\.agyTheme) private var theme
+
+    init(axis: Axis, splitFraction: CGFloat = 0.5, tone: PilaCardTone = .warm,
+         secondaryTone: PilaCardTone? = nil, bleed: PilaBleed = .none,
+         primaryId: String = "", secondaryId: String = "",
+         primaryKind: PilaFaceKind = .register, secondaryKind: PilaFaceKind = .register,
+         @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
+        metrics = .init(axis: axis == .stacked ? .horizontalSeam : .verticalSeam, bleed: bleed)
+        self.splitFraction = splitFraction
+        self.tone = tone
+        self.secondaryTone = secondaryTone ?? tone
+        self.primaryId = primaryId
+        self.secondaryId = secondaryId
+        self.primaryKind = primaryKind
+        self.secondaryKind = secondaryKind
+        self.primary = primary()
+        self.secondary = secondary()
+        inset = true
+    }
+
+    // Compatibility for pages that own their padding until Phase 1.
+    init(metrics: PilaBridgeTicketMetrics = .init(), splitFraction: CGFloat = 0.5,
+         tone: PilaCardTone = .warm, secondaryTone: PilaCardTone? = nil,
+         @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
+        self.metrics = metrics
+        self.splitFraction = splitFraction
+        self.tone = tone
+        self.secondaryTone = secondaryTone ?? tone
+        primaryId = ""
+        secondaryId = ""
+        primaryKind = .register
+        secondaryKind = .register
+        self.primary = primary()
+        self.secondary = secondary()
+        inset = false
+    }
+
+    private func face(_ view: some View, leading: Bool, depth: CGFloat, size: CGSize) -> some View {
+        let horizontal = metrics.axis == .horizontalSeam
+        let padded = inset && !(leading && metrics.bleed == .leading)
+        return view
+            .padding(.horizontal, padded ? 22 : 0)
+            .padding(.vertical, padded ? 20 : 0)
+            .frame(width: horizontal ? size.width : depth, height: horizontal ? depth : size.height)
+            .clipShape(RoundedRectangle(cornerRadius: metrics.outerCornerRadius, style: .continuous))
+            .pilaFace(id: leading ? primaryId : secondaryId, tone: leading ? tone : secondaryTone,
+                      kind: leading ? primaryKind : secondaryKind)
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -87,28 +187,15 @@ struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
             let split = min(depth - half, max(half, depth * splitFraction))
             let first = max(0, split - half), last = max(0, depth - split - half)
             let colors = theme.pila
-            let other = secondaryTone ?? tone
             let shape = PilaBridgeTicketShape(splitOffset: split, metrics: metrics)
-            ZStack {
-                if other == tone {
-                    tone.fill(colors)
-                } else {
-                    LinearGradient(stops: [
-                        .init(color: tone.fill(colors), location: first / max(1, depth)),
-                        .init(color: other.fill(colors), location: (split + half) / max(1, depth))
-                    ], startPoint: horizontal ? .top : .leading, endPoint: horizontal ? .bottom : .trailing)
-                }
-                if horizontal {
-                    VStack(spacing: 2 * half) {
-                        primary().frame(width: size.width, height: first).clipped()
-                        secondary().frame(width: size.width, height: last).clipped()
-                    }
-                } else {
-                    HStack(spacing: 2 * half) {
-                        primary().frame(width: first, height: size.height).clipped()
-                        secondary().frame(width: last, height: size.height).clipped()
-                    }
-                }
+            let layout = horizontal ? AnyLayout(VStackLayout(spacing: 2 * half)) : AnyLayout(HStackLayout(spacing: 2 * half))
+            layout {
+                face(primary, leading: true, depth: first, size: size)
+                face(secondary, leading: false, depth: last, size: size)
+            }
+            .background(alignment: .topLeading) {
+                secondaryTone.fill(colors)
+                tone.fill(colors).frame(width: horizontal ? size.width : split, height: horizontal ? split : size.height)
             }
             .clipShape(shape)
             .overlay {
@@ -118,8 +205,7 @@ struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
                     CachedCGTelemetryArtwork(key: key, width: size.width, height: size.height) { context, size in
                         let dots = PilaBridgeTicketGeometry.dotCenters(inWidth: size.width, height: size.height,
                             splitOffset: key.splitHalfPt / 2, metrics: metrics)
-                        let ink = tone == .cool ? colors.perforationCool : colors.perforationWarm
-                        context.setFillColor(resolveCGColor(colors.isDark ? colors.branchRail : ink, isDark: theme.isDark))
+                        context.setFillColor(resolveCGColor(colors.inkWhisper, isDark: theme.isDark))
                         for dot in dots {
                             context.fillEllipse(in: pilaCircle(dot.x, dot.y, metrics.dotDiameter))
                         }
@@ -129,8 +215,11 @@ struct PilaSplitTicketCard<Primary: View, Secondary: View>: View {
                 }
             }
         }
+        .environment(\.layoutDirection, .leftToRight)
     }
 }
+
+typealias PilaSplitTicketCard = PilaDuplexCard
 
 private struct PilaPerforationKey: Hashable {
     let splitHalfPt: CGFloat
@@ -162,7 +251,7 @@ struct PilaGlowDot: View {
     let color: Color
     var size: CGFloat = 14
     var breathing = false
-    private var gate = PilaMotionGate()
+    var gate = PilaMotionGate()
 
     init(color: Color, size: CGFloat = 14, breathing: Bool = false) {
         self.color = color
@@ -170,7 +259,7 @@ struct PilaGlowDot: View {
         self.breathing = breathing
     }
 
-    fileprivate static let stops: [(location: CGFloat, alpha: Double)] = [(0, 0.96), (0.34, 0.72), (0.56, 0.36), (1, 0)]
+    fileprivate static let stops: [(location: CGFloat, alpha: Double)] = [(0, 1), (0.30, 1), (0.62, 0.45), (1, 0)]
 
     var body: some View {
         Group {
@@ -304,11 +393,11 @@ final class PilaGlowDotNSView: NSView {
             stopAllAnimations()
             return
         }
-        guard gradient.animation(forKey: "opacity") == nil else { return }
-        let pulse = CABasicAnimation(keyPath: "opacity")
+        guard gradient.animation(forKey: "transform.scale") == nil else { return }
+        let pulse = CABasicAnimation(keyPath: "transform.scale")
         pulse.fromValue = 1
-        pulse.toValue = 0.52
-        pulse.duration = 1.1
+        pulse.toValue = 0.94
+        pulse.duration = 1.2
         pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         // Synchronize paired Path lights even if their views were attached separately.
         let now = CACurrentMediaTime()
@@ -317,123 +406,7 @@ final class PilaGlowDotNSView: NSView {
         pulse.repeatCount = .infinity
         pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         pulse.isRemovedOnCompletion = false
-        gradient.add(pulse, forKey: "opacity")
-    }
-}
-
-struct PilaDotMatrixGlyph: View {
-    let kind: PilaDotGlyphKind
-    var size: CGFloat = 18.5
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let key = TelemetryArtKey("pila.glyph", strings: [kind.rawValue], theme: theme.cacheKey)
-        CachedCGTelemetryArtwork(key: key, width: size, height: size) { context, size in
-            let base = resolveCGColor(theme.pila.decorativeInk.opacity(0.45), isDark: theme.isDark)
-            let ink = resolveCGColor(theme.pila.inkPrimary, isDark: theme.isDark)
-            context.scaleBy(x: size.width / 18.5, y: size.height / 18.5)
-            for (row, line) in PilaDotGlyphCatalog.grid(for: kind).enumerated() {
-                for (col, active) in line.enumerated() {
-                    let x = 9.25 + CGFloat(col - 4) * 2.1
-                    let y = 9.25 + CGFloat(row - 4) * 2.1
-                    context.setFillColor(base)
-                    context.fillEllipse(in: pilaCircle(x, y, 0.9))
-                    if active {
-                        context.setFillColor(ink)
-                        context.fillEllipse(in: pilaCircle(x, y, 1.75))
-                    }
-                }
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-struct PilaOvalBadge: View {
-    let text: String
-    var tone: PilaCardTone = .warm
-    var accent: Color?
-    var alert: AlertPillKind?
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let style = alert.map(theme.alertPillStyle)
-        let hairline = tone == .cool ? theme.pila.hairlineCool : theme.pila.hairlineWarm
-        Text(verbatim: text.uppercased())
-            .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-            .tracking(0.4)
-            .lineLimit(1)
-            .foregroundStyle(style?.fg ?? accent ?? theme.pila.inkSecondary)
-            .padding(.horizontal, 5)
-            .frame(height: 13)
-            .background(Capsule().fill(style?.bg ?? .clear))
-            .overlay(Capsule().strokeBorder(style == nil ? accent ?? hairline : .clear, lineWidth: 0.75))
-    }
-}
-
-// MARK: - Shared state surfaces
-
-struct PilaStateCard: View {
-    var glyph: PilaDotGlyphKind = .directory
-    let title: String
-    var description: String?
-    var onRetry: (() -> Void)?
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var staticRender
-
-    var body: some View {
-        PilaCard(tone: .cool) {
-            HStack(spacing: 12) {
-                PilaDotMatrixGlyph(kind: glyph)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title).font(.system(size: 16, weight: .medium)).foregroundStyle(theme.pila.inkPrimary)
-                    if let description {
-                        Text(description).font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(theme.pila.readableMetaInk)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 0)
-                if let onRetry {
-                    Button(action: onRetry) {
-                        Text(loc("retry")).font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(theme.pila.inkSecondary)
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(theme.pila.cardElevated, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .allowsHitTesting(!staticRender)
-                }
-            }
-            .padding(16)
-        }
-    }
-}
-
-struct PilaSkeletonCard: View {
-    var title: String? = nil
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        PilaCard(tone: .cool) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    PilaDotMatrixGlyph(kind: .hourglass)
-                    Text(title ?? loc("pilaLoading")).font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(theme.pila.inkPrimary)
-                }
-                ForEach([CGFloat(0.87), 0.65, 0.74], id: \.self) { fraction in
-                    GeometryReader { proxy in
-                        Capsule().fill(theme.pila.hairlineCool)
-                            .frame(width: proxy.size.width * fraction, height: 6)
-                    }
-                    .frame(height: 6)
-                }
-            }
-            .padding(16)
-        }
+        gradient.add(pulse, forKey: "transform.scale")
     }
 }
 
@@ -459,10 +432,9 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
     let onSelect: (Option) -> Void
     @ViewBuilder let label: (Option, Bool) -> Label
 
-    @Namespace private var ns
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var staticRender
-    private var gate = PilaMotionGate()
+    var gate = PilaMotionGate()
 
     init(options: [Option], selection: Option, tone: PilaCardTone = .warm, compact: Bool = false,
          disabledOptions: Set<Option> = [], locked: Bool = false, onSelect: @escaping (Option) -> Void,
@@ -482,15 +454,9 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
             ForEach(options, id: \.self) { option in
                 let selected = option == selection
                 let item = label(option, selected)
-                    .foregroundStyle(selected ? theme.pila.inkPrimary : (locked ? theme.pila.readableMetaInk : theme.pila.inkSecondary))
+                    .foregroundStyle(selected ? theme.pila.ink : (locked ? theme.pila.inkMuted : theme.pila.inkQuiet))
                     .frame(maxWidth: .infinity, minHeight: compact ? 18 : 24)
-                    .contentShape(Capsule())
-                    .background {
-                        if selected {
-                            Capsule().fill(theme.isDark ? theme.pila.cardElevated : theme.pila.canvas)
-                                .matchedGeometryEffect(id: "pila.segment.pill", in: ns)
-                        }
-                    }
+                    .contentShape(Rectangle())
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 if staticRender || locked {
                     item
@@ -504,7 +470,6 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
             }
         }
         .padding(2)
-        .background(theme.isDark && tone == .elevated ? theme.pila.cardWarm : tone.fill(theme.pila), in: Capsule())
         .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: selection)
         .allowsHitTesting(!staticRender)
     }
@@ -519,4 +484,989 @@ struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
     }
 
     func clear() { update(nil) }
+}
+
+// MARK: - Layer ② and the global color budget
+
+private struct PilaEscapeEntry: ViewModifier {
+    let id, ownerTrack: String
+    let active: Bool
+    let dismiss: () -> Void
+    @Environment(\.pilaEscape) private var stack
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @State private var registration = Registration()
+
+    private final class Registration {
+        weak var stack: PilaEscapeStackBox?
+        var id: String?
+        var action: (() -> Void)?
+
+        func remove() {
+            if let id { stack?.remove(id: id) }
+            id = nil
+            stack = nil
+        }
+    }
+
+    private struct Key: Equatable {
+        let id, ownerTrack: String
+        let active: Bool
+        let stack: ObjectIdentifier?
+    }
+
+    private func sync(_ key: Key) {
+        registration.remove()
+        guard key.active, let stack else { return }
+        registration.stack = stack
+        registration.id = id
+        stack.push(id: id, ownerTrack: ownerTrack) { [weak registration] in registration?.action?() }
+    }
+
+    func body(content: Content) -> some View {
+        let key = Key(id: id, ownerTrack: ownerTrack, active: active && !isStatic, stack: stack.map(ObjectIdentifier.init))
+        // Refresh the callback without reordering an already active stack.
+        registration.action = dismiss
+        return content.onAppear {
+            registration.action = dismiss
+            sync(key)
+        }
+            .onChange(of: key) { sync($0) }
+            .onDisappear {
+                registration.remove()
+                registration.action = nil
+            }
+    }
+}
+
+extension View {
+    func pilaEscapeEntry(id: String, active: Bool, ownerTrack: String = "",
+                         dismiss: @escaping () -> Void) -> some View {
+        modifier(PilaEscapeEntry(id: id, ownerTrack: ownerTrack, active: active, dismiss: dismiss))
+    }
+}
+
+struct PilaOrb: View {
+    enum Size: CGFloat { case card = 18, inline = 12, micro = 8 }
+    let candidate: PilaOrbCandidate
+    var size: Size = .card
+    @Environment(\.pilaOrbGrants) private var grants
+    @Environment(\.agyTheme) private var theme
+
+    private var color: Color {
+        switch candidate.semantic {
+        case .coral: return theme.pila.orbCoral
+        case .rose: return theme.pila.orbRose
+        case .blue: return theme.pila.orbBlue
+        case .indigo: return theme.pila.orbIndigo
+        case .mint: return theme.pila.orbMint
+        }
+    }
+
+    var body: some View {
+        let d = size.rawValue
+        Color.clear.frame(width: d, height: d)
+            .preference(key: PilaOrbCandidatesKey.self, value: [candidate])
+            .overlay {
+                if grants.contains(candidate.id) {
+                    PilaGlowDot(color: color, size: d, breathing: candidate.priority == .p2)
+                        .background {
+                            RadialGradient(colors: [color.opacity(0.08), color.opacity(0)],
+                                           center: .center, startRadius: d * 0.25, endRadius: d * 0.7)
+                                .frame(width: d * 1.4, height: d * 1.4)
+                        }
+                        .overlay {
+                            if theme.isIncreasedContrast {
+                                Circle().strokeBorder(theme.pila.ink, lineWidth: 0.75)
+                            }
+                        }
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: PilaOrbRegistry.self, value: [
+                                    .init(id: candidate.id, faceId: candidate.faceId,
+                                          semantic: candidate.semantic.rawValue, frame: proxy.frame(in: .global))
+                                ])
+                            }
+                        }
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Type-only controls
+
+/// Wrap whole controls, never fragments of an action or number.
+struct PilaFlowLayout: Layout {
+    var spacing: CGFloat = 16
+
+    private func positions(_ width: CGFloat, subviews: Subviews) -> ([CGPoint], CGSize) {
+        var points: [CGPoint] = []
+        var x: CGFloat = 0, y: CGFloat = 0, maxWidth: CGFloat = 0, line: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width {
+                y += line
+                x = 0
+                line = 0
+            }
+            points.append(CGPoint(x: x, y: y))
+            line = max(line, size.height)
+            maxWidth = max(maxWidth, x + size.width)
+            x += size.width + spacing
+        }
+        return (points, CGSize(width: maxWidth, height: y + line))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        positions(proposal.width ?? .infinity, subviews: subviews).1
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let points = positions(bounds.width, subviews: subviews).0
+        for (view, point) in zip(subviews, points) {
+            view.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+        }
+    }
+}
+
+struct PilaTypeSelector<Option: Hashable>: View {
+    let options: [Option]
+    let selection: Option
+    var counts: [Option: Int] = [:]
+    var alerts: [Option: String] = [:]
+    var disabledOptions: Set<Option> = []
+    let onSelect: (Option) -> Void
+    let label: (Option) -> String
+    @State private var hovered: Option?
+    @FocusState private var focused: Option?
+    @Namespace private var dot
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStatic
+    var gate = PilaMotionGate()
+
+    private func move(_ direction: MoveCommandDirection) {
+        let enabled = options.filter { !disabledOptions.contains($0) }
+        guard let i = enabled.firstIndex(of: focused ?? selection),
+              direction == .left || direction == .right else { return }
+        let next = i + (direction == .left ? -1 : 1)
+        guard enabled.indices.contains(next) else { return }
+        focused = enabled[next]
+        onSelect(enabled[next])
+    }
+
+    private func item(_ option: Option) -> some View {
+        let selected = option == selection
+        let type: PilaType = selected ? .emphasis : .quiet
+        let ink = disabledOptions.contains(option) ? theme.pila.inkMuted :
+            (selected || hovered == option || focused == option ? theme.pila.ink : theme.pila.inkQuiet)
+        return HStack(spacing: 6) {
+            Color.clear.frame(width: 4, height: 4).overlay {
+                if selected {
+                    Circle().fill(theme.pila.ink).matchedGeometryEffect(id: "selection", in: dot)
+                }
+            }
+            type.text(PilaType.uppercase(label(option), language: loc.language), language: loc.language)
+            if let count = counts[option] {
+                (count == 0 ? PilaType.quiet : type).text(String(count), language: loc.language)
+                    .foregroundStyle(count == 0 && !disabledOptions.contains(option) ? theme.pila.inkQuiet : ink)
+            }
+            if let alert = alerts[option] { PilaAlertKey(text: alert) }
+        }
+        .foregroundStyle(ink)
+        .frame(height: 28)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        PilaFlowLayout(spacing: 18) {
+            ForEach(options, id: \.self) { option in
+                if isStatic {
+                    item(option)
+                } else {
+                    Button { if selection != option { onSelect(option) } } label: { item(option) }
+                        .buttonStyle(.plain)
+                        .disabled(disabledOptions.contains(option))
+                        .focused($focused, equals: option)
+                        .onHover { hovered = $0 ? option : (hovered == option ? nil : hovered) }
+                        .onMoveCommand(perform: move)
+                        .onExitCommand { focused = nil }
+                }
+            }
+        }
+        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: selection)
+    }
+}
+
+private struct PilaLinkStyle: ButtonStyle {
+    let animate: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(animate && configuration.isPressed ? 0.97 : 1)
+    }
+}
+
+struct PilaLink: View {
+    let title: String
+    var arrow = "→"
+    var disabledReason: String?
+    let action: () -> Void
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+    var gate = PilaMotionGate()
+
+    private var label: some View {
+        let active = disabledReason == nil && enabled
+        return HStack(spacing: 5) {
+            PilaArrowGlyph(arrow).offset(x: hovered && active && gate.allows(true) ? 2 : 0)
+                .animation(PilaMotion.gated(.easeOut(duration: 0.12), gate: gate), value: hovered)
+            PilaType.value.text(PilaType.uppercase(title, language: loc.language), language: loc.language)
+        }
+        .fixedSize()
+        .frame(minHeight: 24)
+        .overlay {
+            if focused && !isStatic {
+                HStack {
+                    PilaType.value.text("[")
+                    Spacer()
+                    PilaType.value.text("]")
+                }.padding(.horizontal, -7)
+            }
+        }
+        .foregroundStyle(active ? theme.pila.ink : theme.pila.inkMuted)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: title))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isStatic { label }
+            else {
+                Button(action: action) { label }
+                    .buttonStyle(PilaLinkStyle(animate: gate.allows(true)))
+                    .disabled(disabledReason != nil)
+                    .onHover { hovered = $0 }
+                    .focused($focused)
+                    .onExitCommand { focused = false }
+            }
+            if let disabledReason {
+                PilaType.label.text(PilaType.uppercase(disabledReason, language: loc.language), language: loc.language)
+                    .foregroundStyle(theme.pila.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+// MARK: - Registers
+
+struct PilaBadgeKey: View {
+    let text: String
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    var body: some View {
+        PilaType.micro.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+            .foregroundStyle(theme.pila.ink)
+            .padding(.horizontal, 4).frame(height: 13)
+            .overlay(Capsule().strokeBorder(theme.pila.inkMuted, lineWidth: 0.75))
+            .fixedSize()
+    }
+}
+
+struct PilaAlertKey: View {
+    let text: String
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    var body: some View {
+        PilaType.emphasis.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+            .foregroundStyle(theme.pila.ink)
+            .padding(.horizontal, 5).frame(height: 17)
+            .overlay(Capsule().strokeBorder(theme.pila.ink, lineWidth: 0.75))
+            .fixedSize()
+    }
+}
+
+struct PilaOvalBadge: View {
+    let text: String
+    var tone: PilaCardTone = .warm
+    var accent: Color?
+    var alert: AlertPillKind?
+
+    var body: some View {
+        if alert != nil { PilaAlertKey(text: text) }
+        else { PilaBadgeKey(text: text) }
+    }
+}
+
+struct PilaRegister: View {
+    enum Style { case kv, colon, list, pillKey }
+
+    struct Row {
+        let key, value: String
+        var detail: String?
+        var index: Int?
+        var selected = false
+        var quiet = false
+        var entityValue = false
+        var action: (() -> Void)?
+    }
+
+    let style: Style
+    let rows: [Row]
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @State private var hovered: Int?
+
+    private func row(_ item: Row, at i: Int) -> some View {
+        let ink = theme.pila
+        let type: PilaType = item.selected ? .emphasis : (item.quiet ? .quiet : .value)
+        let label: PilaType = item.selected ? .emphasis : .label
+        let color = item.quiet && !item.selected ? ink.inkQuiet : ink.ink
+        let key = PilaType.uppercase(item.key, language: loc.language)
+        return HStack(spacing: 0) {
+            switch style {
+            case .list:
+                label.text(String(format: "%02d", item.index ?? i + 1), language: loc.language)
+                    .foregroundStyle(item.selected ? ink.ink : ink.inkMuted).frame(width: 22, alignment: .leading)
+                type.text(item.key, language: loc.language)
+                    .lineLimit(1).truncationMode(.middle).help(item.key)
+                Spacer(minLength: 6)
+            case .pillKey:
+                PilaBadgeKey(text: item.key).frame(width: 104, alignment: .leading)
+            case .kv, .colon:
+                label.text(key, language: loc.language)
+                    .foregroundStyle(item.selected ? ink.ink : ink.inkMuted)
+                    .frame(width: style == .colon ? 92 : 104, alignment: .leading)
+                if style == .colon { type.text(":").frame(width: 12, alignment: .leading) }
+            }
+            VStack(alignment: style == .list ? .trailing : .leading, spacing: 0) {
+                if item.entityValue {
+                    type.text(item.value, language: loc.language)
+                        .lineLimit(1).truncationMode(.middle).help(item.value).frame(height: 17)
+                } else {
+                    type.text(item.value, language: loc.language).fixedSize().frame(height: 17)
+                }
+                if let detail = item.detail {
+                    PilaType.quiet.text(detail, language: loc.language)
+                        .foregroundStyle(ink.inkQuiet).frame(height: 17)
+                }
+            }
+        }
+        .foregroundStyle(color)
+        .frame(maxWidth: .infinity, minHeight: item.detail != nil ? 34 : (item.action == nil ? 17 : 24), alignment: .leading)
+        .overlay(alignment: .leading) {
+            if item.selected { Circle().fill(ink.ink).frame(width: 4, height: 4).offset(x: -12) }
+        }
+        .background {
+            if hovered == i && !isStatic { RoundedRectangle(cornerRadius: 6).fill(ink.hoverWash) }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(item.selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(rows.indices, id: \.self) { i in
+                if let action = rows[i].action, !isStatic {
+                    Button(action: action) { row(rows[i], at: i) }
+                        .buttonStyle(.plain)
+                        .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
+                } else { row(rows[i], at: i) }
+            }
+        }
+    }
+}
+
+// MARK: - S1–S4
+
+private extension PilaPoint2D {
+    var point: CGPoint { CGPoint(x: x, y: y) }
+}
+
+struct PilaDotGlyph: View {
+    let kind: PilaDotGlyphKind
+    var size: CGFloat = 16
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let key = TelemetryArtKey("pila.glyph.v4", strings: [kind.rawValue], theme: theme.cacheKey)
+        CachedCGTelemetryArtwork(key: key, width: size, height: size) { context, size in
+            let pitch = size.width / 9
+            let base = resolveCGColor(theme.pila.inkWhisper, isDark: theme.isDark)
+            let ink = resolveCGColor(theme.pila.ink, isDark: theme.isDark)
+            for (row, line) in PilaDotGlyphCatalog.grid(for: kind).enumerated() {
+                for (col, active) in line.enumerated() {
+                    let x = ((CGFloat(col) + 0.5) * pitch * 2).rounded() / 2
+                    let y = ((CGFloat(row) + 0.5) * pitch * 2).rounded() / 2
+                    context.setFillColor(active ? ink : base)
+                    context.fillEllipse(in: pilaCircle(x, y, pitch * (active ? 0.70 : 0.26)))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+typealias PilaDotMatrixGlyph = PilaDotGlyph
+
+struct PilaCrosshairField: View {
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let grid = PilaCrosshairFieldLayout()
+        Path { path in
+            for p in grid.centers {
+                path.move(to: CGPoint(x: p.x - grid.arm, y: p.y))
+                path.addLine(to: CGPoint(x: p.x + grid.arm, y: p.y))
+                path.move(to: CGPoint(x: p.x, y: p.y - grid.arm))
+                path.addLine(to: CGPoint(x: p.x, y: p.y + grid.arm))
+            }
+        }
+        .stroke(theme.pila.ink, lineWidth: 1)
+        .frame(width: grid.size, height: grid.size)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PilaContactBlob: View {
+    var tone: PilaCardTone = .warm
+    @Environment(\.agyTheme) private var theme
+    var gate = PilaMotionGate()
+
+    var body: some View {
+        let shape = PilaContactBlobGeometry()
+        Canvas { context, _ in
+            var neck = Path()
+            for (index, segment) in shape.neck.enumerated() {
+                if index == 0 { neck.move(to: segment.start.point) }
+                else { neck.addLine(to: segment.start.point) }
+                neck.addCurve(to: segment.end.point, control1: segment.control1.point, control2: segment.control2.point)
+            }
+            neck.closeSubpath()
+            context.fill(neck, with: .color(theme.pila.inkSolid))
+            for (p, r) in [(shape.parent, shape.parentRadius), (shape.child, shape.childRadius)] {
+                context.fill(Path(ellipseIn: pilaCircle(p.x, p.y, 2 * r)), with: .color(theme.pila.inkSolid))
+                context.fill(Path(ellipseIn: pilaCircle(p.x, p.y, shape.pinDiameter)), with: .color(tone.fill(theme.pila)))
+            }
+        }
+        .frame(width: shape.width, height: shape.height)
+        .transition(gate.allows(true) ? .scale(scale: 0.75).animation(.easeOut(duration: 0.24)) : .identity)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PilaHalftonePath: View {
+    let snapshot: LiveTPSSnapshot
+    var bleed = true
+    var candidate: PilaOrbCandidate?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.pilaOrbGrants) private var grants
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let layout = PilaHalftonePathLayout.build(snapshot: snapshot, width: size.width, height: size.height, bleed: bleed)
+            let showOrb = candidate.map { grants.contains($0.id) } ?? false
+            let key = TelemetryArtKey("pila.path", ints: [Int(truncatingIfNeeded: layout.geometryDigest), showOrb ? 1 : 0],
+                                      theme: theme.cacheKey)
+            CachedCGTelemetryArtwork(key: key, width: size.width, height: size.height) { context, _ in
+                draw(layout, in: context, orb: showOrb)
+            }
+            if let candidate, let last = layout.nodes.last {
+                PilaOrb(candidate: candidate, size: .inline).position(last.point)
+            }
+        }
+        .clipped()
+        .accessibilityHidden(true)
+    }
+
+    private func draw(_ layout: PilaHalftonePathLayout, in context: CGContext, orb: Bool) {
+        let p = theme.pila
+        func ink(_ color: Color) -> CGColor { resolveCGColor(color, isDark: theme.isDark) }
+        let background = ink(p.inkWhisper)
+        let sparse = NSColor(p.halftoneSparse).usingColorSpace(.sRGB)!
+        let dense = NSColor(p.halftoneDense).usingColorSpace(.sRGB)!
+        context.setFillColorSpace(agySRGBColorSpace)
+        for dot in layout.dots {
+            let t = dot.density
+            if t < 0.001 {
+                context.setFillColor(background)
+            } else {
+                context.setFillColor(red: sparse.redComponent * (1 - t) + dense.redComponent * t,
+                                     green: sparse.greenComponent * (1 - t) + dense.greenComponent * t,
+                                     blue: sparse.blueComponent * (1 - t) + dense.blueComponent * t, alpha: 1)
+            }
+            context.fillEllipse(in: pilaCircle(dot.x, dot.y, dot.diameter))
+        }
+        guard let first = layout.nodes.first else { return }
+        context.setLineWidth(2.5)
+        context.setLineJoin(.round)
+        context.setStrokeColor(ink(p.pathWhite))
+        context.move(to: first.point)
+        for node in layout.nodes.dropFirst() { context.addLine(to: node.point) }
+        context.strokePath()
+        for node in layout.nodes.dropLast(orb ? 1 : 0) {
+            context.setFillColor(ink(p.pathWhite))
+            context.fillEllipse(in: pilaCircle(node.x, node.y, 7))
+            context.setFillColor(ink(p.inkSolid))
+            context.fillEllipse(in: pilaCircle(node.x, node.y, 2.5))
+        }
+    }
+}
+
+// MARK: - S5 · Daily inspection
+
+struct PilaBarcode: View {
+    let layout: PilaBarcodeLayout
+    var candidate: PilaOrbCandidate?
+    var showsAverage = false
+    var activeKeys: Set<String> = []
+    var selectedDayKey: String?
+    var onInspect: ((PilaBarcodeLayout.Slot?) -> Void)?
+    var onSelect: ((PilaBarcodeLayout.Slot) -> Void)?
+    var readout: ((PilaBarcodeLayout.Slot) -> String)?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @FocusState private var focused: Bool
+    @State private var inspection: String?
+
+    /// Measure the same string and face used by the SwiftUI axis. Also covers
+    /// first and last slots inserted by a sparse calendar projection.
+    static func labelWidths(for inputs: [PilaCalendarBarInput], language: AppLanguage) -> [String: Double] {
+        let font = PilaType.label.nsFont(language: language)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .kern: PilaType.label.tracking]
+        var widths = [String: Double]()
+        for input in inputs {
+            widths[input.dayKey] = ceil((String(input.dayOfMonth) as NSString).size(withAttributes: attrs).width)
+        }
+        return widths
+    }
+
+    private var current: PilaBarcodeLayout.Slot? {
+        for key in [inspection, selectedDayKey].compactMap({ $0 }) {
+            if let slot = layout.slot(dayKey: key), slot.state != .future { return slot }
+        }
+        return layout.todaySlot ?? layout.peakSlot ?? layout.slots.first { $0.state != .future }
+    }
+
+    private func inspect(_ slot: PilaBarcodeLayout.Slot?) {
+        guard inspection != slot?.dayKey else { return }
+        inspection = slot?.dayKey
+        onInspect?(slot)
+    }
+
+    private func step(_ direction: Int) {
+        guard let current else { return }
+        var index = current.index + direction
+        while layout.slots.indices.contains(index) {
+            let slot = layout.slots[index]
+            if slot.state != .future { inspect(slot); return }
+            index += direction
+        }
+    }
+
+    private var accessibilityText: String {
+        guard let current else { return loc("noData") }
+        if let readout { return readout(current) }
+        let value = current.state == .missing ? loc("pilaMissing") : String(current.value)
+        let cliff = current.cliffY == nil ? "" : " · " + loc("pilaCliff")
+        return current.dayKey + " · " + value + cliff
+    }
+
+    var body: some View {
+        if isStatic {
+            artwork.accessibilityHidden(true)
+        } else {
+            Button {
+                if let current { onSelect?(current) }
+            } label: { artwork }
+                .buttonStyle(.plain)
+                .focused($focused)
+                .overlay {
+                    // Pointer selection uses a cell, keyboard activation uses the current day.
+                    Color.clear.contentShape(Rectangle()).onTapGesture { point in
+                        guard let slot = layout.hitTest(x: point.x) else { return }
+                        focused = true
+                        onSelect?(slot)
+                    }
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(point): inspect(layout.hitTest(x: point.x))
+                    case .ended: inspect(nil)
+                    }
+                }
+                .onMoveCommand { direction in
+                    if direction == .left { step(-1) }
+                    if direction == .right { step(1) }
+                }
+                .onExitCommand { focused = false; inspect(nil) }
+                .accessibilityAction { if let current { onSelect?(current) } }
+                .onDisappear { inspect(nil) }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: accessibilityText))
+                .accessibilityAdjustableAction { step($0 == .increment ? 1 : -1) }
+        }
+    }
+
+    private var highlight: PilaBarcodeLayout.Slot? {
+        guard let day = inspection ?? selectedDayKey, let slot = layout.slot(dayKey: day),
+              slot.state != .future else { return nil }
+        return slot
+    }
+
+    private var artwork: some View {
+        let band = layout.plotHeight + layout.markerBandHeight
+        let key = TelemetryArtKey("pila.barcode", ints: [Int(truncatingIfNeeded: layout.geometryDigest),
+            Int(truncatingIfNeeded: layout.focusDigest), layout.hasFocusedOverlay ? 1 : 0, showsAverage ? 1 : 0],
+            strings: activeKeys.sorted(), theme: theme.cacheKey)
+        return ZStack(alignment: .topLeading) {
+            CachedCGTelemetryArtwork(key: key, width: layout.availableWidth, height: band) { context, _ in
+                if showsAverage {
+                    context.setFillColor(resolveCGColor(theme.pila.inkWhisper, isDark: theme.isDark))
+                    for y in layout.averageYs {
+                        for x in stride(from: 0.5, to: layout.activeSpanMaxX, by: 3) {
+                            context.fillEllipse(in: pilaCircle(x, y, 0.9))
+                        }
+                    }
+                }
+                for slot in layout.slots {
+                    context.setAlpha(activeKeys.isEmpty || activeKeys.contains(slot.dayKey) ? 1 : 0.35)
+                    draw(slot, context: context)
+                }
+            }
+            .opacity(highlight == nil ? 1 : 0.35)
+            if let slot = highlight {
+                Canvas { context, _ in
+                    context.withCGContext { draw(slot, context: $0) }
+                }
+                .frame(width: layout.availableWidth, height: band)
+            }
+            ForEach(layout.labels, id: \.index) { label in
+                PilaType.label.text(String(layout.slots[label.index].dayOfMonth), language: loc.language)
+                    .foregroundStyle(theme.pila.inkMuted).fixedSize().position(x: label.centerX, y: band + 8.5)
+            }
+            if let candidate, let peak = layout.peakSlot {
+                PilaOrb(candidate: candidate, size: .inline).position(x: peak.centerX, y: peak.topY)
+            }
+        }
+        .frame(width: layout.availableWidth, height: band + (layout.labels.isEmpty ? 0 : 17), alignment: .topLeading)
+    }
+
+    private func draw(_ slot: PilaBarcodeLayout.Slot, context: CGContext) {
+        let p = theme.pila
+        func color(_ color: Color) -> CGColor { resolveCGColor(color, isDark: theme.isDark) }
+        func bar(_ y: Double, _ height: Double, inset: Double = 0, outline: Bool = false) {
+            guard height > 0 else { return }
+            let rect = CGRect(x: slot.centerX - slot.width / 2, y: y, width: slot.width, height: height)
+                .insetBy(dx: inset, dy: inset)
+            let r = min(rect.width, rect.height) / 2
+            context.setFillColor(color(p.inkSolid))
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil))
+            context.drawPath(using: outline ? .stroke : .fill)
+        }
+        context.setLineWidth(0.75)
+        context.setStrokeColor(color(p.inkFaint))
+        context.setFillColor(color(p.ink))
+        switch slot.state {
+        case .value:
+            bar(slot.topY, slot.height, outline: layout.hasFocusedOverlay)
+            if layout.hasFocusedOverlay { bar(slot.focusedTopY, slot.focusedHeight, inset: 0.75) }
+        case .zero: context.fillEllipse(in: pilaCircle(slot.centerX, layout.axisY, 2))
+        case .missing: context.strokeEllipse(in: pilaCircle(slot.centerX, layout.axisY, 3))
+        case .future:
+            context.setFillColor(color(p.inkWhisper))
+            context.fillEllipse(in: pilaCircle(slot.centerX, layout.axisY, 1.2))
+        }
+        if let y = slot.todayY {
+            context.setFillColor(color(p.ink))
+            context.fillEllipse(in: pilaCircle(slot.centerX, y, 3))
+        }
+        if let y = slot.cliffY { context.strokeEllipse(in: pilaCircle(slot.centerX, y, 4)) }
+    }
+}
+
+// MARK: - S6–S9
+
+struct PilaHatchTrack: View {
+    var fraction: Double?
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        Canvas { context, size in
+            let layout = PilaHatchTrackLayout.build(width: size.width, fraction: fraction)
+            var strokes = Path()
+            for line in layout.lines {
+                strokes.move(to: line.start.point)
+                strokes.addLine(to: line.end.point)
+            }
+            context.stroke(strokes, with: .color(theme.pila.inkWhisper), lineWidth: 0.9)
+            if let x = layout.boundaryX {
+                var mask = context
+                mask.clip(to: Path(CGRect(x: 0, y: 0, width: x, height: size.height)))
+                mask.stroke(strokes, with: .color(theme.pila.inkSolid), lineWidth: 0.9)
+                let edge = min(max(x, 0.375), max(0.375, size.width - 0.375))
+                context.fill(Path(CGRect(x: edge - 0.375, y: 0, width: 0.75, height: size.height)),
+                             with: .color(theme.pila.ink))
+            }
+        }
+        .frame(height: 9)
+        .accessibilityHidden(true)
+    }
+}
+
+struct PilaDotNumerals: View {
+    private let text: String
+    private let unit: String?
+    private let dial: PilaDotNumeralLayout?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+
+    init(_ text: String, unit: String? = nil) {
+        self.text = text.replacingOccurrences(of: "-", with: "−")
+        self.unit = unit
+        dial = nil
+    }
+
+    init(layout: PilaDotNumeralLayout) {
+        text = String(layout.value) + (layout.percentDots.isEmpty ? "" : "%")
+        unit = nil
+        dial = layout
+    }
+
+    var body: some View {
+        Group {
+            if let dial {
+                Canvas { context, _ in
+                    for dot in dial.digitDots {
+                        context.fill(Path(ellipseIn: pilaCircle(dot.x, dot.y, dot.diameter)), with: .color(theme.pila.ink))
+                    }
+                    for dot in dial.percentDots {
+                        context.fill(Path(ellipseIn: pilaCircle(dot.x, dot.y, dot.diameter)), with: .color(theme.pila.inkFaint))
+                    }
+                }.frame(width: dial.dialDiameter, height: dial.dialDiameter)
+            } else {
+                let layout = PilaDotStampFont.kpiLayout(for: text)
+                HStack(alignment: .bottom, spacing: 5) {
+                    Canvas { context, _ in
+                        for point in layout.points {
+                            context.fill(Path(ellipseIn: pilaCircle(point.x, point.y, layout.dotDiameter)),
+                                         with: .color(theme.pila.ink))
+                        }
+                    }.frame(width: layout.width, height: layout.height)
+                    if let unit {
+                        PilaType.kpiUnit.text(PilaType.uppercase(unit, language: loc.language), language: loc.language)
+                            .foregroundStyle(theme.pila.ink).fixedSize()
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: text + (unit.map { " " + $0 } ?? "")))
+    }
+}
+
+struct PilaDotRing: View {
+    let layout: PilaDotRingDialLayout
+    var diameter: CGFloat = 128
+    var candidate: PilaOrbCandidate?
+    var showsNumeral = true
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        ZStack {
+            Canvas { context, _ in
+                for dot in layout.dots {
+                    let filled = dot.fillFraction > 0
+                    let d = filled ? 2.6 * sqrt(dot.fillFraction) : 1.6
+                    let rect = pilaCircle(dot.xNorm * diameter, dot.yNorm * diameter, d)
+                    context.fill(Path(ellipseIn: rect), with: .color(filled ? theme.pila.ink : theme.pila.inkWhisper))
+                }
+                if let expected = layout.expectedMarkerPoint {
+                    let rect = pilaCircle(expected.x * diameter, expected.y * diameter, 5.5)
+                    context.stroke(Path(ellipseIn: rect), with: .color(theme.pila.inkMuted), lineWidth: 1)
+                }
+            }
+            if showsNumeral { PilaDotNumerals(layout: layout.numeralLayout(dialDiameter: diameter)) }
+            if let candidate, let index = layout.lastFilledDotIndex {
+                let dot = layout.dots[index]
+                PilaOrb(candidate: candidate, size: .inline).position(x: dot.xNorm * diameter, y: dot.yNorm * diameter)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+    }
+}
+
+struct PilaDotScale: View {
+    let fraction: Double
+    var dotCount = 20
+    var tick: Double?
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        Canvas { context, size in
+            let count = dotCount == 40 ? 40 : 20
+            let amount = min(1, max(0, fraction)) * Double(count)
+            let step = (size.width - 4) / CGFloat(count - 1)
+            for i in 0..<count {
+                let part = min(1, max(0, amount - Double(i)))
+                let d = part > 0 ? (count == 40 ? 2.7 : 3.2) * sqrt(part) : (count == 40 ? 2.5 : 1.6)
+                let circle = pilaCircle(2 + CGFloat(i) * step, size.height / 2, d)
+                context.fill(Path(ellipseIn: circle), with: .color(part > 0 ? theme.pila.ink : theme.pila.inkWhisper))
+            }
+            if let tick, tick.isFinite {
+                let x = 2 + max(0, size.width - 4) * min(1, max(0, tick))
+                context.fill(Path(CGRect(x: x - 0.45, y: 0, width: 0.9, height: size.height)), with: .color(theme.pila.ink))
+            }
+        }
+        .frame(height: 8)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - State cards. Pass the clock sample from the owning business clock.
+
+struct PilaStateCard: View {
+    enum State {
+        case empty, filtered, signedOut, stale, network, cooldown(retryAt: Date?, now: Date), unobserved
+        case legacy(PilaDotGlyphKind)
+
+        var glyph: PilaDotGlyphKind {
+            switch self {
+            case .empty, .filtered: return .directory
+            case .signedOut, .stale: return .flag
+            case .network, .unobserved: return .signal
+            case .cooldown: return .hourglass
+            case .legacy(let glyph): return glyph
+            }
+        }
+    }
+
+    let state: State
+    let title: String
+    let description: String?
+    let actionTitle: String?
+    let action: (() -> Void)?
+    let candidate: PilaOrbCandidate?
+    let faceId: String
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+
+    init(state: State, title: String, description: String? = nil, actionTitle: String? = nil,
+         candidate: PilaOrbCandidate? = nil, faceId: String = "state", action: (() -> Void)? = nil) {
+        self.state = state
+        self.title = title
+        self.description = description
+        self.actionTitle = actionTitle
+        self.candidate = candidate
+        self.faceId = candidate?.faceId ?? faceId
+        self.action = action
+    }
+
+    init(glyph: PilaDotGlyphKind = .directory, title: String, description: String? = nil,
+         onRetry: (() -> Void)? = nil) {
+        self.init(state: .legacy(glyph), title: title, description: description, action: onRetry)
+    }
+
+    private var remainingMinutes: Int? {
+        guard case .cooldown(let retryAt?, let now) = state, retryAt > now else { return nil }
+        return Int(ceil(retryAt.timeIntervalSince(now) / 60))
+    }
+
+    private var linkTitle: String {
+        if let actionTitle { return actionTitle }
+        switch state {
+        case .signedOut: return loc("pilaLoginInfo")
+        case .stale: return loc("pilaRefresh")
+        default: return loc("retry")
+        }
+    }
+
+    private var reason: PilaType {
+        switch state {
+        case .empty, .filtered, .legacy: return .quiet
+        case .unobserved: return .label
+        default: return .value
+        }
+    }
+
+    var body: some View {
+        PilaCard(tone: .cool, faceId: faceId) {
+            HStack(alignment: .top, spacing: 12) {
+                PilaDotGlyph(kind: state.glyph, size: 24)
+                VStack(alignment: .leading, spacing: 6) {
+                    if case .unobserved = state {
+                        PilaType.value.text(loc("pilaAwaitingTurn"), language: loc.language)
+                    } else {
+                        PilaType.title.text(title, language: loc.language)
+                            .lineLimit(2).truncationMode(.middle).help(title)
+                    }
+                    if let description {
+                        reason.text(reason == .label ? PilaType.uppercase(description, language: loc.language) : description,
+                                    language: loc.language)
+                            .foregroundStyle(reason == .label ? theme.pila.inkMuted :
+                                (reason == .quiet ? theme.pila.inkQuiet : theme.pila.ink))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    switch state {
+                    case .network: PilaAlertKey(text: loc("pilaNetworkAlert"))
+                    case .cooldown:
+                        PilaAlertKey(text: remainingMinutes.map { String(format: loc("pilaRateMinutes"), $0) }
+                                     ?? loc("pilaRateLimited"))
+                    default: EmptyView()
+                    }
+                    if let action, remainingMinutes == nil {
+                        PilaLink(title: linkTitle, action: action)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let candidate {
+                    switch state {
+                    case .network, .cooldown: PilaOrb(candidate: candidate)
+                    default: EmptyView()
+                    }
+                }
+            }
+            .foregroundStyle(theme.pila.ink)
+        }
+    }
+}
+
+struct PilaSkeletonCard: View {
+    var title: String?
+    var labels: [String] = []
+    var faceId = "loading"
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+
+    var body: some View {
+        PilaCard(tone: .cool, faceId: faceId) {
+            VStack(alignment: .leading, spacing: 12) {
+                PilaType.label.text(loc("pilaLoadingLabel"), language: loc.language)
+                    .foregroundStyle(theme.pila.inkMuted)
+                    .accessibilityLabel(Text(verbatim: title ?? loc("pilaLoading")))
+                VStack(spacing: 0) {
+                    ForEach(0..<(labels.isEmpty ? 3 : labels.count), id: \.self) { i in
+                        HStack(spacing: 0) {
+                            if !labels.isEmpty {
+                                PilaType.label.text(PilaType.uppercase(labels[i], language: loc.language), language: loc.language)
+                                    .foregroundStyle(theme.pila.inkMuted).frame(width: 104, alignment: .leading)
+                            }
+                            PilaHatchTrack()
+                        }.frame(height: 17)
+                    }
+                }
+            }
+        }
+    }
 }

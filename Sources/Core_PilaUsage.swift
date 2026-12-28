@@ -30,51 +30,6 @@ public struct PilaBarcodeBar: Hashable, Sendable {
     public let isMissing, isFuture, isToday, isPeak: Bool
 }
 
-public enum PilaBarcodeLayout {
-    public static func build(slots: [PilaCalendarBarInput], availableWidth: Double) -> [PilaBarcodeBar] {
-        guard availableWidth.isFinite, availableWidth > 0 else { return [] }
-        let days = orderedSlots(slots, fillInternalDayGaps: true)
-        let peak = days.map(\.measured).max() ?? 0
-        let count = Double(days.count)
-        guard count > 0, availableWidth / count * 0.25 > 0 else { return [] }
-        return days.enumerated().map { index, day in
-            let lo = availableWidth * (Double(index) / count)
-            let hi = availableWidth * (Double(index + 1) / count)
-            let value = peak > 0 ? day.measured / peak : 0
-            // Scale the entire width range together so wide year slots retain their rhythm.
-            let peakWidth = min(14, availableWidth / count * 0.84)
-            let width = peakWidth * ((0.26 + 0.58 * sqrt(value)) / 0.84)
-            let alpha = day.isFuture ? 0.14 : day.isMissing ? 0.24 : 0.46 + 0.54 * value
-            return PilaBarcodeBar(dayKey: day.dayKey, dayOfMonth: day.dayOfMonth,
-                                  x: lo + (hi - lo - width) / 2, width: width, hitMinX: lo, hitMaxX: hi,
-                                  normalizedValue: value, alpha: alpha, isMissing: day.isMissing,
-                                  isFuture: day.isFuture, isToday: day.isToday, isPeak: peak > 0 && day.measured == peak)
-        }
-    }
-
-    fileprivate static func orderedSlots(_ slots: [PilaCalendarBarInput], fillInternalDayGaps: Bool) -> [PilaCalendarBarInput] {
-        var days = slots.sorted { $0.dayOfMonth < $1.dayOfMonth }
-        // Complete internal gaps for sparse inputs. Preserve explicit shorter periods.
-        if fillInternalDayGaps, let first = days.first, let last = days.last, first.dayOfMonth >= 1, last.dayOfMonth <= 31,
-           last.dayOfMonth - first.dayOfMonth + 1 > days.count,
-           let date = AppDate.parseDayKeyComponents(first.dayKey, minYear: 1, maxYear: 9999),
-           days.allSatisfy({ $0.dayKey.prefix(7) == first.dayKey.prefix(7) }) {
-            let supplied = Dictionary(days.map { ($0.dayOfMonth, $0) }, uniquingKeysWith: { a, _ in a })
-            days = (first.dayOfMonth...last.dayOfMonth).map { day in
-                supplied[day] ?? .init(dayKey: AppDate.formatDayKey(year: date.year, month: date.month, day: day),
-                                       dayOfMonth: day, value: 0, isMissing: true)
-            }
-        }
-        return days
-    }
-
-    public static func hitTest(x: Double, bars: [PilaBarcodeBar]) -> PilaBarcodeBar? {
-        guard x.isFinite else { return nil }
-        if let last = bars.last, x == last.hitMaxX { return last }
-        return bars.first { $0.hitMinX <= x && x < $0.hitMaxX }
-    }
-}
-
 // MARK: - Daily readouts and snapshot transitions
 
 /// PilaDailySeries.days already indexes the original records, including their

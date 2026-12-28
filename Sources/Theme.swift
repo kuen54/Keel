@@ -40,75 +40,93 @@ enum BoreholeLithology: Int, Equatable, Hashable, CaseIterable {
 }
 
 struct PilaSurfaceTokens: Equatable {
-    let isDark: Bool
-    private let isNotch: Bool
-    // Surfaces
-    let canvas, cardWarm, cardCool, cardElevated: Color
-    // 4-tier inks + decorative
-    let inkPrimary, inkSecondary, readableMetaInk, decorativeInk: Color
-    // Lines & dots
-    let hairlineWarm, hairlineCool, perforationWarm, perforationCool: Color
-    // Micrographics
-    let halftoneDense, halftoneSparse, pathStroke, barcodeFill: Color
-    // Soft LED glow cores (for PilaGlowDot radial gradients only)
-    let glowBlue, glowIndigo, glowMint, glowCoral, glowRose: Color
-    // Readable signal text (>= 4.5:1 against both cardWarm & cardCool)
-    let signalTextBlue, signalTextMint, signalTextAmber, signalTextRed: Color
-    // High-contrast alert pills (Notch & Live badges, >= 4.5:1 guaranteed)
-    let errorPillBg, errorPillFg: Color
-    let waitingPillBg, waitingPillFg: Color
-    let donePillBg, donePillFg: Color
+    let isDark, isNotch, isIncreasedContrast: Bool
+    let canvas, paperWarm, paperCool: Color
+    let ink, inkQuiet, inkSolid, inkMuted, inkFaint, inkWhisper: Color
+    let hairline, halftoneDense, halftoneSparse, pathWhite, hoverWash: Color
+    let orbBlue, orbIndigo, orbMint, orbCoral, orbRose: Color
 
     static let paper = Self(isDark: false, isNotch: false)
     static let matte = Self(isDark: true, isNotch: false)
     static let notch = Self(isDark: true, isNotch: true)
 
-    init(isDark: Bool, isNotch: Bool) {
+    init(isDark: Bool, isNotch: Bool, isIncreasedContrast: Bool = false) {
         let dark = isDark || isNotch
         self.isDark = dark
         self.isNotch = isNotch
-        func color(_ light: UInt32, _ matte: UInt32) -> Color {
-            Color(rgb: dark ? matte : light)
+        self.isIncreasedContrast = isIncreasedContrast
+
+        // G8 columns are light, dark and (where different) notch.
+        func color(_ light: UInt32, _ matte: UInt32, _ notch: UInt32? = nil) -> Color {
+            Color(rgb: isNotch ? notch ?? matte : dark ? matte : light)
         }
+        canvas = color(0xFDFDFD, 0x090A0C, 0x000000)
+        paperWarm = color(0xEEECE8, 0x1A1917, 0x161514)
+        paperCool = color(0xE9ECEF, 0x17191D, 0x131518)
+        pathWhite = color(0xFFFFFF, 0xE9ECF2)
+        orbCoral = color(0xFB8574, 0xFF8373)
+        orbRose = color(0xFA8198, 0xFF6E88)
+        orbBlue = color(0x719EF6, 0x6FA3FF)
+        orbIndigo = color(0x8689EB, 0x8C8FF7)
+        orbMint = color(0x5BD0B5, 0x4EDBB9)
 
-        canvas = isNotch ? Color(rgb: 0x000000) : color(0xFDFDFD, 0x090A0C)
-        cardWarm = color(0xEEECE8, 0x181715)
-        cardCool = color(0xE9ECEF, 0x16181C)
-        cardElevated = color(0xF6F5F2, 0x363941)
-        inkPrimary = color(0x3A3B3E, 0xE4E5E7)
-        inkSecondary = color(0x4E5054, 0xB2B5BC)
-        readableMetaInk = color(0x5C5F65, 0xA2A7B2)
-        decorativeInk = color(0x9A9DA0, 0x696D75)
-        hairlineWarm = dark ? .white.opacity(0.10) : Color(rgb: 0xCAC9C4)
-        hairlineCool = dark ? .white.opacity(0.10) : Color(rgb: 0xC6C9CC)
-        perforationWarm = dark ? .white.opacity(0.18) : Color(rgb: 0xB8B7B2)
-        perforationCool = dark ? .white.opacity(0.18) : Color(rgb: 0xB5B9BE)
-        halftoneDense = color(0xA6ACB4, 0x8E97A8)
-        halftoneSparse = color(0xC5CAD1, 0x3C424E)
-        pathStroke = color(0xFFFFFF, 0xE8ECF4)
-        barcodeFill = color(0x464542, 0xC9CACD)
-
-        glowBlue = color(0x71A0F5, 0x6FA3FF)
-        glowIndigo = color(0x8689EB, 0x8C8FF7)
-        glowMint = color(0x5BD0B5, 0x4EDBB9)
-        glowCoral = color(0xFB8476, 0xFF8373)
-        glowRose = color(0xFA8198, 0xFF6E88)
-        signalTextBlue = color(0x1E54C8, 0x8AB4FF)
-        signalTextMint = color(0x0F6F58, 0x5FE3C1)
-        signalTextAmber = color(0x9A4D00, 0xFFB85C)
-        signalTextRed = color(0xB5233E, 0xFF8A9D)
-        errorPillBg = Color(rgb: 0xC22D48)
-        errorPillFg = Color(rgb: 0xFFFFFF)
-        waitingPillBg = Color(rgb: 0xF5A623)
-        waitingPillFg = Color(rgb: 0x181715)
-        donePillBg = Color(rgb: 0x28B894)
-        donePillFg = Color(rgb: 0x141517)
+        if isIncreasedContrast {
+            ink = color(0x2A2928, 0xF4F2EE)
+            inkQuiet = color(0x4A4845, 0xC2C0BB)
+            inkSolid = color(0x3E3D3B, 0xE6E4DF)
+            inkMuted = color(0x63615D, 0xA6A49F)
+            inkFaint = color(0x7E7C78, 0x7A7873)
+            inkWhisper = color(0xAFADA8, 0x4E4C47, 0x4A4843)
+            hairline = color(0xB5B3AE, 0x4A4843, 0x45433F)
+            halftoneDense = color(0x7E848A, 0x8A919C)
+            halftoneSparse = color(0xAAB0B6, 0x474D58, 0x434954)
+            hoverWash = ink.opacity(dark ? 0.09 : 0.07)
+        } else {
+            ink = color(0x3E3D3B, 0xE6E4DF)
+            inkQuiet = color(0x6A6864, 0x9A9893)
+            inkSolid = color(0x52504C, 0xC9C7C2)
+            inkMuted = color(0x8A8884, 0x75736E, 0x8A8884)
+            inkFaint = color(0xAEACA8, 0x57554F, 0x55534E)
+            inkWhisper = color(0xCFCCC9, 0x36352F, 0x2E2D2A)
+            hairline = color(0xDAD8D4, 0x2C2B28, 0x262523)
+            halftoneDense = color(0x9EA4A8, 0x6D7480)
+            halftoneSparse = color(0xC9CED4, 0x353A44, 0x2C3039)
+            hoverWash = ink.opacity(dark ? 0.06 : 0.04)
+        }
     }
 }
 
-// MARK: - Pila optical inks and mechanical surfaces
-
+// pila-v36-legacy — transitional aliases for views awaiting migration.
 extension PilaSurfaceTokens {
+    var cardWarm: Color { paperWarm }
+    var cardCool: Color { paperCool }
+    var cardElevated: Color { Color(rgb: isDark ? 0x363941 : 0xF6F5F2) }
+    var inkPrimary: Color { ink }
+    var inkSecondary: Color { inkSolid }
+    var readableMetaInk: Color { inkQuiet }
+    var decorativeInk: Color { inkMuted }
+    var hairlineWarm: Color { hairline }
+    var hairlineCool: Color { hairline }
+    var perforationWarm: Color { inkWhisper }
+    var perforationCool: Color { inkWhisper }
+    var pathStroke: Color { pathWhite }
+    var barcodeFill: Color { inkSolid }
+    var glowBlue: Color { orbBlue }
+    var glowIndigo: Color { orbIndigo }
+    var glowMint: Color { orbMint }
+    var glowCoral: Color { orbCoral }
+    var glowRose: Color { orbRose }
+    var signalTextBlue: Color { Color(rgb: isDark ? 0x8AB4FF : 0x1E54C8) }
+    var signalTextMint: Color { Color(rgb: isDark ? 0x5FE3C1 : 0x0F6F58) }
+    var signalTextAmber: Color { Color(rgb: isDark ? 0xFFB85C : 0x9A4D00) }
+    var signalTextRed: Color { Color(rgb: isDark ? 0xFF8A9D : 0xB5233E) }
+    var errorPillBg: Color { Color(rgb: 0xC22D48) }
+    var errorPillFg: Color { Color(rgb: 0xFFFFFF) }
+    var waitingPillBg: Color { Color(rgb: 0xF5A623) }
+    var waitingPillFg: Color { Color(rgb: 0x181715) }
+    var donePillBg: Color { Color(rgb: 0x28B894) }
+    var donePillFg: Color { Color(rgb: 0x141517) }
+
     private var indigoRGB: UInt32 { isDark ? 0x8A8EF5 : 0x4549A3 }
     private var cobaltRGB: UInt32 { isDark ? 0x5E92FF : 0x285CE4 }
     private var fogRGB: UInt32 { isDark ? 0x2B303A : 0xD5D9DF }
@@ -204,6 +222,7 @@ struct AGYTheme: Equatable {
         let visualMode: TelemetryVisualMode
         let isDark: Bool
         let isNotch: Bool
+        let isIncreasedContrast: Bool
         let singleSourcePrimary: ExternalModelBucket?
     }
 
@@ -218,6 +237,7 @@ struct AGYTheme: Equatable {
     let preset: TelemetryThemePreset
     let isDark: Bool
     let isNotch: Bool
+    let isIncreasedContrast: Bool
     private var singleSourcePrimary: ExternalModelBucket? = nil
 
     let visualMode: TelemetryVisualMode
@@ -228,7 +248,8 @@ struct AGYTheme: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.cacheKey == rhs.cacheKey }
 
     var cacheKey: CacheKey {
-        CacheKey(preset: preset, visualMode: visualMode, isDark: isDark, isNotch: isNotch, singleSourcePrimary: singleSourcePrimary)
+        CacheKey(preset: preset, visualMode: visualMode, isDark: isDark, isNotch: isNotch,
+                 isIncreasedContrast: isIncreasedContrast, singleSourcePrimary: singleSourcePrimary)
     }
 
     /// Scope the entire chart tree (including cached artwork and hover layers)
@@ -302,7 +323,7 @@ struct AGYTheme: Equatable {
     }
 
     init(preset: TelemetryThemePreset = .monolith, visualMode: TelemetryVisualMode = .instrument,
-         colorScheme: ColorScheme, isNotch: Bool = false) {
+         colorScheme: ColorScheme, isNotch: Bool = false, isIncreasedContrast: Bool? = nil) {
         let presentation = EffectiveVisualPresentation(visualMode: visualMode, persistedPreset: preset,
                                                        isDark: colorScheme == .dark, isNotch: isNotch)
         let dark = presentation.isDark
@@ -311,29 +332,31 @@ struct AGYTheme: Equatable {
         self.preset = presentation.effectivePreset
         self.isDark = dark
         self.isNotch = isNotch
-        let pila: PilaSurfaceTokens = isNotch ? .notch : dark ? .matte : .paper
+        let contrast = isIncreasedContrast ?? (visualMode == .pila && NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        self.isIncreasedContrast = contrast
+        let pila = PilaSurfaceTokens(isDark: dark, isNotch: isNotch, isIncreasedContrast: contrast)
         self.pila = pila
         if visualMode == .pila {
             canvas = pila.canvas
-            surface = pila.cardWarm
-            surfaceRaised = pila.cardElevated
-            hairline = pila.hairlineWarm
-            hairlineStrong = pila.inkSecondary.opacity(dark ? 0.35 : 0.28)
-            reticle = pila.perforationWarm
-            inkPrimary = pila.inkPrimary
-            inkSecondary = pila.inkSecondary
-            inkMuted = pila.readableMetaInk
-            accent = pila.signalTextBlue
-            accentSecondary = pila.inkSecondary
-            accentSoft = pila.glowIndigo.opacity(dark ? 0.18 : 0.12)
+            surface = pila.paperWarm
+            surfaceRaised = pila.paperCool
+            hairline = pila.hairline
+            hairlineStrong = pila.inkFaint
+            reticle = pila.inkWhisper
+            inkPrimary = pila.ink
+            inkSecondary = pila.inkQuiet
+            inkMuted = pila.inkMuted
+            accent = pila.ink
+            accentSecondary = pila.inkQuiet
+            accentSoft = pila.hoverWash
             isMultiColorSpectrum = false
-            accentTertiary = pila.inkSecondary
-            accentQuaternary = pila.inkPrimary
-            invertedBg = pila.inkPrimary
+            accentTertiary = pila.inkSolid
+            accentQuaternary = pila.ink
+            invertedBg = pila.ink
             invertedInk = pila.canvas
-            signalRed = pila.signalTextRed
-            signalAmber = pila.signalTextAmber
-            signalGreen = pila.signalTextMint
+            signalRed = pila.ink
+            signalAmber = pila.ink
+            signalGreen = pila.ink
             return
         }
         let p = Self.palette(for: presentation.effectivePreset, dark: dark)
@@ -364,11 +387,7 @@ struct AGYTheme: Equatable {
 
     func alertPillStyle(for kind: AlertPillKind) -> AlertPillStyle {
         if visualMode == .pila {
-            switch kind {
-            case .error: return AlertPillStyle(bg: pila.errorPillBg, fg: pila.errorPillFg)
-            case .waiting: return AlertPillStyle(bg: pila.waitingPillBg, fg: pila.waitingPillFg)
-            case .done: return AlertPillStyle(bg: pila.donePillBg, fg: pila.donePillFg)
-            }
+            return AlertPillStyle(bg: pila.paperWarm, fg: pila.ink)
         }
         // Among the studio signals only Google's light red and green have higher contrast with white.
         switch kind {
@@ -607,7 +626,7 @@ struct AGYTheme: Equatable {
     func heatmapColor(level: Int) -> Color {
         guard (1...4).contains(level) else { return hairline.opacity(isDark ? 0.90 : 0.85) }
         if visualMode == .pila {
-            return [pila.halftoneSparse, pila.halftoneDense, pila.inkSecondary, pila.inkPrimary][level - 1]
+            return [pila.halftoneSparse, pila.halftoneDense, pila.inkSolid, pila.ink][level - 1]
         }
         let ramp: [UInt32]
         switch (preset, isDark) {

@@ -9,6 +9,29 @@ import SwiftUI
 import AppKit
 import Combine
 
+// The static PLAN and polar TIME views read Date() internally. Scope their
+// clock to the P0-A captures (2026-12-28 21:00:40–41 CST), including the
+// 24 ms between quota sampling and display. Subsecond precision matters:
+// one provider records whole-second ISO timestamps, the others retain ms.
+// This file is built only into the gallery, never the app or KeelCore.
+private enum GalleryClock {
+    @TaskLocal static var instant: Date?
+    static let classic = Date(timeIntervalSince1970: 1_798_462_840.927)
+    static let instrument = Date(timeIntervalSince1970: 1_798_462_841.329)
+    static var sample: Date { instant?.addingTimeInterval(-0.024) ?? .now }
+
+    // timeAgo uses Foundation.timeIntervalSinceNow, which always reads the
+    // system clock. Preserve sample age when formatting the gallery footer.
+    static func wallRelative(_ date: Date) -> Date {
+        guard let instant else { return date }
+        return .now.addingTimeInterval(date.timeIntervalSince(instant))
+    }
+}
+
+public extension Date {
+    init() { self = GalleryClock.instant ?? .now }
+}
+
 // ── synthetic data builders ──
 func m(_ id: String, _ name: String, _ cost: Double, _ msgs: Int,
        _ i: Int, _ o: Int, _ cr: Int, _ cw: Int = 0) -> ModelUsage {
@@ -536,7 +559,7 @@ func makeStore(
         today: today, week: week, month: month, dailyBreakdown: merged.daily, time: activity.time
     ))
     s.yearLoadPhase = .loaded(activity.year)
-    let nowTs = Date()
+    let nowTs = GalleryClock.sample
     let quotas = externalQuotas(nowTs)
     s.setPreviewMultiSource(
         state: DataSourceSelectionState(enabledSources: demoSources, activeSources: usageSources),
@@ -768,7 +791,7 @@ struct DemoPopover: View {
                 }
                 let statusLabel: String? = {
                     if store.selectedTab == .subscription {
-                        return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
+                        return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo(GalleryClock.wallRelative($0), loc)).uppercased() }
                     }
                     return String(format: loc("updated"), loc("justNow")).uppercased()
                 }()
@@ -1042,10 +1065,10 @@ struct PilaRenderHarness {
         let size: CGSize
         if notch {
             let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail, staticFocus: focus, selectedDay: day).expandedPanel
-            size = render(name, panel, to: dir, maxHeightBudget: budget)
+            size = renderPilaPanel(name, panel, to: dir, palette: notch ? "notch" : (dark ? "dark" : "light"), budget: budget)
         } else {
             let panel = DemoPopover(store: store, loc: loc, dark: dark, expandedDetail: detail, staticFocus: focus, selectedDay: day)
-            size = render(name, panel, to: dir, maxHeightBudget: budget)
+            size = renderPilaPanel(name, panel, to: dir, palette: notch ? "notch" : (dark ? "dark" : "light"), budget: budget)
         }
         if store.selectedTab == .session && store.sessionStore.deckMode == .live {
             validateLive(name: name, suffix: suffix, store: store, detail: detail)
@@ -1089,6 +1112,19 @@ struct RenderApp {
         app.setActivationPolicy(.accessory)
         let loc = Localizer(language: .en)
         let args = Array(CommandLine.arguments.dropFirst())
+        let fonts = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/Fonts", isDirectory: true)
+        guard PilaType.register(fontsDirectory: fonts), PilaType.isGeistAvailable else {
+            fputs("Geist PostScript names unresolved in Resources/Fonts. Run from the Keel repository root.\n", stderr)
+            exit(1)
+        }
+        PilaType.assertFontsResolved()
+        do {
+            if try PilaAuditCLI.run(args) { return }
+        } catch {
+            fputs("Pila: \(error)\n", stderr)
+            exit(1)
+        }
 
         if let mode = args.first, ["--pila", "--dark-pila", "--notch-pila"].contains(mode) {
             guard args.count == 2, !args[1].isEmpty, !args[1].hasPrefix("--") else {
@@ -1141,7 +1177,9 @@ struct RenderApp {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             render("classic-cost", DemoPopover(store: makeStore(tab: .cost, visualMode: .classic), loc: loc), to: dir)
             render("classic-tokens", DemoPopover(store: makeStore(tab: .tokens, visualMode: .classic), loc: loc), to: dir)
-            render("classic-plan", DemoPopover(store: makeStore(tab: .subscription, visualMode: .classic), loc: loc), to: dir)
+            GalleryClock.$instant.withValue(GalleryClock.classic) {
+                render("classic-plan", DemoPopover(store: makeStore(tab: .subscription, visualMode: .classic), loc: loc), to: dir)
+            }
             render("classic-time-week", DemoPopover(store: makeStore(tab: .time, range: .week, visualMode: .classic), loc: loc), to: dir)
             render("classic-time-year", DemoPopover(store: makeStore(tab: .time, range: .year, visualMode: .classic), loc: loc), to: dir)
             render("classic-session", DemoPopover(store: makeStore(tab: .session, visualMode: .classic), loc: loc), to: dir)
@@ -1153,8 +1191,10 @@ struct RenderApp {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
             render("dark-cost-blueprint", DemoPopover(store: makeStore(tab: .cost, preset: .blueprint), loc: loc, dark: true), to: dir)
             render("dark-tokens-risograph", DemoPopover(store: makeStore(tab: .tokens, preset: .risograph), loc: loc, dark: true), to: dir)
-            render("dark-plan-amber", DemoPopover(store: makeStore(tab: .subscription, preset: .amber), loc: loc, dark: true), to: dir)
-            render("dark-time-week-racing", DemoPopover(store: makeStore(tab: .time, range: .week, preset: .racing), loc: loc, dark: true), to: dir)
+            GalleryClock.$instant.withValue(GalleryClock.instrument) {
+                render("dark-plan-amber", DemoPopover(store: makeStore(tab: .subscription, preset: .amber), loc: loc, dark: true), to: dir)
+                render("dark-time-week-racing", DemoPopover(store: makeStore(tab: .time, range: .week, preset: .racing), loc: loc, dark: true), to: dir)
+            }
             render("dark-time-year-volt", DemoPopover(store: makeStore(tab: .time, range: .year, preset: .volt), loc: loc, dark: true), to: dir)
             render("dark-session-monolith", DemoPopover(store: makeStore(tab: .session, preset: .monolith), loc: loc, dark: true), to: dir)
             return
@@ -1497,5 +1537,701 @@ struct RenderApp {
         render("time-year", DemoPopover(store: makeStore(tab: .time, range: .year), loc: loc), to: dir)
         render("session", DemoPopover(store: makeStore(tab: .session), loc: loc), to: dir)
         render("notch", DemoNotch(store: makeStore(tab: .cost, notch: true), loc: loc), to: dir)
+    }
+}
+
+// MARK: - Pila IV-1. Metadata uses top-left points; only the rasterizer converts to pixels.
+
+private struct PilaMetadata: Codable {
+    let palette: String
+    let scale: Double
+    var faces: [PilaFaceRegistry.Record]
+    var orbs: [PilaOrbRegistry.Record]
+
+    static func read(_ png: URL) throws -> Self {
+        let data = try Data(contentsOf: png.appendingPathExtension("pila-meta.json"))
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+private func writePilaJSON(_ value: some Encodable, to url: URL) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    try encoder.encode(value).write(to: url, options: .atomic)
+}
+
+/// ImageRenderer doesn't run a window event loop. Read preferences synchronously
+/// during layout, then freeze the candidate allocation for the actual capture.
+@MainActor
+@discardableResult
+private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, palette: String,
+                             budget: Double? = nil, scale: CGFloat = 2) -> CGSize {
+    var candidates = [PilaOrbCandidate]()
+    var meta = PilaMetadata(palette: palette, scale: scale, faces: [], orbs: [])
+    let panel = view.environment(\.telemetryStaticRender, true).environment(\.displayScale, scale)
+    let probe = ImageRenderer(content: panel.overlayPreferenceValue(PilaOrbCandidatesKey.self) { values in
+        let _ = candidates = values
+        Color.clear
+    })
+    probe.scale = scale
+    precondition(probe.cgImage != nil)
+    let grants = PilaOrbBudget.grants(for: candidates)
+    let capture = panel.environment(\.pilaOrbGrants, grants)
+        .overlayPreferenceValue(PilaFaceRegistry.self) { faces in
+            let _ = meta.faces = faces
+            Color.clear
+        }
+        .overlayPreferenceValue(PilaOrbRegistry.self) { orbs in
+            let _ = meta.orbs = orbs
+            Color.clear
+        }
+    let size = render(name, capture, to: dir, scale: scale, maxHeightBudget: budget)
+    let out = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
+    do { try writePilaJSON(meta, to: out) }
+    catch { fatalError("Cannot save \(out.path): \(error)") }
+    return size
+}
+
+private struct PilaAuditError: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+
+private func pilaImage(_ url: URL) throws -> CGImage {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw PilaAuditError("Unreadable image \(url.path)")
+    }
+    return image
+}
+
+private struct PilaPixels {
+    let width, height: Int
+    let rgba: [UInt8]
+
+    init(_ image: CGImage) throws {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0, w <= 16384, h <= 16384, w * h <= 40_000_000 else {
+            throw PilaAuditError("Unsupported image dimensions \(w) × \(h)")
+        }
+        width = w
+        height = h
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            guard let ctx = CGContext(data: buffer.baseAddress, width: w, height: h,
+                                      bitsPerComponent: 8, bytesPerRow: w * 4, space: agySRGBColorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue |
+                                        CGBitmapInfo.byteOrder32Big.rawValue) else {
+                throw PilaAuditError("Cannot allocate sRGB context")
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        rgba = bytes
+    }
+
+    func coloredPixels(outside orbs: [CGRect], margin: Double) -> Int {
+        var count = 0
+        for index in 0..<(width * height) {
+            let i = index * 4
+            let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+            let high = max(r, g, b)
+            // HSV V > .40 and S > .25, without division or rounding.
+            guard high > 102, (high - min(r, g, b)) * 4 > high else { continue }
+            let x = Double(index % width) + 0.5, y = Double(index / width) + 0.5
+            if !orbs.contains(where: { hypot(x - $0.midX, y - $0.midY) <= $0.width / 2 + margin }) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Squared Euclidean distance transform. The binary horizontal pass
+    /// takes the nearer seed on either side. Vertically, each row contributes
+    /// a parabola. Retain the lower envelope and its intersection positions.
+    func whitespace(in rect: CGRect, paper: Int, threshold: Int, distance: Double) -> Double {
+        let w = Int(rect.width), h = Int(rect.height)
+        let r = paper >> 16, g = (paper >> 8) & 255, b = paper & 255
+        let far = w + h + Int(distance) + 1
+        var squared = [Int](repeating: far * far, count: w * h)
+        for y in 0..<h {
+            let offset = (Int(rect.minY) + y) * width + Int(rect.minX)
+            let row = y * w
+            var d = far
+            for x in 0..<w {
+                let i = (offset + x) * 4
+                let diff = max(abs(Int(rgba[i]) - r), abs(Int(rgba[i + 1]) - g), abs(Int(rgba[i + 2]) - b))
+                d = diff > threshold ? 0 : min(far, d + 1)
+                squared[row + x] = d * d
+            }
+            d = far
+            for x in (0..<w).reversed() {
+                d = squared[row + x] == 0 ? 0 : min(far, d + 1)
+                squared[row + x] = min(squared[row + x], d * d)
+            }
+        }
+        var seeds = [Int](repeating: 0, count: h)
+        var starts = [Double](repeating: -.infinity, count: h)
+        var empty = 0
+        let cutoff = distance * distance
+        for x in 0..<w {
+            var k = 0
+            for y in 1..<h {
+                let a = squared[y * w + x] + y * y
+                var intersection: Double
+                while true {
+                    let p = seeds[k]
+                    intersection = Double(a - squared[p * w + x] - p * p) / Double(2 * (y - p))
+                    if intersection > starts[k] { break }
+                    k -= 1
+                }
+                k += 1
+                seeds[k] = y
+                starts[k] = intersection
+            }
+            var index = 0
+            for y in 0..<h {
+                while index < k && starts[index + 1] < Double(y) { index += 1 }
+                let p = seeds[index]
+                if Double(squared[p * w + x] + (y - p) * (y - p)) > cutoff { empty += 1 }
+            }
+        }
+        return Double(empty) / Double(w * h)
+    }
+}
+
+private struct PilaMeasurement: Codable {
+    let file: String
+    var orbCount = 0
+    var coloredPixels = 0
+    var coloredRatio = 0.0
+    var whitespace: [String: Double] = [:]
+    var failures: [String] = []
+
+    mutating func audit(_ image: CGImage, _ meta: PilaMetadata) throws {
+        let pixels = try PilaPixels(image)
+        let scale = meta.scale
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let toPixels = CGAffineTransform(scaleX: scale, y: scale)
+        orbCount = meta.orbs.count
+        if orbCount > 2 { failures.append("More than two orbs") }
+        if Set(meta.orbs.map(\.faceId)).count < orbCount { failures.append("Multiple orbs on one face") }
+        if Set(meta.orbs.map(\.id)).count < orbCount { failures.append("Duplicate orb ID") }
+        let circles = meta.orbs.map { $0.frame.applying(toPixels) }
+        for circle in circles where !bounds.contains(circle) || circle.width <= 0 || abs(circle.width - circle.height) > 1 {
+            failures.append("Invalid orb frame \(circle)")
+        }
+        coloredPixels = pixels.coloredPixels(outside: circles, margin: 2 * scale)
+        coloredRatio = Double(coloredPixels) / Double(image.width * image.height)
+        if coloredRatio > 0.0002 { failures.append("Colored pixels outside orbs exceed 0.02%") }
+        if meta.faces.isEmpty { failures.append("Missing face registrations") }
+        for (i, face) in meta.faces.enumerated() {
+            let id = "\(i + 1)-\(face.id)-\(face.kind.rawValue)"
+            let rect = face.frame.applying(toPixels).integral
+            guard !rect.isEmpty, bounds.contains(rect), (0...0xFFFFFF).contains(face.paperRGB) else {
+                failures.append("Invalid face frame or color \(id)")
+                continue
+            }
+            if circles.filter({ rect.contains(CGPoint(x: $0.midX, y: $0.midY)) }).count > 1 {
+                failures.append("Multiple orb centers in \(id)")
+            }
+            let field = face.kind == .field
+            let ratio = pixels.whitespace(in: rect, paper: face.paperRGB, threshold: field ? 80 : 40, distance: 6 * scale)
+            whitespace[id] = ratio
+            if ratio < (field ? 0.85 : 0.60) { failures.append("Insufficient whitespace \(id)") }
+        }
+    }
+}
+
+private struct PilaAuditReport: Codable {
+    var images: [PilaMeasurement] = []
+    var contrast: [String: Double] = [:]
+    var failures: [String] = []
+    private(set) var passed = false
+
+    mutating func finish() {
+        passed = failures.isEmpty && !images.isEmpty && images.allSatisfy { $0.failures.isEmpty }
+    }
+
+    mutating func palettes() {
+        func luminance(_ color: Color) -> Double {
+            let c = NSColor(color).usingColorSpace(.sRGB)!
+            func linear(_ v: Double) -> Double {
+                v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
+        }
+        for surface in ["light", "dark", "notch"] {
+            for increased in [false, true] {
+                let p = PilaSurfaceTokens(isDark: surface != "light", isNotch: surface == "notch", isIncreasedContrast: increased)
+                for (paper, bg) in [("warm", p.paperWarm), ("cool", p.paperCool), ("canvas", p.canvas)] {
+                    for (name, ink) in [("ink", p.ink), ("inkQuiet", p.inkQuiet), ("inkMuted", p.inkMuted)] {
+                        let key = [surface, increased ? "increased" : "normal", paper, name].joined(separator: ".")
+                        let a = luminance(ink), b = luminance(bg)
+                        let ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+                        contrast[key] = ratio
+                        let structural = name == "inkMuted" && !increased
+                        if ratio < (structural ? 2.9 : 4.5) ||
+                            (structural && surface == "light" && paper != "canvas" && ratio > 3.2) {
+                            failures.append("Contrast \(key)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mutating func check(_ url: URL, reference: PilaMetadata? = nil) {
+        var measurement = PilaMeasurement(file: url.lastPathComponent)
+        do {
+            let meta = try reference ?? PilaMetadata.read(url)
+            if reference == nil {
+                guard ["light", "dark", "notch"].contains(meta.palette), meta.scale > 0 else {
+                    throw PilaAuditError("Unknown palette or scale")
+                }
+                guard meta.palette == "light", meta.scale == 2 else { return }
+            }
+            let image = try pilaImage(url)
+            if reference != nil && (image.width != 1080 || image.height != 1080) {
+                throw PilaAuditError("Calibration expects a 1080 × 1080 reference")
+            }
+            try measurement.audit(image, meta)
+        } catch {
+            measurement.failures.append(String(describing: error))
+        }
+        images.append(measurement)
+        let values = measurement.whitespace.sorted { $0.key < $1.key }.map { String(format: "%.2f%%", $0.value * 100) }
+        print("\(measurement.failures.isEmpty ? "PASS" : "FAIL") \(measurement.file) orbs=\(measurement.orbCount) outside=\(measurement.coloredPixels) whitespace=\(values.joined(separator: ","))")
+        for failure in measurement.failures { print("  \(failure)") }
+    }
+}
+
+// Coordinates are annotations of the supplied reference frames, not measured
+// results. R2's 481px card represents 396pt in Part 0. Keep that common scale
+// across the original video, including its wider horizontal tickets.
+private struct PilaReference {
+    let file: String
+    let metadata: PilaMetadata
+    var crop: CGRect {
+        metadata.faces.reduce(CGRect.null) { $0.union($1.frame) }
+            .applying(CGAffineTransform(scaleX: metadata.scale, y: metadata.scale)).integral
+    }
+
+    static let all: [Self] = {
+        let scale = 481.0 / 396
+        func points(_ x: Double, _ y: Double, _ width: Double, _ height: Double) -> CGRect {
+            CGRect(x: x / scale, y: y / scale, width: width / scale, height: height / scale)
+        }
+        func face(_ id: String, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                  _ tone: PilaCardTone = .warm, _ kind: PilaFaceKind = .register) -> PilaFaceRegistry.Record {
+            .init(id: id, frame: points(x, y, w, h), kind: kind, tone: tone, paperRGB: tone == .warm ? 0xEEECE8 : 0xE9ECEF)
+        }
+        func orb(_ id: String, _ color: String, _ x: Double, _ y: Double, _ diameter: Double) -> PilaOrbRegistry.Record {
+            .init(id: id, faceId: id, semantic: color, frame: points(x - diameter / 2, y - diameter / 2, diameter, diameter))
+        }
+        func ref(_ file: String, _ faces: [PilaFaceRegistry.Record], _ orbs: [PilaOrbRegistry.Record]) -> Self {
+            .init(file: file, metadata: .init(palette: "light", scale: scale, faces: faces, orbs: orbs))
+        }
+        return [
+            ref("f_01.png", [face("icons", 156, 350, 768, 380, .cool)], []),
+            ref("k_0.6.png", [face("sending", 300, 287, 481, 294), face("contact", 300, 603, 481, 190)],
+                [orb("sending", "blue", 400, 440, 22)]),
+            ref("k_0.9.png", [face("field", 159, 366, 456, 348, .cool, .field), face("path", 637, 366, 284, 348, .cool)],
+                [orb("field", "rose", 307, 647, 15), orb("path", "rose", 881, 405, 22)]),
+            ref("k_1.3.png", [face("files", 158, 442, 764, 196)], [orb("files", "mint", 871, 499, 22)]),
+            ref("k_1.7.png", [face("tide", 332, 275, 416, 531, .cool)], [orb("tide", "coral", 669, 399, 36)]),
+            ref("k_2.2.png", [face("ledger", 186, 397, 343, 286), face("endpoint", 551, 397, 343, 286)],
+                [orb("ledger", "indigo", 225, 432, 28)]),
+        ]
+    }()
+}
+
+// MARK: - Semantic lint
+
+private enum PilaLint {
+    static let legacy = """
+        cardWarm cardCool cardElevated inkPrimary inkSecondary readableMetaInk decorativeInk
+        hairlineWarm hairlineCool perforationWarm perforationCool pathStroke barcodeFill
+        glowBlue glowIndigo glowMint glowCoral glowRose signalTextBlue signalTextMint signalTextAmber signalTextRed
+        errorPillBg errorPillFg waitingPillBg waitingPillFg donePillBg donePillFg ceramicIndigo ceramicCobalt
+        ringTrackFog ringBandTrack opticalCoral opticalCoralGlow opticalMint opticalMintSpill mintPaperTapeBg
+        mintPaperTapeInk apertureChannelFill apertureChannelBorder aperturePeak apertureShutterNormal apertureAxisLine
+        apertureMeanDash apertureBracketCobalt apertureFocusBlade dotScaleActive dotScaleEmpty mistGraySparse
+        mistGrayDense waitChipBg waitChipBorder waitChipFg branchRail risoCacheRead risoInput risoOutput
+        risoCacheWrite risoCliffNotch timeNightIndigo timeDayCobalt yearActiveInk yearMonthHighlight
+        ceramicInk urgentNeighborInk mistGray timeHourInk signalRed signalGreen signalAmber
+        """.split(whereSeparator: \.isWhitespace).joined(separator: "|")
+
+    static let patterns: [(String, String)] = [
+        ("system", #"\.\s*system\s*\("#), ("semibold", #"\.\s*semibold\b"#),
+        ("bold", #"\.\s*bold\b"#), ("heavy", #"\.\s*heavy\b"#),
+        ("systemImage", #"\bImage\s*\(\s*systemName\s*:"#),
+        ("sourceIcon", #"\bAgentSourceIcon\s*\("#), ("monoText", #"\bmonoText\s*\("#),
+        ("shadow", #"\.\s*shadow\s*\("#), ("capsuleBackground", #"\bin\s*:\s*Capsule\s*\(\s*\)"#),
+        ("capsuleFill", #"\bCapsule\s*\(\s*\)\s*\.\s*fill\b"#),
+        ("legacy", #"\b(?:"# + legacy + #")\b"#)
+    ]
+
+    static func scan(_ arguments: [String]) throws {
+        let manager = FileManager.default
+        let allow = arguments.contains("--allow-violations")
+        var files = arguments.filter { $0 != "--allow-violations" }
+        if files.isEmpty {
+            files = try manager.contentsOfDirectory(atPath: "Sources")
+                .filter { $0.hasPrefix("Views_Pila") && $0.hasSuffix(".swift") }
+                .map { "Sources/" + $0 }
+        }
+        guard !files.isEmpty else { throw PilaAuditError("No Pila sources") }
+        let whitelist = URL(fileURLWithPath: "Sources/Views_PilaPrimitives.swift").resolvingSymlinksInPath()
+        let rules = try patterns.map { ($0.0, try NSRegularExpression(pattern: $0.1)) }
+        let ignored = try NSRegularExpression(pattern: #"(?s:/\*.*?\*/)|//[^\n]*|"(?:\\.|[^"\\\n])*""#)
+        var count = 0
+        for file in Set(files).sorted() {
+            let text = try String(contentsOfFile: file, encoding: .utf8)
+            let source = text as NSString
+            let clean = NSMutableString(string: text)
+            let range = NSRange(location: 0, length: source.length)
+            let shared = URL(fileURLWithPath: file).resolvingSymlinksInPath() == whitelist
+            var allowed = [Int: Set<String>]()
+            let lines = text.components(separatedBy: "\n")
+            var origins = [0]
+            for line in lines { origins.append(origins.last! + line.utf16.count + 1) }
+            func lineIndex(_ offset: Int) -> Int { (origins.firstIndex { $0 > offset } ?? origins.count) - 1 }
+            for match in ignored.matches(in: text, range: range) {
+                let part = source.substring(with: match.range)
+                let prefix = "// pila-lint: allow "
+                if shared, part.hasPrefix(prefix) {
+                    let line = lineIndex(match.range.location)
+                    let code = source.substring(with: NSRange(location: origins[line], length: match.range.location - origins[line]))
+                    let target = code.trimmingCharacters(in: .whitespaces).isEmpty ? line + 1 : line
+                    let rule = part.dropFirst(prefix.count).prefix(while: { !$0.isWhitespace })
+                    allowed[target, default: []].insert(String(rule))
+                }
+                clean.replaceCharacters(in: match.range, with: String(repeating: " ", count: match.range.length))
+            }
+            var hits: [(start: Int, message: String)] = []
+            for (rule, regex) in rules {
+                for match in regex.matches(in: clean as String, range: range) {
+                    let line = lineIndex(match.range.location)
+                    if allowed[line]?.contains(rule) == true { continue }
+                    let column = match.range.location - origins[line] + 1
+                    hits.append((match.range.location, "\(file):\(line + 1):\(column) [\(rule)] \(lines[line].trimmingCharacters(in: .whitespaces))"))
+                }
+            }
+            for hit in hits.sorted(by: { $0.start < $1.start }) { print(hit.message) }
+            count += hits.count
+        }
+        print("Pila lint: \(Set(files).count) files, \(count) violations")
+        if count > 0 && !allow { exit(1) }
+    }
+}
+
+@MainActor
+private enum PilaAuditCLI {
+    static func run(_ args: [String]) throws -> Bool {
+        guard let mode = args.first else { return false }
+        if mode == "--pila-lint" {
+            try PilaLint.scan(Array(args.dropFirst()))
+            return true
+        }
+        guard ["--pila-calibrate", "--pila-audit", "--pila-compare", "--pila-foundation"].contains(mode) else { return false }
+        guard args.count == 2, !args[1].isEmpty, !args[1].hasPrefix("--") else {
+            throw PilaAuditError("Usage: \(mode) <directory>")
+        }
+        let dir = URL(fileURLWithPath: args[1], isDirectory: true)
+        let manager = FileManager.default
+        if mode == "--pila-compare" || mode == "--pila-foundation" {
+            try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+            if mode == "--pila-compare" { try compare(in: dir) }
+            else { try foundation(in: dir) }
+            return true
+        }
+        var report = PilaAuditReport()
+        report.palettes()
+        if mode == "--pila-calibrate" {
+            for item in PilaReference.all {
+                report.check(dir.appendingPathComponent(item.file), reference: item.metadata)
+            }
+        } else {
+            let names = try manager.contentsOfDirectory(atPath: dir.path).sorted()
+            for name in names where name.lowercased().hasSuffix(".png") { report.check(dir.appendingPathComponent(name)) }
+            if report.images.isEmpty { report.failures.append("No Light 2× captures") }
+            for name in names where name.hasSuffix(".png.pila-meta.json") {
+                if !names.contains(String(name.dropLast(".pila-meta.json".count))) {
+                    report.failures.append("Missing PNG for \(name)")
+                }
+            }
+        }
+        report.finish()
+        if mode == "--pila-audit" {
+            try writePilaJSON(report, to: dir.appendingPathComponent("audit.json"))
+        }
+        for failure in report.failures { print("FAIL \(failure)") }
+        print("Pila: \(report.images.count) images, \(report.contrast.count) contrast samples, \(report.passed ? "PASS" : "FAIL")")
+        if !report.passed { exit(1) }
+        return true
+    }
+}
+
+// Foundation fixtures exercise the shared components before the four page
+// migrations. They use synthetic data, as do the other galleries above.
+private struct PilaFoundationSheet: View {
+    let loc: Localizer
+    @Environment(\.agyTheme) private var theme
+
+    private var path: some View {
+        let sample = LiveTPSSnapshot(currentTPS: 42.6, peakTPS: 85, perSessionTPS: [:],
+                                     sparkline: [12, 21, 52, 40, 47, 85, 68, 42.6], isWorking: true)
+        return PilaDuplexCard(axis: .sideBySide, splitFraction: 0.52, tone: .cool, bleed: .leading,
+                              primaryId: "path", secondaryId: "rate", primaryKind: .field) {
+            PilaHalftonePath(snapshot: sample, candidate: .init(id: "now", priority: .p2, semantic: .blue, faceId: "path"))
+        } secondary: {
+            VStack(alignment: .leading, spacing: 14) {
+                PilaType.title.text("Throughput")
+                PilaDotNumerals("42.6", unit: "T/S")
+                PilaRegister(style: .list, rows: [.init(key: "Codex", value: "01", selected: true)])
+            }
+        }
+        .frame(height: 160)
+    }
+
+    private var barcode: some View {
+        let slots = (1...31).map { day in
+            PilaCalendarBarInput(dayKey: String(format: "2026-12-%02d", day), dayOfMonth: day,
+                                 value: Double(day * 7 % 11), isMissing: day == 6, isFuture: day > 16, isToday: day == 16)
+        }
+        let plot = PilaBarcodeLayout.build(slots: slots, availableWidth: 352, mode: .bilateral,
+                                            cliffDayKeys: ["2026-12-16"],
+                                            labelWidths: PilaBarcode.labelWidths(for: slots, language: loc.language))
+        return PilaCard(faceId: "daily", kind: .field) {
+            VStack(spacing: 22) {
+                HStack {
+                    PilaType.label.text("DAILY")
+                    Spacer()
+                    if let peak = plot.peakSlot {
+                        PilaType.label.text(String(format: "AVG $%.2f/D · PK %02d $%.2f",
+                                                   plot.activeAverageValue, peak.dayOfMonth, peak.value))
+                    }
+                }
+                .foregroundStyle(theme.pila.inkMuted)
+                PilaBarcode(layout: plot, candidate: .init(id: "peak", priority: .p3, semantic: .indigo, faceId: "daily"),
+                            showsAverage: true, activeKeys: Set(slots[9...15].map(\.dayKey)))
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            PilaTypeSelector(options: ["Today", "Week", "Month"], selection: "Month",
+                             onSelect: { _ in }, label: { $0 })
+                .frame(width: 352, alignment: .leading)
+            path
+            PilaCard(faceId: "contact") {
+                HStack(spacing: 30) {
+                    PilaContactBlob()
+                    PilaRegister(style: .colon, rows: [
+                        .init(key: "Agent", value: "Codex"),
+                        .init(key: "Time", value: "00:12"),
+                    ])
+                }
+            }
+            PilaCard(tone: .cool, faceId: "quota", kind: .field) {
+                HStack {
+                    PilaDotRing(layout: .build(remainingFraction: 0.427, expectedRemainingFraction: 0.6))
+                    VStack(spacing: 12) {
+                        PilaRegister(style: .pillKey, rows: [.init(key: "Plan", value: "Plus")])
+                        PilaDotScale(fraction: 0.427, dotCount: 40, tick: 0.6)
+                        PilaHatchTrack(fraction: 0.427)
+                    }
+                }
+            }
+            barcode
+            PilaStateCard(state: .cooldown(retryAt: demoDate.addingTimeInterval(840), now: demoDate),
+                          title: "Codex", candidate: .init(id: "limited", priority: .p1, semantic: .coral, faceId: "error"),
+                          action: {})
+            PilaSkeletonCard(labels: ["Agent", "Plan", "Time"])
+            PilaStateCard(state: .stale, title: "Keel", description: loc("cachedData"), faceId: "stale", action: {})
+        }
+        .foregroundStyle(theme.pila.ink)
+        .frame(width: 396).padding(12)
+        .background(theme.pila.canvas)
+        .environment(\.localizer, loc)
+    }
+}
+
+private extension PilaAuditCLI {
+    static func foundation(in dir: URL) throws {
+        let stack = PilaEscapeStackBox()
+        var events: [String] = []
+        stack.push(id: "focus") { events.append("focus") }
+        stack.push(id: "detail") {
+            events.append("detail")
+            stack.push(id: "reentrant") { events.append("reentrant") }
+        }
+        precondition(stack.dismissTop() && stack.dismissTop() && stack.dismissTop() && !stack.dismissTop())
+        precondition(events == ["detail", "reentrant", "focus"])
+        let time = makeStore(tab: .time, visualMode: .pila)
+        precondition(time.pilaTimeRangeLabel(range: .month) == "2026.12")
+        precondition(!time.pilaCanStepTime(range: .month, offset: 1))
+        precondition(time.pilaTimeRangeLabel(range: .week) == "12.07–12.13")
+        time.pilaStepTimeContext(range: .week, offset: -1)
+        precondition(time.pilaTimeRangeLabel(range: .week) == "11.30–12.06")
+        precondition(!time.pilaCanStepTime(range: .week, offset: -1))
+        for language in AppLanguage.allCases {
+            let loc = Localizer(language: language)
+            let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+            let sheet = PilaFoundationSheet(loc: loc).environment(\.agyTheme, theme)
+            let name = "pila-foundation-" + language.rawValue
+            renderPilaPanel(name, sheet, to: dir.path, palette: "light")
+            let meta = try PilaMetadata.read(dir.appendingPathComponent(name + ".png"))
+            guard Set(meta.orbs.map(\.id)) == ["now", "limited"], meta.faces.count == 8 else {
+                throw PilaAuditError("Preference capture failed for \(name), \(meta.orbs.count) orbs, \(meta.faces.count) faces")
+            }
+        }
+        for scale in [1.0, 2.0] {
+            renderPilaPanel("pila-glyphs-\(Int(scale))x", glyphs, to: dir.path, palette: "light", scale: scale)
+        }
+        renderPilaPanel("pila-session-empty", empty, to: dir.path, palette: "light")
+    }
+
+    static var glyphs: some View {
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        return PilaCard(tone: .cool, faceId: "glyphs") {
+            VStack(spacing: 18) {
+                ForEach(0..<3, id: \.self) { row in
+                    HStack(spacing: 0) {
+                        ForEach(0..<8, id: \.self) { col in
+                            PilaDotGlyph(kind: PilaDotGlyphKind.allCases[row * 8 + col], size: 16)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(width: 396)
+        .environment(\.agyTheme, theme)
+    }
+
+    static var empty: some View {
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        let loc = Localizer(language: .en)
+        return PilaCard(tone: .cool, faceId: "empty") {
+            HStack(spacing: 40) {
+                PilaCrosshairField()
+                PilaType.title.text(loc("pilaNoSessions")).foregroundStyle(theme.pila.ink)
+            }
+        }
+        .frame(width: 396)
+        .environment(\.agyTheme, theme)
+    }
+
+    static var shellSpecimen: some View {
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        let loc = Localizer(language: .en)
+        return VStack(spacing: 10) {
+            glyphs
+            PilaStateCard(state: .stale, title: "Keel", description: loc("cachedData"), action: {})
+        }
+        .frame(width: 396)
+        .background(theme.pila.canvas)
+        .environment(\.agyTheme, theme)
+        .environment(\.localizer, loc)
+    }
+}
+
+private extension PilaAuditCLI {
+    /// Composite at a common card width in an sRGB context. Center each
+    /// crop in its cell without stretching, clipping or exposing its name.
+    static func sheet(_ images: [CGImage], columns: Int, width: Int, to url: URL) throws {
+        let gap = 32
+        let heights = images.map { Int((Double($0.height) * Double(width) / Double($0.width)).rounded()) }
+        let cell = heights.max() ?? 0
+        let rows = (images.count + columns - 1) / columns
+        let w = columns * (width + gap) + gap, h = rows * (cell + gap) + gap
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: agySRGBColorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw PilaAuditError("Cannot allocate comparison sheet") }
+        ctx.setFillColor(NSColor(srgbRed: 253 / 255, green: 253 / 255, blue: 253 / 255, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.interpolationQuality = .high
+        for (i, image) in images.enumerated() {
+            let x = gap + i % columns * (width + gap)
+            let y = gap + i / columns * (cell + gap) + (cell - heights[i]) / 2
+            ctx.draw(image, in: CGRect(x: x, y: h - y - heights[i], width: width, height: heights[i]))
+        }
+        guard let image = ctx.makeImage(),
+              let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        else { throw PilaAuditError("Cannot encode \(url.path)") }
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func compare(in dir: URL) throws {
+        let manager = FileManager.default
+        let light = dir.deletingLastPathComponent().appendingPathComponent("light")
+        let scratch = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: scratch) }
+        let source = [dir, light].first { manager.fileExists(atPath: $0.appendingPathComponent("pila-cost.png").path) } ?? scratch
+        if source == scratch {
+            let contentBudget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: false, notchClosedHeight: 32)
+            var harness = PilaRenderHarness(dir: scratch.path, dark: false, notch: false, loc: .init(language: .en),
+                                            contentBudget: contentBudget)
+            harness.renderPilaUsage(.cost)
+            harness.renderPilaLive(.sessions)
+            harness.renderPilaLive(.detailAndScrub)
+            harness.renderPilaUsage(.tokens)
+            harness.renderPilaTimePlan(.time)
+            harness.renderPilaTimePlan(.plan)
+        }
+
+        func crop(_ image: CGImage, _ rect: CGRect) throws -> CGImage {
+            guard let cropped = image.cropping(to: rect.integral) else { throw PilaAuditError("Empty comparison crop") }
+            return cropped
+        }
+        func panel(_ name: String) -> URL { source.appendingPathComponent("pila-\(name).png") }
+        func card(_ name: String, _ indices: [Int]) throws -> CGImage {
+            let url = panel(name)
+            let meta = try PilaMetadata.read(url)
+            guard meta.palette == "light", meta.scale == 2, indices.allSatisfy(meta.faces.indices.contains) else {
+                throw PilaAuditError("Missing Light 2× card faces for \(name) \(indices)")
+            }
+            let frame = indices.reduce(CGRect.null) { $0.union(meta.faces[$1].frame) }
+            return try crop(pilaImage(url), frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale)))
+        }
+        func fallback(_ name: String, view: some View) throws -> CGImage {
+            if manager.fileExists(atPath: panel(name).path) { return try card(name, [0]) }
+            renderPilaPanel(name, view, to: scratch.path, palette: "light")
+            return try pilaImage(scratch.appendingPathComponent(name + ".png"))
+        }
+        let refs = PilaReference.all
+        let originals = try refs.map { try pilaImage(URL(fileURLWithPath: "docs/pila-reference/" + $0.file)) }
+        let referenceCards = try refs.indices.map { try crop(originals[$0], refs[$0].crop) }
+        func half(_ index: Int, _ face: Int) throws -> CGImage {
+            let meta = refs[index].metadata
+            let rect = meta.faces[face].frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale))
+            return try crop(originals[index], rect)
+        }
+        let detail = try PilaMetadata.read(panel("session-detail-expanded"))
+        guard let expanded = detail.faces.indices.dropFirst(2).max(by: {
+            detail.faces[$0].frame.height < detail.faces[$1].frame.height
+        }) else { throw PilaAuditError("Missing delegation detail") }
+        let keel = try [
+            card("cost", [0, 1]), card("session", [0, 1]), card("session-detail-expanded", [expanded]),
+            card("tokens", [0]), fallback("glyphs-and-state", view: shellSpecimen), fallback("session-empty", view: empty),
+            card("time-week", [0, 1]), card("tokens", [2]), card("plan", [0, 1])
+        ]
+        let r = referenceCards
+        let pairs: [[CGImage]] = try [[r[5], r[4]], [r[2]], [half(1, 1), r[4]], [r[3]], [r[0]],
+                                      [half(1, 0)], [half(2, 0), r[4]], [r[0], half(1, 0)], [r[3], r[4]]]
+        for (i, references) in pairs.enumerated() {
+            try sheet([keel[i]] + references, columns: references.count + 1, width: 792,
+                      to: dir.appendingPathComponent("P\(i + 1).png"))
+        }
+        let full = try ["cost", "tokens", "time-week", "session", "plan"].map { try pilaImage(panel($0)) }
+        try sheet(full, columns: 5, width: 840, to: dir.appendingPathComponent("five-pages.png"))
+        let blind = (keel.enumerated().map { ("P\($0.offset + 1)", $0.element) } +
+                     r.enumerated().map { ("R\($0.offset + 1)", $0.element) }).shuffled()
+        try sheet(blind.map(\.1), columns: 5, width: 600, to: dir.appendingPathComponent("blind-test.png"))
+        try writePilaJSON(["rowMajor": blind.map(\.0)], to: dir.appendingPathComponent("blind-test-key.json"))
+        print("Wrote P1–P9, five pages, blind-test.png and blind-test-key.json to \(dir.path)")
     }
 }
