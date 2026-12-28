@@ -5,6 +5,316 @@ import Testing
 @Suite("Core_MonitorState")
 struct MonitorStateTests {
 
+    @Test("User executables always get a new path, including node execve into a Claude installation")
+    func procExecSameBasename() {
+        func node(_ path: String, at uptime: Double) -> (command: String, entry: ProcExecCacheEntry?) {
+            ProcExecCacheEntry.resolve(startSec: 42, startUsec: 9, name: "node", comm: "node",
+                                       verifiedPath: path, uptime: uptime)
+        }
+        let initial = node("/usr/local/bin/node", at: 100)
+        #expect(initial.entry == nil)
+        #expect(!SessionLogic.isClaudeProcess(comm: initial.command))
+        let hit = initial.entry?.matches(startSec: 42, startUsec: 9, name: "node".utf8,
+                                         comm: "node".utf8, uptime: 101) == true
+        let next = hit ? initial : node("/opt/claude-code/bin/node", at: 101)
+        #expect(next.entry == nil)
+        #expect(SessionLogic.isClaudeProcess(comm: next.command))
+    }
+
+    @Test("Executable cache admits only verified system paths and never slides its monotonic TTL")
+    func procExecCacheIdentity() throws {
+        func entry(_ path: String?, start: UInt64 = 42) -> ProcExecCacheEntry? {
+            ProcExecCacheEntry.resolve(startSec: start, startUsec: 9, name: "worker", comm: "work",
+                                       verifiedPath: path, uptime: 100).entry
+        }
+        #expect(entry(nil) == nil)
+        #expect(entry("") == nil)
+        for path in ["/bin/worker", "/usr/bin/env", "/usr/local/bin/node", "/opt/bin/worker",
+                     "/Applications/App.app/Contents/MacOS/worker", "/Users/dev/worker", "/usr/libexec/xpcproxy",
+                     "/System/LibraryExtra/worker", "/System/Applications2/worker", "/usr/libexec-old/worker",
+                     "/System/Library/../../usr/local/bin/worker", "/usr/libexec//xpcproxy", "/usr/libexec/./xpcproxy"] {
+            #expect(entry(path) == nil)
+        }
+        #expect(entry("/usr/libexec/trustd", start: 0) == nil)
+        #expect(entry("/System/Library/CoreServices/worker") != nil)
+        #expect(entry("/System/Applications/Utilities/Example.app/Contents/MacOS/worker") != nil)
+        let cached = try #require(entry("/usr/libexec/trustd"))
+        func hit(_ now: Double, sec: UInt64 = 42, usec: UInt64 = 9,
+                 name: String = "worker", comm: String = "work") -> Bool {
+            cached.matches(startSec: sec, startUsec: usec, name: name.utf8, comm: comm.utf8, uptime: now)
+        }
+        #expect(hit(100))
+        #expect(hit(124.999, name: "worker\0padding", comm: "work\0x"))
+        #expect(!hit(125))
+        #expect(!hit(99))
+        #expect(!hit(101, sec: 43))
+        #expect(!hit(101, usec: 10))
+        #expect(!hit(101, name: "Codex"))
+        #expect(!hit(101, comm: "agy"))
+        #expect(!hit(101, name: "Worker"))
+        #expect(!hit(101, comm: "worker"))
+    }
+
+    @Test("Transient Claude path failure recovers and same-name execve crosses the Codex app boundary immediately")
+    func procExecPathSensitive() {
+        func resolve(_ name: String, _ comm: String, _ path: String?) -> (command: String, entry: ProcExecCacheEntry?) {
+            ProcExecCacheEntry.resolve(startSec: 42, startUsec: 7, name: name, comm: comm, verifiedPath: path, uptime: 10)
+        }
+        let version = "2.1.83"
+        let native = "/local/claude/versions/2.1.83"
+        let failed = resolve(version, "short", nil)
+        #expect(failed.command == version && failed.entry == nil)
+        #expect(!SessionLogic.isClaudeProcess(comm: failed.command))
+        #expect(SessionLogic.isClaudeProcess(comm: resolve(version, "short", native).command))
+        #expect(resolve("", "short", nil).command == "short")
+        let launcher = "/bin/Codex"
+        let desktop = "/Applications/Codex.app/Contents/MacOS/Codex"
+        let before = resolve("Codex", "Codex", launcher)
+        let after = resolve("Codex", "Codex", desktop)
+        #expect(SessionLogic.isCodexProcess(comm: before.command))
+        #expect(!SessionLogic.isCodexProcess(comm: after.command))
+        #expect(before.entry == nil && after.entry == nil)
+        for name in ["agy", "CODEX", "codex-aarch64-ap", "claude-code", "Antigravity IDE", "ChatGPT", version, "v2.1.83"] {
+            #expect(resolve(name, "worker", "/usr/libexec/worker").entry == nil)
+            #expect(resolve("worker", name, "/usr/libexec/worker").entry == nil)
+        }
+        for path in [native, launcher, desktop, "/bin/agy", "/Antigravity IDE.app/Contents/MacOS/helper",
+                     "/ChatGPT.app/Contents/MacOS/helper", "/claude-code/bin/helper", "/Claude.app/helper",
+                     "/System/Applications/Codex.app/Contents/MacOS/helper", "/System/Library/claude-code/bin/node",
+                     "/usr/libexec/2.1.83", "/usr/libexec/agy"] {
+            #expect(resolve("worker", "worker", path).entry == nil)
+        }
+    }
+
+    private typealias Cache = DelegationDirectoryCache
+    private let directory = Cache.Stamp(inode: 5, size: 100, mtime: 1)
+    private let file = "job.json"
+    private let running = Data(#"{"jobId":"job","state":"running"}"#.utf8)
+    private let done = Data(#"{"jobId":"job","state":"done"   }"#.utf8)
+
+    @Test("Listed manifests survive stat, empty file, truncated read and data failures on cold and warm scans")
+    func transientManifestEvidence() {
+        let stamp = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
+        let empty = Cache.Stamp(inode: 20, size: 0, mtime: 50)
+        let oversized = Cache.Stamp(inode: 20, size: 256 * 1024 + 1, mtime: 50)
+        let failures: [(Cache.Stamp?, Data?)] = [
+            (nil, nil), (empty, Data()), (oversized, nil), (stamp, nil), (stamp, Data(running.dropLast()))
+        ]
+        let good = Cache.File.observed(name: file, dirPath: "/jobs", stamp: stamp, data: running)
+        #expect(good.record?.state == .running)
+        #expect(good.record?.manifestDir == "/jobs")
+        for (badStamp, data) in failures {
+            var cache: Cache?
+            let failed = Cache.File.observed(name: file, dirPath: "/jobs", stamp: badStamp, data: data)
+            #expect(failed == .unreadableTransient)
+            let cold = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: stamp.inode])
+            #expect(cold == [file])
+            cache?.finish([file: failed], now: 100)
+            for now in [101.0, 103.0] {
+                #expect(cache?.files[file] == .unreadableTransient)
+                #expect(cache?.latestRecords.isEmpty == true)
+                #expect(cache?.recheckFilenames == [file])
+                let targets = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: now, listing: nil)
+                #expect(targets == [file])
+                #expect(cache?.needsObservation(name: file, stamp: stamp) == true)
+                cache?.finish([file: good], now: now)
+                #expect(cache?.latestRecords.first?.state == .running)
+                #expect(cache?.needsObservation(name: file, stamp: stamp) == false)
+                if now == 101 {
+                    let warm = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 102, listing: nil)
+                    #expect(warm == [file])
+                    let changed = badStamp == stamp ? Cache.Stamp(inode: 21, size: stamp.size, mtime: 50) : badStamp
+                    #expect(cache?.needsObservation(name: file, stamp: changed) == true)
+                    cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: changed, data: data)], now: 102)
+                }
+            }
+        }
+    }
+
+    @Test("Malformed JSON is stamped only after a complete read and same-size inode replacement is observed")
+    func manifestParseAndRename() {
+        var cache: Cache?
+        let first = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
+        let second = Cache.Stamp(inode: 21, size: first.size, mtime: 50)
+        let third = Cache.Stamp(inode: 22, size: first.size, mtime: 50)
+        #expect(done.count == running.count)
+        _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: first.inode])
+        let bad = Cache.File.observed(name: file, dirPath: "/jobs", stamp: first,
+                                      data: Data(repeating: 32, count: running.count))
+        #expect(bad == .parseFailed(first))
+        cache?.finish([file: bad], now: 100)
+        #expect(cache?.latestRecords.isEmpty == true)
+        #expect(cache?.recheckFilenames == [file])
+        let retry = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 101, listing: nil)
+        #expect(retry == [file])
+        #expect(cache?.needsObservation(name: file, stamp: second) == true)
+        cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: second, data: running)], now: 101)
+        #expect(cache?.latestRecords.first?.state == .running)
+        #expect(cache?.needsObservation(name: file, stamp: third) == true)
+        #expect(cache?.needsObservation(name: file, stamp: .init(inode: 21, size: first.size + 1, mtime: 50)) == true)
+        #expect(cache?.needsObservation(name: file, stamp: .init(inode: 21, size: first.size, mtime: 51)) == true)
+        cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: third, data: done)], now: 102)
+        #expect(cache?.latestRecords.map(\.state) == [.done])
+        #expect(Cache.File.observed(name: "other.json", dirPath: "/jobs", stamp: third, data: done) == .parseFailed(third))
+    }
+
+    @Test("Failed incremental and full listings invalidate stale running jobs and force a clean read")
+    func manifestListingFailure() {
+        let changed = Cache.Stamp(inode: directory.inode, size: directory.size, mtime: 2)
+        let stamp = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
+        for (dir, now) in [(changed, 101.0), (directory, 160.0)] {
+            var cache: Cache?
+            _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: stamp.inode])
+            cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: stamp, data: running)], now: 100)
+            #expect(cache?.latestRecords.first?.state == .running)
+            #expect(cache?.audit(dirPath: "/jobs", directory: dir, now: now) != .recheck)
+            let failed = Cache.begin(&cache, dirPath: "/jobs", directory: dir, now: now, listing: nil)
+            #expect(failed.isEmpty)
+            #expect(cache == nil)
+            let retry = Cache.begin(&cache, dirPath: "/jobs", directory: dir, now: now + 1, listing: [file: stamp.inode])
+            #expect(retry == [file])
+            #expect(cache?.needsObservation(name: file, stamp: stamp) == true)
+            cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: stamp, data: done)], now: now + 1)
+            #expect(cache?.latestRecords.map(\.state) == [.done])
+        }
+    }
+
+    @Test("Latest thread claims are rebuilt after a transient read, recovery with identical metadata and confirmed removal")
+    func manifestLatestClaims() {
+        var cache: Cache?
+        let stamp = Cache.Stamp(inode: 11, size: 64, mtime: 100)
+        let previous = DelegationManifestRecord(jobId: "prior", childThreadId: "shared", state: .done,
+                                                endedAt: Date(timeIntervalSince1970: 1))
+        let active = DelegationManifestRecord(jobId: "job", childThreadId: "shared", state: .running,
+                                              startedAt: Date(timeIntervalSince1970: 990))
+        _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 1000, listing: [file: stamp.inode, "prior.json": stamp.inode])
+        cache?.finish(["prior.json": .verified(stamp, previous), file: .verified(stamp, active)], now: 1000)
+        #expect(cache?.latestRecords == [active])
+        let changed = Cache.Stamp(inode: 12, size: 64, mtime: 100)
+        #expect(cache?.needsObservation(name: file, stamp: changed) == true)
+        cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: changed, data: nil)], now: 1001)
+        #expect(cache?.latestRecords == [previous])
+        let retry = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 1002, listing: nil)
+        #expect(retry == [file])
+        #expect(cache?.needsObservation(name: file, stamp: changed) == true)
+        cache?.finish([file: .verified(changed, active)], now: 1002)
+        #expect(cache?.latestRecords == [active])
+        let moved = Cache.Stamp(inode: 5, size: 99, mtime: 2)
+        let targets = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1003, listing: ["prior.json": stamp.inode])
+        #expect(targets.isEmpty)
+        #expect(cache?.latestRecords == [previous])
+        #expect(cache?.files[file] == nil)
+        let full = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1060, listing: ["prior.json": stamp.inode])
+        #expect(full == ["prior.json"])
+        let resumed = DelegationManifestRecord(jobId: "prior", childThreadId: "shared", round: 2, state: .running)
+        cache?.finish(["prior.json": .verified(changed, resumed)], now: 1060)
+        #expect(cache?.latestRecords == [resumed])
+        #expect(cache?.recheckFilenames == ["prior.json"])
+    }
+
+    @Test("Same-filename resume replaces an expired terminal job immediately without probing unchanged history")
+    func manifestResumeAfterExpiry() throws {
+        let moved = Cache.Stamp(inode: directory.inode, size: directory.size, mtime: 2)
+        let data = Data(#"{"jobId":"job","round":2,"state":"running"}"#.utf8)
+        let old = Cache.Stamp(inode: 10, size: Int64(data.count), mtime: 100)
+        let replacement = Cache.Stamp(inode: 11, size: old.size, mtime: old.mtime)
+        let other = Cache.Stamp(inode: 12, size: 20, mtime: 50)
+        for state in [DelegationState.done, .needParentInput] {
+            var cache: Cache?
+            let ended = Date(timeIntervalSince1970: 600)
+            let job = DelegationManifestRecord(jobId: "job", round: 1, state: state, endedAt: ended)
+            let history = DelegationManifestRecord(jobId: "old", state: .done, endedAt: ended)
+            _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 1000, listing: [file: old.inode, "old.json": other.inode])
+            cache?.finish([file: .verified(old, job), "old.json": .verified(other, history)], now: 1000)
+            #expect(cache?.recheckFilenames.isEmpty == true)
+            #expect(cache?.audit(dirPath: "/jobs", directory: moved, now: 1001) == .incremental)
+            let targets = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1001,
+                                      listing: [file: replacement.inode, "old.json": other.inode])
+            try #require(targets == [file])
+            #expect(cache?.needsObservation(name: file, stamp: replacement) == true)
+            cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: replacement, data: data)], now: 1001)
+            let resumed = try #require(cache?.latestRecords.first { $0.jobId == "job" })
+            #expect(resumed.round == 2 && resumed.state == .running)
+            #expect(cache?.files["old.json"] == .verified(other, history))
+            #expect(cache?.lastFullCheckAt == 1000)
+            let next = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1010, listing: nil)
+            #expect(next == [file])
+        }
+    }
+
+    @Test("Expiration on the replacement scan cannot suppress a new inode or its retry after a failed stat")
+    func manifestReplacementAtExpiry() {
+        var cache: Cache?
+        let stamp = Cache.Stamp(inode: 10, size: 42, mtime: 700)
+        let job = DelegationManifestRecord(jobId: "job", state: .done, endedAt: Date(timeIntervalSince1970: 700))
+        _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 1000, listing: [file: stamp.inode])
+        cache?.finish([file: .verified(stamp, job)], now: 1000)
+        #expect(cache?.recheckFilenames == [file])
+
+        let moved = Cache.Stamp(inode: directory.inode, size: directory.size, mtime: 2)
+        let targets = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1001, listing: [file: 11])
+        #expect(targets == [file])
+        #expect(cache?.needsObservation(name: file, stamp: nil) == true)
+        cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: nil, data: nil)], now: 1001)
+        #expect(cache?.latestRecords.isEmpty == true)
+        let retry = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1002, listing: nil)
+        #expect(retry == [file])
+        #expect(cache?.lastFullCheckAt == 1000)
+    }
+
+    @Test("Atomic heartbeats skip 453 historical files, detect membership changes and never postpone the 60s audit")
+    func manifestIncrementalDirectoryChanges() {
+        var cache: Cache?
+        let stamp = Cache.Stamp(inode: 20, size: 16, mtime: 10)
+        func verified(_ job: String, _ state: DelegationState, ended: Double? = nil) -> Cache.File {
+            .verified(stamp, DelegationManifestRecord(jobId: job, state: state,
+                                                      endedAt: ended.map(Date.init(timeIntervalSince1970:))))
+        }
+        let history = (0..<453).map { "old-\($0)" }
+        var files = Dictionary(uniqueKeysWithValues: history.map { ("\($0).json", verified($0, .done, ended: 10)) })
+        files[file] = verified("job", .running)
+        files["recent.json"] = verified("recent", .done, ended: 701)
+        files["bad.json"] = .parseFailed(stamp)
+        files["retry.json"] = .unreadableTransient
+        files["unknown.json"] = verified("unknown", .unknown)
+        var listing = files.mapValues { $0.stamp?.inode ?? 21 }
+        listing["ignore.txt"] = 22
+        listing[".temp.json"] = 23
+        let cold = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 1000, listing: listing)
+        #expect(cold == Set(files.keys))
+        cache?.finish(files, now: 1000)
+        let active: Set<String> = [file, "bad.json", "retry.json", "unknown.json"]
+        let moved = Cache.Stamp(inode: 5, size: 100, mtime: 2)
+        #expect(cache?.audit(dirPath: "/jobs", directory: moved, now: 1001) == .incremental)
+        let boundary = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1001, listing: listing)
+        #expect(boundary == active.union(["recent.json"]))
+        listing["old-1.json"] = nil
+        listing["retry.json"] = nil
+        listing["added.json"] = stamp.inode
+        let names = Set(files.keys).subtracting(["old-1.json", "retry.json"]).union(["added.json"])
+        let resized = Cache.Stamp(inode: 5, size: 101, mtime: 2)
+        let targets = Cache.begin(&cache, dirPath: "/jobs", directory: resized, now: 1002, listing: listing)
+        #expect(targets == [file, "bad.json", "unknown.json", "added.json"])
+        #expect(cache?.files["old-1.json"] == nil)
+        #expect(cache?.files["retry.json"] == nil)
+        #expect(cache?.latestRecords.contains { $0.jobId == "old-1" } == false)
+        #expect(cache?.files["old-2.json"] == files["old-2.json"])
+        cache?.finish(["added.json": verified("added", .done, ended: 1)], now: 1002)
+        let heartbeat = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 1059.999, listing: listing)
+        #expect(heartbeat == [file, "bad.json", "unknown.json"])
+        #expect(cache?.lastFullCheckAt == 1000)
+        let full = Cache.begin(&cache, dirPath: "/jobs", directory: resized, now: 1060, listing: listing)
+        #expect(full == names)
+        #expect(cache?.lastFullCheckAt == 1060)
+        #expect(cache?.audit(dirPath: "/jobs", directory: resized, now: 1061) == .recheck)
+        #expect(cache?.audit(dirPath: "/jobs", directory: resized, now: 1050) == .full)
+        let relocated = Cache.begin(&cache, dirPath: "/other", directory: resized, now: 1061, listing: listing)
+        #expect(relocated == names)
+        #expect(cache?.lastFullCheckAt == 1061)
+        #expect(cache?.latestRecords.isEmpty == true)
+        #expect(cache?.needsObservation(name: file, stamp: stamp) == true)
+    }
+
     @Test("SessionPollCadence computes backoff intervals and FSEvents retry gating")
     func pollCadenceAndRetry() {
         #expect(SessionPollCadence.interval(started: false, fsHealthy: true, isActive: true, liveCount: 2) == nil)

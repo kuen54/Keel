@@ -535,6 +535,17 @@ final class NotchController: NSObject {
                        !NSMouseInRect(mouse, r.screenFrame, false) {
                         continue
                     }
+                    if (cur.phase == .closedPill || cur.phase == .hidden),
+                       !cur.revealArmed,
+                       !cur.awaitingPointerEntry,
+                       let prev = cur.lastPointerSample,
+                       prev.onScreen,
+                       !prev.inHoverBand, !prev.inContentRect, !prev.inRevealEdge, !prev.inRevealBand, !prev.inClickableWing,
+                       NSMouseInRect(mouse, r.screenFrame, false),
+                       mouse.y < min(r.hoverRect.minY, min(r.revealBandRect.minY, r.closedWingRect.minY)),
+                       !NSMouseInRect(mouse, r.contentRect, false) {
+                        continue
+                    }
                 }
                 let s = pointerSample(for: inst, rects: r, mouse: mouse)
                 dispatch(inst, event: .pointerMoved(s), pointer: s, mouse: mouse)

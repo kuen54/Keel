@@ -362,7 +362,7 @@ enum AgentSourceStyleTests {
             precondition(track.timingFunctions == timings.map { CAMediaTimingFunction(name: $0) })
             precondition(track.duration == 1.8 && track.repeatCount == .infinity)
             let rate = track.preferredFrameRateRange
-            precondition(rate.minimum == 60 && rate.maximum == 120 && rate.preferred == 120)
+            precondition(rate.minimum == 24 && rate.maximum == 30 && rate.preferred == 30)
             return track
         }
 

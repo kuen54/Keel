@@ -105,6 +105,7 @@ final class SessionMonitor {
     private let fsWatcher = FSWatcher(), runGenLock = NSLock()
     private var fsCoalesceWork: DispatchWorkItem?, pollTimer: DispatchSourceTimer?
     private var lifecycle = SessionMonitorLifecycleState(), activeRunGeneration = 0, pendingStopCount = 0, isMonitorRunning = false
+    private var lastScanMonotonic: TimeInterval = 0
 
     private var lastScan: SessionScan?
     private var waitTracker = LiveWaitTracker()
@@ -116,7 +117,9 @@ final class SessionMonitor {
     private var labelCache: [String: String] = [:], transcriptCache: [String: TranscriptCacheEntry] = [:]
     private var codexTitles = SessionLogic.CodexLiveTitleCache()
     private var codexSessionCache: [String: CodexSessionCacheEntry] = [:]
-    private var delegationManifestCache: [String: (size: Int64, mtime: Double, record: DelegationManifestRecord?)] = [:]
+    private var delegationDirCache: DelegationDirectoryCache?
+    private static let frameworksMarkerBytes: [UInt8] = Array(".app/Contents/Frameworks/".utf8)
+    private var procExecCache: [Int: ProcExecCacheEntry] = [:]
     private var claudeTranscriptCache: [String: ClaudeTranscriptCacheEntry] = [:]
     private var claudeTranscriptGlobMiss: [String: Double] = [:]
     private static let claudeTranscriptGlobRetry: TimeInterval = 20.0
@@ -247,7 +250,7 @@ final class SessionMonitor {
                 self.annotationCache.removeAll()
                 self.swarmCache.removeAll()
                 self.subagentDirCache.removeAll()
-                self.delegationManifestCache.removeAll()
+                self.delegationDirCache = nil
                 self.cachedSQLiteByPath.removeAll()
                 self.cachedDBRows.removeAll()
                 self.cachedDBHealthy = false
@@ -363,7 +366,15 @@ final class SessionMonitor {
             case .startFSWatcher:            startFSWatcher()
             case .restartFSEvents(let dirs): startFSWatcher(dirs: dirs)
             case .stopFSWatcher:             fsWatcher.stop()
-            case .scheduleFSCoalesce:        fsCoalesceWork.schedule(after: 0.15, on: queue) { [weak self] in self?.dispatchLifecycle(.fsCoalesceFired(now: Date())) }
+            case .scheduleFSCoalesce:
+                let minGap: TimeInterval = lifecycle.isActive ? 0.45 : 1.5
+                let elapsed = ProcessInfo.processInfo.systemUptime - lastScanMonotonic
+                let delay = max(lifecycle.isActive ? 0.25 : 0.75, minGap - elapsed)
+                fsCoalesceWork.schedule(after: delay, on: queue, onlyIfNil: true) { [weak self] in
+                    guard let self = self else { return }
+                    self.fsCoalesceWork = nil
+                    self.dispatchLifecycle(.fsCoalesceFired(now: Date()))
+                }
             case .cancelFSCoalesce:          fsCoalesceWork.cancelAndClear()
             case .setPollTimer(let interval):
                 pollTimer?.cancel()
@@ -403,7 +414,7 @@ final class SessionMonitor {
 
     private func startFSWatcher(dirs explicitDirs: [String]? = nil) {
         let now = Date(), dirs = explicitDirs ?? existingWatchCandidateDirs()
-        let ok = fsWatcher.start(paths: dirs, latency: 0.3, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot), queue: queue) { [weak self] in self?.dispatchLifecycle(.fsEventReceived) }
+        let ok = fsWatcher.start(paths: dirs, latency: 0.5, flags: FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot), queue: queue) { [weak self] in self?.dispatchLifecycle(.fsEventReceived) }
         if !ok && !dirs.isEmpty { NSLog("Keel: session FSEventStreamStart failed; poll-only") }
         dispatchLifecycle(.fsWatcherAttempted(healthy: ok, watchedDirs: dirs, at: now))
     }
@@ -416,6 +427,8 @@ final class SessionMonitor {
             (isMonitorRunning && activeRunGeneration == gen, sourceAuth)
         }
         guard lifecycle.isStarted, canStart else { return }
+        fsCoalesceWork.cancelAndClear()
+        lastScanMonotonic = ProcessInfo.processInfo.systemUptime
         let scanOpt: SessionScan? = autoreleasepool {
             guard var s = computeScan(now: now, generation: gen, authSnapshot: authSnap) else { return nil }
             guard isScanCurrent(generation: gen, authEpoch: authSnap.epoch) else { return nil }
@@ -697,11 +710,11 @@ final class SessionMonitor {
             recordTelemetry(cid, ctx, cdb)
         }
 
-        // Read lightweight AGY delegations directory (read-only, stat-cached) so AGY -> Codex
+        // Read lightweight AGY delegations directory (dir-mtime + active-only stat-cached) so AGY -> Codex
         // badges, radar links, and takeover commands work even before ~/.codex ledger opt-in.
-        let delegationManifests = wantAGY ? loadCachedDelegationManifests() : []
+        let latestDelegationManifests = wantAGY ? loadCachedLatestDelegationManifests(now: now) : []
         let alivePids = Set(procTable.keys)
-        let activeDelegationManifests = SessionLogic.latestDelegations(delegationManifests).filter {
+        let activeDelegationManifests = latestDelegationManifests.filter {
             $0.childSource == .codex && SessionLogic.isManifestLiveActive($0, alivePids: alivePids, now: now)
         }
 
@@ -761,10 +774,11 @@ final class SessionMonitor {
         }
         let rawResolution = SessionLogic.reconcileDelegationsDetailed(
             sessions: built,
-            manifests: delegationManifests,
+            manifests: latestDelegationManifests,
             alivePids: alivePids,
             authorizedOrphanSources: authSnapshot.enabledSources.subtracting([.antigravity]),
-            now: now
+            now: now,
+            manifestsAreLatest: true
         )
         // Resolve metadata and TPS ONLY after delegation reconciliation (P1-5: draining/waiting/faulted
         // Claude or Codex sessions never pollute live TPS!).
@@ -889,7 +903,7 @@ final class SessionMonitor {
             enabledSources: authSnapshot.enabledSources,
             sourceAuthEpoch: authSnapshot.epoch,
             rawObservedSessions: built,
-            delegationManifests: delegationManifests,
+            delegationManifests: latestDelegationManifests,
             alivePids: alivePids
         )
     }
@@ -907,25 +921,52 @@ final class SessionMonitor {
         var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN)), ttyBuf = [CChar](repeating: 0, count: 64)
         var table: [Int: SessionLogic.ProcRow] = [:]
         var startTimes: [Int: Double] = [:]
+        var nextExecCache: [Int: ProcExecCacheEntry] = [:]
         table.reserveCapacity(limit)
         startTimes.reserveCapacity(limit)
+        nextExecCache.reserveCapacity(limit)
+        let uptime = ProcessInfo.processInfo.systemUptime
 
         for i in 0..<limit where pids[i] > 0 {
-            let pid = pids[i], pathLen = Int(proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)))
-            let execPath = pathLen > 0 ? Self.cString(fromPath: pathBuf, count: pathLen) : nil
+            let pid = pids[i]
+            let pidInt = Int(pid)
             var bsd = proc_bsdinfo()
             if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSz) == bsdSz {
-                let name = Self.cString(fromTuple: &bsd.pbi_name)
-                table[Int(pid)] = SessionLogic.ProcRow(ppid: Int(bsd.pbi_ppid), tty: resolveTTYName(bsd.e_tdev, &ttyBuf), comm: execPath ?? (!name.isEmpty ? name : Self.cString(fromTuple: &bsd.pbi_comm)))
-                if bsd.pbi_start_tvsec > 0 {
-                    startTimes[Int(pid)] = Double(bsd.pbi_start_tvsec) + Double(bsd.pbi_start_tvusec) * 1e-6
+                let startSec = bsd.pbi_start_tvsec
+                let startUsec = bsd.pbi_start_tvusec
+                let comm: String
+                if let hit = procExecCache[pidInt],
+                   withUnsafeBytes(of: &bsd.pbi_name, { name in
+                       withUnsafeBytes(of: &bsd.pbi_comm) { short in
+                           hit.matches(startSec: startSec, startUsec: startUsec, name: name, comm: short, uptime: uptime)
+                       }
+                   }) {
+                    comm = hit.path
+                    nextExecCache[pidInt] = hit
+                } else {
+                    let pathLen = Int(proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)))
+                    let result = ProcExecCacheEntry.resolve(
+                        startSec: startSec, startUsec: startUsec,
+                        name: Self.cString(fromTuple: &bsd.pbi_name), comm: Self.cString(fromTuple: &bsd.pbi_comm),
+                        verifiedPath: pathLen > 0 ? Self.cString(fromPath: pathBuf, count: pathLen) : nil,
+                        uptime: uptime
+                    )
+                    comm = result.command
+                    if let entry = result.entry { nextExecCache[pidInt] = entry }
+                }
+                table[pidInt] = SessionLogic.ProcRow(ppid: Int(bsd.pbi_ppid), tty: resolveTTYName(bsd.e_tdev, &ttyBuf), comm: comm)
+                if startSec > 0 {
+                    startTimes[pidInt] = Double(startSec) + Double(startUsec) * 1e-6
                 }
             } else {
                 var short = proc_bsdshortinfo()
                 guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short, shortSz) == shortSz else { continue }
-                table[Int(pid)] = SessionLogic.ProcRow(ppid: Int(short.pbsi_ppid), tty: "??", comm: execPath ?? Self.cString(fromTuple: &short.pbsi_comm))
+                let pathLen = Int(proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)))
+                let execPath = pathLen > 0 ? Self.cString(fromPath: pathBuf, count: pathLen) : nil
+                table[pidInt] = SessionLogic.ProcRow(ppid: Int(short.pbsi_ppid), tty: "??", comm: execPath ?? Self.cString(fromTuple: &short.pbsi_comm))
             }
         }
+        procExecCache = nextExecCache
         return (table, startTimes)
     }
 
@@ -949,13 +990,14 @@ final class SessionMonitor {
         let wantClaude = enabledSources.contains(.claudeCode)
         for (pid, row) in procTable {
             let comm = row.comm
-            if wantAGY, (comm as NSString).lastPathComponent == "agy" || comm.hasSuffix("/agy") {
+            if wantAGY && SessionLogic.isAGYBinaryName(comm: comm) {
                 if processExists(pid) { out.agyPids.append(pid) }
             } else if wantCodex && SessionLogic.isCodexProcess(comm: comm) {
                 if processExists(pid) { out.codexPids.append(pid) }
             } else if wantClaude && SessionLogic.isClaudeProcess(comm: comm) {
                 if processExists(pid) { out.claudePids.append(pid) }
-            } else if !comm.contains(".app/Contents/Frameworks/"), let bundle = SessionLogic.appBundlePath(fromExecPath: comm) {
+            } else if SessionLogic.utf8ContainsExactASCII(comm.utf8, Self.frameworksMarkerBytes) == nil,
+                      let bundle = SessionLogic.appBundlePath(fromExecPath: comm) {
                 let lower = bundle.lowercased()
                 if wantAGY && lower.hasSuffix("/antigravity ide.app") { out.ideApp = (pid, bundle) }
                 else if wantAGY && lower.hasSuffix("/antigravity.app") { out.desktopApp = (pid, bundle) }
@@ -1053,35 +1095,34 @@ final class SessionMonitor {
         return entry
     }
 
-    private func loadCachedDelegationManifests() -> [DelegationManifestRecord] {
+    private func loadCachedLatestDelegationManifests(now: Double) -> [DelegationManifestRecord] {
         let dir = AGYLocator.delegationsDir(
             home: homeDir,
             envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
         )
-        guard AppFS.isDir(dir), let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
-            if !delegationManifestCache.isEmpty { delegationManifestCache.removeAll(keepingCapacity: false) }
+        guard let dirSt = AppFS.stat(dir), dirSt.isDir else {
+            delegationDirCache = nil
             return []
         }
-        var seenPaths = Set<String>()
-        var records: [DelegationManifestRecord] = []
-        for name in entries.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
-            let fullPath = (dir as NSString).appendingPathComponent(name)
-            guard let st = AppFS.stat(fullPath), !st.isDir, st.size > 0, st.size <= 256 * 1024 else { continue }
-            seenPaths.insert(fullPath)
-            if let hit = delegationManifestCache[fullPath], hit.size == st.size, hit.mtime == st.mtime {
-                if let rec = hit.record { records.append(rec) }
-                continue
-            }
-            let parsed = (try? Data(contentsOf: URL(fileURLWithPath: fullPath))).flatMap {
-                SessionLogic.parseDelegationManifestJSON($0, expectedFilename: name, manifestDir: dir)
-            }
-            delegationManifestCache[fullPath] = (st.size, st.mtime, parsed)
-            if let rec = parsed { records.append(rec) }
+
+        typealias Cache = DelegationDirectoryCache
+        func stamp(_ stat: AppFS.Stat) -> Cache.Stamp {
+            Cache.Stamp(inode: stat.inode, size: stat.size, mtime: stat.mtime)
         }
-        if delegationManifestCache.count != seenPaths.count {
-            delegationManifestCache = delegationManifestCache.filter { seenPaths.contains($0.key) }
+        let directory = stamp(dirSt)
+        let audit = delegationDirCache?.audit(dirPath: dir, directory: directory, now: now)
+        let listing = audit == .recheck ? nil : AppFS.listDirectoryInodes(at: dir)
+        let targets = Cache.begin(&delegationDirCache, dirPath: dir, directory: directory, now: now, listing: listing)
+        var observations: [String: Cache.File] = [:]
+        for name in targets {
+            let path = (dir as NSString).appendingPathComponent(name)
+            let file = AppFS.stat(path).flatMap { $0.isDir ? nil : stamp($0) }
+            guard delegationDirCache?.needsObservation(name: name, stamp: file) == true else { continue }
+            let data = file?.readableSize == true ? try? Data(contentsOf: URL(fileURLWithPath: path)) : nil
+            observations[name] = .observed(name: name, dirPath: dir, stamp: file, data: data)
         }
-        return records
+        delegationDirCache?.finish(observations, now: now)
+        return delegationDirCache?.latestRecords ?? []
     }
 
     private func locateCodexRolloutJSONL(threadId: String, sessionsDir: String, startedAt: Date?, isCurrent: () -> Bool) -> String? {

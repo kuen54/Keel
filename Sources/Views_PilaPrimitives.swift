@@ -315,7 +315,7 @@ final class PilaGlowDotNSView: NSView {
         pulse.beginTime = gradient.convertTime(now - now.truncatingRemainder(dividingBy: 2 * pulse.duration), from: nil)
         pulse.autoreverses = true
         pulse.repeatCount = .infinity
-        pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         pulse.isRemovedOnCompletion = false
         gradient.add(pulse, forKey: "opacity")
     }

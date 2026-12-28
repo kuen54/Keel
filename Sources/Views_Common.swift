@@ -430,7 +430,7 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
             breathe.duration = 1.8
             breathe.repeatCount = .infinity
             breathe.isRemovedOnCompletion = false
-            breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
             stroke.add(breathe, forKey: "relay")
         }
     }

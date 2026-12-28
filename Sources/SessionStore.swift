@@ -143,14 +143,7 @@ final class SessionStore: ObservableObject {
     private var jumpRequestSeq: UInt64 = 0
     private var inFlightSecondaryFocusSeq: UInt64?
 
-    private struct StandaloneReplayProbeKey: Hashable {
-        let authEpoch: UInt64
-        let source: AgentSource
-        let threadId: String
-    }
-    private static let standaloneProbeTTL: TimeInterval = 15.0
-    private var standalonePlayabilityCache: [StandaloneReplayProbeKey: (playable: Bool, checkedAt: Double)] = [:]
-    private var inFlightStandaloneProbes = Set<StandaloneReplayProbeKey>()
+    private var standaloneProbes = StandaloneReplayProbeState()
     private var replayNavGate = ReplayNavigationGate()
 
     enum SessionFocusIntent {
@@ -164,6 +157,15 @@ final class SessionStore: ObservableObject {
         private var indexGen = 0
         private var authEpoch: UInt64 = 0
         private var navGen: UInt64 = 0
+        private var probeScope: StandaloneReplayProbeState.Scope?
+
+        func setProbeScope(_ scope: StandaloneReplayProbeState.Scope?) {
+            lock.withLock { probeScope = scope }
+        }
+        func matchesProbe(_ scope: StandaloneReplayProbeState.Scope) -> Bool {
+            lock.withLock { probeScope == scope && authEpoch == scope.authEpoch }
+        }
+
         func setTimeline(_ gen: Int, authEpoch epoch: UInt64) {
             lock.withLock { timelineGen = gen; authEpoch = epoch }
         }
@@ -253,10 +255,7 @@ final class SessionStore: ObservableObject {
         })
         assign(\.acousticSnapshot, AcousticSessionSnapshot(waitingIds: waiting, doneUnseenIds: audibleDone))
 
-        // R2 P1-4: Pre-warm background playability cache for verified delegated threads (never blocking UI render).
-        for item in scan.resolution.itemByKey.values {
-            prefetchStandaloneReplayPlayability(for: item)
-        }
+        prefetchStandaloneReplayPlayability(for: scan.resolution)
     }
 
     func startMonitoring() { monitor.start() }
@@ -293,8 +292,8 @@ final class SessionStore: ObservableObject {
         let epoch = sourceAuthEpoch
         replayGenBox.setAuthEpoch(epoch)
         invalidateReplayNavigation(authEpoch: epoch)
-        standalonePlayabilityCache.removeAll(keepingCapacity: false)
-        inFlightStandaloneProbes.removeAll(keepingCapacity: false)
+        standaloneProbes.resetAuthorization(to: epoch)
+        replayGenBox.setProbeScope(standaloneProbes.visibleScope)
         standaloneReplayProbeRevision &+= 1
         monitor.setEnabledSources(normalized, authEpoch: epoch)
         replayService.setEnabledSources(normalized, authEpoch: epoch)
@@ -387,9 +386,7 @@ final class SessionStore: ObservableObject {
         })
         assign(\.acousticSnapshot, AcousticSessionSnapshot(waitingIds: waiting, doneUnseenIds: audibleDone))
 
-        for item in prunedResolution.itemByKey.values {
-            prefetchStandaloneReplayPlayability(for: item)
-        }
+        prefetchStandaloneReplayPlayability(for: prunedResolution)
     }
 
     private func cancelInFlightSecondaryFocusIfNeeded() {
@@ -401,9 +398,24 @@ final class SessionStore: ObservableObject {
 
     func markSeen(_ sessionKey: SessionKey) { monitor.markSeen(sessionKey: sessionKey) }
     func markSeen(_ sessionId: String) { monitor.markSeen(sessionId: sessionId) }
-    func trimIdleMemory() { monitor.trimIdleCaches() }
+    func trimIdleMemory() {
+        if standaloneProbes.visibleScope == nil {
+            let keys = liveSnapshot.resolution.itemByKey.values.compactMap(standaloneProbeKey)
+            standaloneProbes.trimIdle(keeping: Set(keys))
+        }
+        monitor.trimIdleCaches()
+    }
+
+    private func setProbeVisibility(_ visible: Bool) {
+        guard standaloneProbes.setVisible(visible) else { return }
+        replayGenBox.setProbeScope(standaloneProbes.visibleScope)
+        if visible {
+            prefetchStandaloneReplayPlayability(for: liveSnapshot.resolution, reason: .panelOpen)
+        }
+    }
 
     func setActive(_ active: Bool) {
+        setProbeVisibility(active)
         if !active {
             setJumpHint(nil)
             cancelInFlightSecondaryFocusIfNeeded()
@@ -412,6 +424,7 @@ final class SessionStore: ObservableObject {
     }
 
     func stopMonitoring() {
+        setProbeVisibility(false)
         cancelInFlightSecondaryFocusIfNeeded()
         invalidateReplayNavigation()
         lastObservedSessions.removeAll(keepingCapacity: false)
@@ -521,59 +534,50 @@ final class SessionStore: ObservableObject {
         openBlackBoxForDelegation(expected.actionFingerprint)
     }
 
-    /// Non-blocking O(1) playability check for standalone child-only Replay (R2 P1-4):
-    /// NEVER scans disk on the UI render thread; populates & refreshes asynchronously on background queue.
+    private func standaloneProbeKey(_ item: DelegationItem) -> SessionKey? {
+        guard enabledSources.contains(item.childSource),
+              let tid = item.verifiedThreadId,
+              !SessionLogic.isSyntheticTemporarySessionId(tid) else { return nil }
+        return SessionKey(source: item.childSource, rawId: tid)
+    }
+
     func canOpenStandaloneDelegationReplay(for item: DelegationItem) -> Bool {
-        guard enabledSources.contains(item.childSource),
-              let tid = item.verifiedThreadId,
-              !SessionLogic.isSyntheticTemporarySessionId(tid) else { return false }
-        let key = StandaloneReplayProbeKey(authEpoch: sourceAuthEpoch, source: item.childSource, threadId: tid)
+        guard let key = standaloneProbeKey(item) else { return false }
+        return standalonePlayability(key, reason: .details, now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    private func prefetchStandaloneReplayPlayability(
+        for resolution: DelegationResolution, reason: StandaloneReplayProbeState.Reason = .prefetch
+    ) {
+        guard standaloneProbes.visibleScope != nil else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        if let hit = standalonePlayabilityCache[key] {
-            if now - hit.checkedAt >= Self.standaloneProbeTTL {
-                scheduleStandaloneReplayProbe(key: key)
-            }
-            return hit.playable
+        for item in resolution.itemByKey.values {
+            guard let key = standaloneProbeKey(item) else { continue }
+            _ = standalonePlayability(key, reason: reason, now: now)
         }
-        scheduleStandaloneReplayProbe(key: key)
-        return false
     }
 
-    func prefetchStandaloneReplayPlayability(for item: DelegationItem) {
-        guard enabledSources.contains(item.childSource),
-              let tid = item.verifiedThreadId,
-              !SessionLogic.isSyntheticTemporarySessionId(tid) else { return }
-        let key = StandaloneReplayProbeKey(authEpoch: sourceAuthEpoch, source: item.childSource, threadId: tid)
-        let now = Date().timeIntervalSinceReferenceDate
-        if let hit = standalonePlayabilityCache[key], now - hit.checkedAt < Self.standaloneProbeTTL { return }
-        scheduleStandaloneReplayProbe(key: key)
-    }
-
-    private func scheduleStandaloneReplayProbe(key: StandaloneReplayProbeKey) {
-        guard !inFlightStandaloneProbes.contains(key) else { return }
-        // Defer state mutation off any active SwiftUI body evaluation pass.
+    /// Reserve in unpublished state during rendering. Dispatch only the actual launch.
+    private func standalonePlayability(
+        _ key: SessionKey, reason: StandaloneReplayProbeState.Reason, now: Double
+    ) -> Bool {
+        let result = standaloneProbes.lookup(key, reason: reason, now: now)
+        guard let ticket = result.probe else { return result.playable }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.sourceAuthEpoch == key.authEpoch,
-                  self.enabledSources.contains(key.source),
-                  !self.inFlightStandaloneProbes.contains(key) else { return }
-            self.inFlightStandaloneProbes.insert(key)
+            guard let self, self.standaloneProbes.launch(ticket) else { return }
             let box = self.replayGenBox
-            let epoch = key.authEpoch
             self.replayService.checkStandaloneReplayPlayableAsync(
                 source: key.source,
-                rawThreadId: key.threadId,
-                isCurrent: { box.matchesAuthEpoch(epoch) }
+                rawThreadId: key.rawId,
+                isCurrent: { box.matchesProbe(ticket.scope) }
             ) { [weak self] playable in
                 guard let self else { return }
-                self.inFlightStandaloneProbes.remove(key)
-                guard self.sourceAuthEpoch == epoch, self.enabledSources.contains(key.source) else { return }
-                let prev = self.standalonePlayabilityCache[key]?.playable
-                self.standalonePlayabilityCache[key] = (playable, Date().timeIntervalSinceReferenceDate)
-                if prev != playable {
+                if self.standaloneProbes.complete(ticket, playable: playable, now: Date().timeIntervalSinceReferenceDate) {
                     self.standaloneReplayProbeRevision &+= 1
                 }
             }
         }
+        return result.playable
     }
 
     /// Re-verifies immutable fingerprint in memory, then asynchronously re-verifies actual step playability
@@ -598,7 +602,7 @@ final class SessionStore: ObservableObject {
             }
             let ticket = replayNavGate.beginRequest()
             replayGenBox.setNavGen(ticket.generation, authEpoch: ticket.authEpoch)
-            let probeKey = StandaloneReplayProbeKey(authEpoch: ticket.authEpoch, source: current.childSource, threadId: tid)
+            let probeKey = SessionKey(source: current.childSource, rawId: tid)
             let box = replayGenBox
             replayService.checkStandaloneReplayPlayableAsync(
                 source: current.childSource,
@@ -608,9 +612,9 @@ final class SessionStore: ObservableObject {
                 guard let self,
                       self.replayNavGate.isCurrent(generation: ticket.generation, authEpoch: ticket.authEpoch),
                       self.sourceAuthEpoch == ticket.authEpoch else { return }
-                let prev = self.standalonePlayabilityCache[probeKey]?.playable
-                self.standalonePlayabilityCache[probeKey] = (playable, Date().timeIntervalSinceReferenceDate)
-                if prev != playable {
+                if self.standaloneProbes.recordClick(
+                    probeKey, authEpoch: ticket.authEpoch, playable: playable, now: Date().timeIntervalSinceReferenceDate
+                ) {
                     self.standaloneReplayProbeRevision &+= 1
                 }
                 guard playable,

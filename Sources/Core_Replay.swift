@@ -4181,6 +4181,104 @@ public enum ReplayStoreEvent: Equatable, Sendable {
 }
 public enum ReplayStoreEffect: Equatable, Sendable { case scanIndex(generation: Int), loadTimeline(missionId: String, generation: Int) }
 
+/// Background playability checks have a shorter lifetime than explicit navigation.
+/// The shell mirrors only the visible scope into the replay queue's cancellation guard.
+struct StandaloneReplayProbeState: Equatable, Sendable {
+    struct Scope: Equatable, Sendable {
+        let authEpoch: UInt64
+        let generation: UInt64
+    }
+
+    struct Ticket: Equatable, Sendable {
+        let scope: Scope
+        let key: SessionKey
+        let sequence: UInt64
+    }
+
+    enum Reason: Equatable, Sendable { case prefetch, panelOpen, details }
+    private enum Phase: Equatable, Sendable { case queued(Ticket), running(Ticket) }
+    private struct Entry: Equatable, Sendable {
+        let playable: Bool
+        let checkedAt: Double
+        let revalidatedIn: Scope?
+
+        func requiresProbe(now: Double, scope: Scope, reason: Reason) -> Bool {
+            let age = now - checkedAt
+            if age < 0 || age >= (playable ? 300 : 20) { return true }
+            return playable && reason != .prefetch && age >= 15 && revalidatedIn != scope
+        }
+    }
+
+    private var authEpoch: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var sequence: UInt64 = 0
+    private var entries: [SessionKey: Entry] = [:]
+    private var pending: [SessionKey: Phase] = [:]
+    private(set) var visibleScope: Scope?
+
+    @discardableResult
+    mutating func setVisible(_ visible: Bool) -> Bool {
+        guard visible != (visibleScope != nil) else { return false }
+        generation &+= 1
+        visibleScope = visible ? Scope(authEpoch: authEpoch, generation: generation) : nil
+        pending.removeAll()
+        return true
+    }
+
+    mutating func resetAuthorization(to epoch: UInt64) {
+        authEpoch = epoch
+        if visibleScope != nil { visibleScope = Scope(authEpoch: epoch, generation: generation) }
+        entries.removeAll()
+        pending.removeAll()
+    }
+
+    mutating func trimIdle(keeping keys: Set<SessionKey>) {
+        guard visibleScope == nil else { return }
+        entries = entries.filter { keys.contains($0.key) }
+    }
+
+    /// Reserve before dispatch so multiple SwiftUI evaluations enqueue only one launch.
+    mutating func lookup(_ key: SessionKey, reason: Reason, now: Double) -> (playable: Bool, probe: Ticket?) {
+        let entry = entries[key]
+        let playable = entry?.playable ?? false
+        guard let scope = visibleScope, pending[key] == nil,
+              entry?.requiresProbe(now: now, scope: scope, reason: reason) != false else {
+            return (playable, nil)
+        }
+        sequence &+= 1
+        let ticket = Ticket(scope: scope, key: key, sequence: sequence)
+        pending[key] = .queued(ticket)
+        return (playable, ticket)
+    }
+
+    mutating func launch(_ ticket: Ticket) -> Bool {
+        guard visibleScope == ticket.scope, pending[ticket.key] == .queued(ticket) else { return false }
+        pending[ticket.key] = .running(ticket)
+        return true
+    }
+
+    /// Return true only if the observable answer changed. A late callback must
+    /// never remove a newer reservation for the same thread.
+    mutating func complete(_ ticket: Ticket, playable: Bool, now: Double) -> Bool {
+        guard visibleScope == ticket.scope, pending[ticket.key] == .running(ticket) else { return false }
+        let previous = entries[ticket.key]?.playable
+        pending[ticket.key] = nil
+        entries[ticket.key] = Entry(playable: playable, checkedAt: now,
+                                    revalidatedIn: previous == true ? ticket.scope : nil)
+        return previous != playable
+    }
+
+    /// Navigation is gated independently and can finish after panel close.
+    mutating func recordClick(_ key: SessionKey, authEpoch: UInt64, playable: Bool, now: Double) -> Bool {
+        guard authEpoch == self.authEpoch else { return false }
+        pending[key] = nil
+        let previous = entries.updateValue(
+            Entry(playable: playable, checkedAt: now, revalidatedIn: visibleScope), forKey: key
+        )
+        return previous?.playable != playable
+    }
+}
+
 /// Latest-wins navigation gate shared across ALL mutually exclusive Replay/Live transitions (R3 P0-1).
 /// Any navigation (opening Black Box, opening delegation replay, selecting a mission, returning to Live,
 /// Notch reveal, or changing enabled sources) invalidates in-flight async standalone replay probes.

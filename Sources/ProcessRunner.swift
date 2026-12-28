@@ -72,6 +72,7 @@ private func posixStat(_ path: String, _ out: inout Darwin.stat) -> Int32 { stat
 enum AppFS {
     struct Stat: Equatable {
         let mtime, birthtime: Double
+        let inode: UInt64
         let size: Int64
         let isDir: Bool
     }
@@ -88,11 +89,28 @@ enum AppFS {
         return Stat(
             mtime: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) * 1e-9,
             birthtime: Double(st.st_birthtimespec.tv_sec) + Double(st.st_birthtimespec.tv_nsec) * 1e-9,
-            size: st.st_size, isDir: (st.st_mode & S_IFMT) == S_IFDIR
+            inode: st.st_ino, size: st.st_size, isDir: (st.st_mode & S_IFMT) == S_IFDIR
         )
     }
 
     static func isDir(_ path: String) -> Bool { stat(path)?.isDir == true }
+
+    /// Read directory-entry identities in one pass, without stat'ing each child.
+    static func listDirectoryInodes(at path: String) -> [String: UInt64]? {
+        guard let directory = Darwin.opendir(path) else { return nil }
+        defer { Darwin.closedir(directory) }
+        var entries: [String: UInt64] = [:]
+        while true {
+            errno = 0
+            guard let entry = Darwin.readdir(directory) else { return errno == 0 ? entries : nil }
+            let count = Int(entry.pointee.d_namlen)
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(bytes: UnsafeRawBufferPointer(start: $0, count: count), encoding: .utf8)
+            }
+            guard let name else { return nil }
+            if name != "." && name != ".." { entries[name] = entry.pointee.d_ino }
+        }
+    }
 
     static func dbWalStamp(at path: String) -> DBWalStamp? {
         guard let db = stat(path), !db.isDir else { return nil }
