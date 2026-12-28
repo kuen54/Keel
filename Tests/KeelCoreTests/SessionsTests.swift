@@ -5,6 +5,16 @@ import Testing
 @Suite("Core_Sessions")
 struct SessionsTests {
 
+    @Test("AGY binary discovery matches the exact case-sensitive last component")
+    func agyBinaryName() {
+        for comm in ["agy", "/usr/local/bin/agy", "/bin/agy/", "agy//", "/bin//agy"] {
+            #expect(SessionLogic.isAGYBinaryName(comm: comm))
+        }
+        for comm in ["/bin/AGY", "/bin/xagy", "/bin/agy-helper", "", "/", "///", "agy ", " agy"] {
+            #expect(!SessionLogic.isAGYBinaryName(comm: comm))
+        }
+    }
+
     @Test("Parses lsof presence/<conv-id>.lock output in both -F field mode and table mode")
     func lsofPresenceModes() {
         let fieldOut = """

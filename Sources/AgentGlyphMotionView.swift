@@ -299,7 +299,8 @@ final class AgentGlyphMotionNSView: NSView {
             animation.duration = duration
             animation.repeatCount = .infinity
             animation.isRemovedOnCompletion = false
-            animation.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            // Ambient 14-19.5pt glyph animations stay smooth at 30fps without locking ProMotion at 120Hz.
+            animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
             target.add(animation, forKey: key)
         }
 

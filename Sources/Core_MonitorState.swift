@@ -99,6 +99,171 @@ public enum SessionMonitorLifecycleMachine {
     }
 }
 
+/// Only verified, path-insensitive system executables enter the path cache. Compare both
+/// kernel names byte-for-byte on hits, without allocating strings for every PID.
+struct ProcExecCacheEntry: Equatable, Sendable {
+    private let startSec, startUsec: UInt64
+    private let name, comm: String
+    private let verifiedAt: TimeInterval
+    let path: String
+
+    static func resolve(startSec: UInt64, startUsec: UInt64, name: String, comm: String,
+                        verifiedPath: String?, uptime: TimeInterval) -> (command: String, entry: Self?) {
+        guard let verifiedPath, !verifiedPath.isEmpty else { return (name.isEmpty ? comm : name, nil) }
+        guard startSec > 0, SessionLogic.isCacheableSystemExecutable(verifiedPath),
+              !SessionLogic.requiresFreshExecPath(name),
+              !SessionLogic.requiresFreshExecPath(comm) else { return (verifiedPath, nil) }
+        return (verifiedPath, Self(startSec: startSec, startUsec: startUsec, name: name,
+                                   comm: comm, verifiedAt: uptime, path: verifiedPath))
+    }
+
+    func matches(startSec: UInt64, startUsec: UInt64, name: some Collection<UInt8>,
+                 comm: some Collection<UInt8>, uptime: TimeInterval) -> Bool {
+        self.startSec == startSec && self.startUsec == startUsec
+            && (0..<25).contains(uptime - verifiedAt)
+            && self.name.utf8.elementsEqual(name.prefix { $0 != 0 })
+            && self.comm.utf8.elementsEqual(comm.prefix { $0 != 0 })
+    }
+}
+
+/// A listing determines membership. Only verified file observations contribute
+/// records. Both indexes below are derived from the table and updated together.
+struct DelegationDirectoryCache: Equatable, Sendable {
+    struct Stamp: Equatable, Sendable {
+        let inode: UInt64
+        let size: Int64
+        let mtime: Double
+
+        var readableSize: Bool { size > 0 && size <= 256 * 1024 }
+    }
+
+    enum File: Equatable, Sendable {
+        case verified(Stamp, DelegationManifestRecord)
+        case parseFailed(Stamp)
+        case unreadableTransient
+
+        var stamp: Stamp? {
+            switch self {
+            case .verified(let stamp, _), .parseFailed(let stamp): return stamp
+            case .unreadableTransient: return nil
+            }
+        }
+
+        var record: DelegationManifestRecord? {
+            guard case .verified(_, let record) = self else { return nil }
+            return record
+        }
+
+        func needsRecheck(now: Double) -> Bool {
+            guard let record, record.state.isTerminal,
+                  let time = record.endedAtEpoch ?? record.lastEventAtEpoch ?? record.startedAtEpoch,
+                  time.isFinite, now.isFinite else { return true }
+            return now - time <= 300
+        }
+
+        static func observed(name: String, dirPath: String, stamp: Stamp?, data: Data?) -> File {
+            guard let stamp, stamp.readableSize, let data, data.count == stamp.size else {
+                return .unreadableTransient
+            }
+            guard let record = SessionLogic.parseDelegationManifestJSON(
+                data, expectedFilename: name, manifestDir: dirPath
+            ) else { return .parseFailed(stamp) }
+            return .verified(stamp, record)
+        }
+    }
+
+    enum Audit: Equatable, Sendable { case full, incremental, recheck }
+    private let dirPath: String
+    private var directory: Stamp
+    private(set) var lastFullCheckAt: Double
+    private(set) var files: [String: File] = [:]
+    private(set) var latestRecords: [DelegationManifestRecord] = []
+    private(set) var recheckFilenames: Set<String> = []
+
+    func audit(dirPath: String, directory: Stamp, now: Double) -> Audit {
+        guard dirPath == self.dirPath, directory.inode == self.directory.inode,
+              (0..<60).contains(now - lastFullCheckAt) else { return .full }
+        return directory == self.directory ? .recheck : .incremental
+    }
+
+    /// A missing required listing invalidates the entire snapshot, even when
+    /// the directory itself can still be stat'ed.
+    static func begin(_ cache: inout Self?, dirPath: String, directory: Stamp, now: Double,
+                      listing: [String: UInt64]?) -> Set<String> {
+        let audit = cache?.audit(dirPath: dirPath, directory: directory, now: now) ?? .full
+        var replacements: Set<String> = []
+        if audit != .recheck {
+            guard let listing else {
+                cache = nil
+                return []
+            }
+            if cache?.dirPath != dirPath || cache?.directory.inode != directory.inode {
+                cache = Self(dirPath: dirPath, directory: directory, lastFullCheckAt: now)
+            }
+            cache?.directory = directory
+            if audit == .full { cache?.lastFullCheckAt = now }
+            let manifests = listing.filter { $0.key.hasSuffix(".json") && !$0.key.hasPrefix(".") }
+            replacements = cache?.reconcile(manifests) ?? []
+            if audit == .full {
+                cache?.rebuildRechecks(now: now)
+                return Set(manifests.keys)
+            }
+        }
+        // Expiration applies to the previous file, never to its replacement.
+        cache?.expireTerminals(now: now)
+        return (cache?.recheckFilenames ?? []).union(replacements)
+    }
+
+    private mutating func reconcile(_ manifests: [String: UInt64]) -> Set<String> {
+        let removed = files.keys.filter { manifests[$0] == nil }
+        for name in removed {
+            files.removeValue(forKey: name)
+            recheckFilenames.remove(name)
+        }
+        if !removed.isEmpty { rebuildLatest() }
+        var replacements: Set<String> = []
+        for (name, inode) in manifests {
+            if let file = files[name] {
+                if let stamp = file.stamp, stamp.inode != inode { replacements.insert(name) }
+            } else {
+                files[name] = .unreadableTransient
+                recheckFilenames.insert(name)
+            }
+        }
+        return replacements
+    }
+
+    private mutating func expireTerminals(now: Double) {
+        for name in recheckFilenames where files[name]?.needsRecheck(now: now) == false {
+            recheckFilenames.remove(name)
+        }
+    }
+
+    private mutating func rebuildRechecks(now: Double) {
+        recheckFilenames = Set(files.compactMap { $0.value.needsRecheck(now: now) ? $0.key : nil })
+    }
+
+    func needsObservation(name: String, stamp: Stamp?) -> Bool {
+        guard let stamp, stamp.readableSize else { return files[name] != .unreadableTransient }
+        return files[name]?.stamp != stamp
+    }
+
+    mutating func finish(_ observations: [String: File], now: Double) {
+        var recordsChanged = false
+        for (name, file) in observations where files.index(forKey: name) != nil {
+            if files[name]?.record != file.record { recordsChanged = true }
+            files[name] = file
+            if file.needsRecheck(now: now) { recheckFilenames.insert(name) }
+            else { recheckFilenames.remove(name) }
+        }
+        if recordsChanged { rebuildLatest() }
+    }
+
+    private mutating func rebuildLatest() {
+        latestRecords = SessionLogic.latestDelegations(files.values.compactMap(\.record))
+    }
+}
+
 public struct FSEventsThrottleState: Equatable, Sendable {
     public let debounceSeconds, minGapSeconds: TimeInterval
     public private(set) var lastRefreshTriggeredAt: Date?

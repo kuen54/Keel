@@ -919,47 +919,271 @@ public enum SessionLogic {
     }
     public static func freshness(_ s: SessionInfo) -> Double { max(s.updatedAt ?? 0, s.statusUpdatedAt ?? 0, s.startedAt ?? 0) }
 
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+    }
+
+    private static func trimmedUTF8Slice(_ s: String) -> Substring.UTF8View {
+        let u = s.utf8
+        var start = u.startIndex
+        var end = u.endIndex
+        while start < end && isASCIIWhitespace(u[start]) { start = u.index(after: start) }
+        while end > start {
+            let prev = u.index(before: end)
+            if isASCIIWhitespace(u[prev]) { end = prev } else { break }
+        }
+        if start < end && (u[start] >= 0x80 || u[u.index(before: end)] >= 0x80) {
+            return CoreKit.trim(s)[...].utf8
+        }
+        return u[start..<end]
+    }
+
+    private static func utf8LastPathComponent(_ u: Substring.UTF8View) -> Substring.UTF8View {
+        var end = u.endIndex
+        while end > u.startIndex {
+            let prev = u.index(before: end)
+            if u[prev] == 0x2F { end = prev } else { break }
+        }
+        if end == u.startIndex { return u.isEmpty ? u : u[u.startIndex..<u.index(after: u.startIndex)] }
+        var cur = end
+        while cur > u.startIndex {
+            let prev = u.index(before: cur)
+            if u[prev] == 0x2F { return u[cur..<end] }
+            cur = prev
+        }
+        return u[u.startIndex..<end]
+    }
+
+    private static func utf8EqualsLowerASCII(_ u: Substring.UTF8View, _ target: [UInt8]) -> Bool {
+        guard u.count == target.count else { return false }
+        var i = u.startIndex
+        for b in target {
+            if asciiLower(u[i]) != b { return false }
+            i = u.index(after: i)
+        }
+        return true
+    }
+
+    private static func utf8HasPrefixLowerASCII(_ u: Substring.UTF8View, _ prefix: [UInt8]) -> Bool {
+        guard u.count >= prefix.count else { return false }
+        var i = u.startIndex
+        for b in prefix {
+            if asciiLower(u[i]) != b { return false }
+            i = u.index(after: i)
+        }
+        return true
+    }
+
+    private static func utf8HasSuffixLowerASCII(_ u: Substring.UTF8View, _ suffix: [UInt8]) -> Bool {
+        guard u.count >= suffix.count else { return false }
+        var i = u.index(u.endIndex, offsetBy: -suffix.count)
+        for b in suffix {
+            if asciiLower(u[i]) != b { return false }
+            i = u.index(after: i)
+        }
+        return true
+    }
+
+    private static func utf8HasSuffixExactASCII(_ u: Substring.UTF8View, _ suffix: [UInt8]) -> Bool {
+        guard u.count >= suffix.count else { return false }
+        var i = u.index(u.endIndex, offsetBy: -suffix.count)
+        for b in suffix {
+            if u[i] != b { return false }
+            i = u.index(after: i)
+        }
+        return true
+    }
+
+    private static func utf8ContainsLowerASCII(_ u: Substring.UTF8View, _ needle: [UInt8]) -> Bool {
+        let n = needle.count
+        guard n > 0 else { return true }
+        let total = u.count
+        guard total >= n else { return false }
+        let first = needle[0]
+        var cur = u.startIndex
+        var remaining = total
+        while remaining >= n {
+            if asciiLower(u[cur]) == first {
+                var a = u.index(after: cur)
+                var matched = true
+                var j = 1
+                while j < n {
+                    if asciiLower(u[a]) != needle[j] { matched = false; break }
+                    a = u.index(after: a)
+                    j &+= 1
+                }
+                if matched { return true }
+            }
+            cur = u.index(after: cur)
+            remaining &-= 1
+        }
+        return false
+    }
+
+    static func utf8ContainsExactASCII(_ u: String.UTF8View, _ needle: [UInt8]) -> String.UTF8View.Index? {
+        let n = needle.count
+        guard n > 0 else { return u.startIndex }
+        let total = u.count
+        guard total >= n else { return nil }
+        let first = needle[0]
+        var cur = u.startIndex
+        var remaining = total
+        while remaining >= n {
+            if u[cur] == first {
+                var a = u.index(after: cur)
+                var matched = true
+                var j = 1
+                while j < n {
+                    if u[a] != needle[j] { matched = false; break }
+                    a = u.index(after: a)
+                    j &+= 1
+                }
+                if matched { return cur }
+            }
+            cur = u.index(after: cur)
+            remaining &-= 1
+        }
+        return nil
+    }
+
+    private static let dotLockBytes: [UInt8] = Array(".lock".utf8)
+    private static let slashPresenceBytes: [UInt8] = Array("/presence".utf8)
+    private static let dotAppSlashBytes: [UInt8] = Array(".app/".utf8)
+    private static let dotAppBytes: [UInt8] = Array(".app".utf8)
+    private static let agyAppBytes: [UInt8] = Array("/antigravity.app/".utf8)
+    private static let agyIdeAppBytes: [UInt8] = Array("/antigravity ide.app/".utf8)
+    private static let agyBaseBytes: [UInt8] = Array("agy".utf8)
+    private static let antigravityBaseBytes: [UInt8] = Array("antigravity".utf8)
+    private static let antigravityCliBaseBytes: [UInt8] = Array("antigravity-cli".utf8)
+    private static let codexAppSuffixBytes: [UInt8] = Array("/codex.app/contents/macos/codex".utf8)
+    private static let codexBaseBytes: [UInt8] = Array("codex".utf8)
+    private static let codexCliBaseBytes: [UInt8] = Array("codex-cli".utf8)
+    private static let codexDashPrefixBytes: [UInt8] = Array("codex-".utf8)
+    private static let darwinBytes: [UInt8] = Array("darwin".utf8)
+    private static let appleBytes: [UInt8] = Array("apple".utf8)
+    private static let aarch64Bytes: [UInt8] = Array("aarch64".utf8)
+    private static let x8664Bytes: [UInt8] = Array("x86_64".utf8)
+    private static let codexCliAppBytes: [UInt8] = Array("/codexcli.app/contents/macos/codex".utf8)
+    private static let claudeAppBytes: [UInt8] = Array("/claude.app/".utf8)
+    private static let claudeBaseBytes: [UInt8] = Array("claude".utf8)
+    private static let claudeCodeBaseBytes: [UInt8] = Array("claude-code".utf8)
+    private static let claudeVersionsBytes: [UInt8] = Array("/claude/versions/".utf8)
+    private static let claudeCodeDirBytes: [UInt8] = Array("/claude-code/".utf8)
+    private static let chatGPTBytes = Array("chatgpt".utf8)
+
+    static func isAGYBinaryName(comm: String) -> Bool {
+        utf8LastPathComponent(comm[...].utf8).elementsEqual(agyBaseBytes)
+    }
+
+    /// Limit reuse to canonical system locations. A launcher can keep both
+    /// kernel names across execve, even when its new path identifies an agent.
+    static func isCacheableSystemExecutable(_ path: String) -> Bool {
+        guard path.hasPrefix("/System/Library/") || path.hasPrefix("/System/Applications/")
+                || path.hasPrefix("/usr/libexec/") else { return false }
+        return !path.hasSuffix("/") && !path.contains("//") && !path.contains("/.")
+            && path != "/usr/libexec/xpcproxy" && !requiresFreshExecPath(path)
+    }
+
+    /// Conservative cache exclusion, not process classification. Kernel names can
+    /// be truncated, and native Claude may expose only a version like "2.1.83".
+    static func requiresFreshExecPath(_ nameOrPath: String) -> Bool {
+        let u = trimmedUTF8Slice(nameOrPath)
+        let base = utf8LastPathComponent(u)
+        if let first = base.first {
+            if (48...57).contains(first) { return true }
+            if asciiLower(first) == 0x76, let next = base.dropFirst().first, (48...57).contains(next) { return true }
+        }
+        return utf8HasPrefixLowerASCII(base, agyBaseBytes)
+            || utf8ContainsLowerASCII(u, codexBaseBytes)
+            || utf8ContainsLowerASCII(u, claudeBaseBytes)
+            || utf8ContainsLowerASCII(u, antigravityBaseBytes)
+            || utf8ContainsLowerASCII(u, chatGPTBytes)
+    }
+
+    @inline(__always)
+    private static func isValidLockStemByte(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2D || b == 0x5F
+    }
+
     public static func conversationId(fromLockPath path: String) -> String? {
-        let trimmed = CoreKit.trim(path)
-        guard trimmed.hasSuffix(".lock") else { return nil }
-        let file = (trimmed as NSString).lastPathComponent
-        guard !file.hasPrefix(".") else { return nil }
-        let stem = String(file.dropLast(5))
-        return (!stem.isEmpty && stem.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-" || $0.isLetter || $0.isNumber || $0 == "_") }) ? stem : nil
+        let u = trimmedUTF8Slice(path)
+        guard utf8HasSuffixExactASCII(u, dotLockBytes) else { return nil }
+        var fileStart = u.endIndex
+        while fileStart > u.startIndex {
+            let prev = u.index(before: fileStart)
+            if u[prev] == 0x2F { break }
+            fileStart = prev
+        }
+        let stemEnd = u.index(u.endIndex, offsetBy: -5)
+        guard fileStart < stemEnd, u[fileStart] != 0x2E else { return nil }
+        var i = fileStart
+        while i < stemEnd {
+            if !isValidLockStemByte(u[i]) { return nil }
+            i = u.index(after: i)
+        }
+        return String(decoding: u[fileStart..<stemEnd], as: UTF8.self)
     }
     public static func extractPresenceLockId(fromPath path: String) -> String? {
-        let trimmed = CoreKit.trim(path)
-        guard !trimmed.isEmpty, trimmed.contains("/presence/"), trimmed.hasSuffix(".lock"),
-              ((trimmed as NSString).deletingLastPathComponent as NSString).lastPathComponent == "presence" else { return nil }
-        return conversationId(fromLockPath: trimmed)
+        let u = trimmedUTF8Slice(path)
+        guard u.count > 15, utf8HasSuffixExactASCII(u, dotLockBytes) else { return nil }
+        var lastSlash = u.endIndex
+        var foundSlash = false
+        while lastSlash > u.startIndex {
+            lastSlash = u.index(before: lastSlash)
+            if u[lastSlash] == 0x2F { foundSlash = true; break }
+        }
+        guard foundSlash else { return nil }
+        var dirEnd = lastSlash
+        while dirEnd > u.startIndex {
+            let prev = u.index(before: dirEnd)
+            if u[prev] == 0x2F { dirEnd = prev } else { break }
+        }
+        guard utf8HasSuffixExactASCII(u[u.startIndex..<dirEnd], slashPresenceBytes) else { return nil }
+        let fileStart = u.index(after: lastSlash)
+        let stemEnd = u.index(u.endIndex, offsetBy: -5)
+        guard fileStart < stemEnd, u[fileStart] != 0x2E else { return nil }
+        var i = fileStart
+        while i < stemEnd {
+            if !isValidLockStemByte(u[i]) { return nil }
+            i = u.index(after: i)
+        }
+        return String(decoding: u[fileStart..<stemEnd], as: UTF8.self)
     }
     public static func isAGYProcess(comm: String) -> Bool {
-        let trimmed = CoreKit.trim(comm)
-        let base = (trimmed as NSString).lastPathComponent.lowercased()
-        if base == "agy" || base == "antigravity" || base == "antigravity-cli" { return true }
-        let low = trimmed.lowercased()
-        return low.contains("/antigravity.app/") || low.contains("/antigravity ide.app/")
+        let u = trimmedUTF8Slice(comm)
+        guard !u.isEmpty else { return false }
+        let base = utf8LastPathComponent(u)
+        if utf8EqualsLowerASCII(base, agyBaseBytes)
+            || utf8EqualsLowerASCII(base, antigravityBaseBytes)
+            || utf8EqualsLowerASCII(base, antigravityCliBaseBytes) { return true }
+        return utf8ContainsLowerASCII(u, agyAppBytes) || utf8ContainsLowerASCII(u, agyIdeAppBytes)
     }
     public static func isCodexProcess(comm: String) -> Bool {
-        let trimmed = CoreKit.trim(comm)
-        guard !trimmed.isEmpty else { return false }
-        let low = trimmed.lowercased()
-        if low.hasSuffix("/codex.app/contents/macos/codex") { return false }
-        let base = (trimmed as NSString).lastPathComponent.lowercased()
-        if base == "codex" || base == "codex-cli" { return true }
-        if base.hasPrefix("codex-") && (base.contains("darwin") || base.contains("apple") || base.contains("aarch64") || base.contains("x86_64")) {
+        let u = trimmedUTF8Slice(comm)
+        guard !u.isEmpty else { return false }
+        if utf8HasSuffixLowerASCII(u, codexAppSuffixBytes) { return false }
+        let base = utf8LastPathComponent(u)
+        if utf8EqualsLowerASCII(base, codexBaseBytes) || utf8EqualsLowerASCII(base, codexCliBaseBytes) { return true }
+        if utf8HasPrefixLowerASCII(base, codexDashPrefixBytes)
+            && (utf8ContainsLowerASCII(base, darwinBytes) || utf8ContainsLowerASCII(base, appleBytes)
+                || utf8ContainsLowerASCII(base, aarch64Bytes) || utf8ContainsLowerASCII(base, x8664Bytes)) {
             return true
         }
-        return low.contains("/codexcli.app/contents/macos/codex")
+        return utf8ContainsLowerASCII(u, codexCliAppBytes)
     }
     public static func isClaudeProcess(comm: String) -> Bool {
-        let trimmed = CoreKit.trim(comm)
-        guard !trimmed.isEmpty else { return false }
-        let low = trimmed.lowercased()
-        if low.contains("/claude.app/") { return false }
-        let base = (trimmed as NSString).lastPathComponent.lowercased()
-        if base == "claude" || base == "claude-code" { return true }
-        return low.contains("/claude/versions/") || low.contains("/claude-code/")
+        let u = trimmedUTF8Slice(comm)
+        guard !u.isEmpty else { return false }
+        if utf8ContainsLowerASCII(u, claudeAppBytes) { return false }
+        let base = utf8LastPathComponent(u)
+        if utf8EqualsLowerASCII(base, claudeBaseBytes) || utf8EqualsLowerASCII(base, claudeCodeBaseBytes) { return true }
+        return utf8ContainsLowerASCII(u, claudeVersionsBytes) || utf8ContainsLowerASCII(u, claudeCodeDirBytes)
     }
     public static func isCodexDesktopApp(pathOrBundleId: String) -> Bool {
         let low = CoreKit.trim(pathOrBundleId).lowercased()
@@ -1319,8 +1543,11 @@ public enum SessionLogic {
     }
 
     public static func appBundlePath(fromExecPath path: String) -> String? {
-        if let r = path.range(of: ".app/") { return String(path[..<path.index(r.lowerBound, offsetBy: 4)]) }
-        return path.hasSuffix(".app") ? path : nil
+        let u = path.utf8
+        if let idx = utf8ContainsExactASCII(u, dotAppSlashBytes) {
+            return String(path[..<u.index(idx, offsetBy: 4)])
+        }
+        return utf8HasSuffixExactASCII(u[...], dotAppBytes) ? path : nil
     }
     public static func isMultiplexer(comm: String) -> Bool {
         let base = (comm as NSString).lastPathComponent.lowercased()
@@ -2429,7 +2656,8 @@ public enum SessionLogic {
         authorizedOrphanSources: Set<AgentSource>,
         now: Double,
         stallThresholdSeconds: Double = 180.0,
-        recentFaultWindowSeconds: Double = 120.0
+        recentFaultWindowSeconds: Double = 120.0,
+        manifestsAreLatest: Bool = false
     ) -> DelegationResolution {
         var originalParentStates: [SessionKey: OriginalParentState] = [:]
         var originalParentActivities: [SessionKey: String] = [:]
@@ -2460,7 +2688,7 @@ public enum SessionLogic {
         let agyKeys = Set(agyParents.map(\.sessionKey))
         let agyByKey = Dictionary(agyParents.map { ($0.sessionKey, $0) }, uniquingKeysWith: { a, _ in a })
 
-        let uniqueManifests = latestDelegations(manifests)
+        let uniqueManifests = manifestsAreLatest ? manifests : latestDelegations(manifests)
         let matches = delegationBindings(sessions: sessions, latest: uniqueManifests)
 
         struct SurfaceableManifest {
