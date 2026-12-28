@@ -519,3 +519,15 @@ struct NotchStateTests {
         #expect(state.phase == .open)
     }
 }
+
+extension NotchStateTests {
+    @Test("Pila notch ears switch wordmark and date placement at 96pt including camera clearance")
+    func pilaEarGeometry() {
+        for (camera, width) in [(288.0, 60.0), (218, 95), (216, 96), (184, 112), (0, 160), (520, 0)] {
+            let ears = PilaNotchEars(cameraWidth: camera)
+            #expect(ears.width == width)
+            #expect(ears.showsWordmark == (width >= 96))
+            #expect(ears.compactDate == (width < 96))
+        }
+    }
+}

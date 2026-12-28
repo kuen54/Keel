@@ -127,20 +127,6 @@ struct LogoShape: Shape {
     func path(in rect: CGRect) -> SwiftUI.Path { AGYLogo.swiftUIPath(in: rect) }
 }
 
-// Keep router ownership one level below the shell whose methods the actions
-// capture. Otherwise the router retains a copy of its own @StateObject.
-struct PilaRouteHost<Lifetime: ObservableObject, Content: View>: View {
-    @StateObject private var lifetime: Lifetime
-    private let content: (Lifetime) -> Content
-
-    init(_ lifetime: @autoclosure @escaping () -> Lifetime, @ViewBuilder content: @escaping (Lifetime) -> Content) {
-        _lifetime = StateObject(wrappedValue: lifetime())
-        self.content = content
-    }
-
-    var body: some View { content(lifetime) }
-}
-
 // MARK: - Source command strip
 
 // Chrome reads the structural snapshot (including relay counts) and source
@@ -175,6 +161,37 @@ struct SessionChrome: DynamicProperty {
     }
 }
 
+extension UsageStore {
+    var chromeUsageSplit: UsageSourceSplitSummary? {
+        let metric = selectedTab
+        guard metric == .cost || metric == .tokens, dataSources.activeSources.count >= 2 else { return nil }
+        let current = isCurrentMonth
+        let scope: UsagePeriodScope = current ? selectedPeriodScope : .month
+        let usage: PeriodUsage
+        if current {
+            guard let bundle = effectiveCurrentMonthPhase.value else { return nil }
+            usage = scope == .today ? bundle.today : (scope == .week ? bundle.week : bundle.month)
+        } else {
+            guard let bundle = effectiveHistoricalMonthPhase.value else { return nil }
+            usage = bundle.month
+        }
+        let breakdown = activeUsageAttribution(for: scope, isCurrentMonth: current)
+        guard breakdown.requestedSources == dataSources.activeSources else { return nil }
+        return UsageSourceSplitSummary(metric: metric, usage: usage, breakdown: breakdown)
+    }
+
+    func chromeStatusLabel(_ state: AgentLiveIndicatorState, summary: UsageSourceSplitSummary?, loc: Localizer) -> String {
+        switch state.dot {
+        case .errorRed: return loc("sourceError")
+        case .waitingAmber: return loc("sourceWaiting")
+        case .doneUnseenGreen: return loc("badgeDone")
+        case .none:
+            if state.isBusy { return loc("sourceBusy") }
+            return summary?.percentage(state.source) ?? loc("sourceIdle")
+        }
+    }
+}
+
 struct AgentCommandStrip: View {
     @ObservedObject var store: UsageStore
     @SessionChrome var sessionStore: SessionStore
@@ -187,7 +204,7 @@ struct AgentCommandStrip: View {
 
     var body: some View {
         let sources = store.dataSources.orderedEnabledSources
-        let summary = usageSplit
+        let summary = store.chromeUsageSplit
         HStack(spacing: 0) {
             ForEach(sources, id: \.self) { source in
                 if let index = sources.firstIndex(of: source), index > 0 {
@@ -196,9 +213,8 @@ struct AgentCommandStrip: View {
                 let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
                 let selected = store.dataSources.isActive(source)
                 let ink = selected ? theme.inkPrimary : (hovered == source ? theme.inkSecondary : theme.inkMuted.opacity(0.42))
-                let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, statusLabel(status, summary: summary))
-                // Reduced motion still breathes. Pila reserves continuous motion for the page.
-                AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
+                let help = String(format: loc("sourceToggleHelpFmt"), source.displayName, store.chromeStatusLabel(status, summary: summary, loc: loc))
+                AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
                                      isActive: selected, size: iconSize, color: ink, dotSize: 4.5)
                     .frame(height: 20)
                     .modifier(TelemetryStaticSafeActionModifier(
@@ -211,35 +227,6 @@ struct AgentCommandStrip: View {
                             else { store.toggleActiveSource(source) }
                         }))
             }
-        }
-    }
-
-    private var usageSplit: UsageSourceSplitSummary? {
-        let metric = store.selectedTab
-        guard metric == .cost || metric == .tokens, store.dataSources.activeSources.count >= 2 else { return nil }
-        let current = store.isCurrentMonth
-        let scope: UsagePeriodScope = current ? store.selectedPeriodScope : .month
-        let usage: PeriodUsage
-        if current {
-            guard let bundle = store.effectiveCurrentMonthPhase.value else { return nil }
-            usage = scope == .today ? bundle.today : (scope == .week ? bundle.week : bundle.month)
-        } else {
-            guard let bundle = store.effectiveHistoricalMonthPhase.value else { return nil }
-            usage = bundle.month
-        }
-        let breakdown = store.activeUsageAttribution(for: scope, isCurrentMonth: current)
-        guard breakdown.requestedSources == store.dataSources.activeSources else { return nil }
-        return UsageSourceSplitSummary(metric: metric, usage: usage, breakdown: breakdown)
-    }
-
-    private func statusLabel(_ state: AgentLiveIndicatorState, summary: UsageSourceSplitSummary?) -> String {
-        switch state.dot {
-        case .errorRed: return loc("sourceError")
-        case .waitingAmber: return loc("sourceWaiting")
-        case .doneUnseenGreen: return loc("badgeDone")
-        case .none:
-            if state.isBusy { return loc("sourceBusy") }
-            return summary?.percentage(state.source) ?? loc("sourceIdle")
         }
     }
 
@@ -279,7 +266,7 @@ struct SingleSourceHeader: View {
     var body: some View {
         let status = sessionStore.sourceLiveStatuses[source] ?? AgentLiveIndicatorState(source: source)
         HStack(spacing: 6) {
-            AgentGlyphMotionView(kind: .agent(source), isBusy: theme.visualMode != .pila && status.isBusy, dot: status.dot,
+            AgentGlyphMotionView(kind: .agent(source), isBusy: status.isBusy, dot: status.dot,
                                  size: 13.5, color: theme.inkPrimary, dotSize: 4.5)
             monoText("KEEL", 10.5, weight: .medium, color: theme.inkPrimary, tracking: 1.6)
         }
@@ -296,7 +283,7 @@ struct RelayMicroBridgeView: View {
 
     var body: some View {
         let chevron = RelayChevron(forward: forward)
-        if theme.visualMode != .pila && visible && !isStatic && !reduced && !systemReduced {
+        if visible && !isStatic && !reduced && !systemReduced {
             AnimatedRelayChevron(chevron: chevron, ink: theme.inkSecondary)
         } else {
             chevron.stroke(theme.inkSecondary.opacity(0.55), style: RelayChevron.strokeStyle)
@@ -438,11 +425,7 @@ private struct AnimatedRelayChevron: NSViewRepresentable {
 
 extension AGYTheme {
     func collapsedLogoInk(isBusy: Bool) -> Color {
-        switch visualMode {
-        case .pila: return isBusy ? pila.glowBlue : inkPrimary
-        case .classic, .instrument:
-            return isNotch ? accent : Color(rgb: isDark ? 0x4F7CFF : 0x2648FF)
-        }
+        isNotch ? accent : Color(rgb: isDark ? 0x4F7CFF : 0x2648FF)
     }
 }
 
@@ -1284,8 +1267,7 @@ struct TelemetrySkeleton: View {
     var body: some View {
         switch theme.visualMode {
         case .pila:
-            PilaSkeletonCard()
-                .padding(.horizontal, 12).padding(.vertical, 8)
+            PilaShellSkeleton()
         case .classic, .instrument:
             legacyBody
         }
@@ -1354,10 +1336,7 @@ struct TelemetryStateBox: View {
     var body: some View {
         switch theme.visualMode {
         case .pila:
-            let warning = icon == "exclamationmark.triangle"
-            PilaStateCard(glyph: warning ? .flag : .directory, title: pilaTitle ?? text,
-                          description: pilaTitle == nil ? nil : text, onRetry: retryAction)
-                .padding(.horizontal, 12).padding(.vertical, 8)
+            PilaShellState(warning: icon == "exclamationmark.triangle", title: pilaTitle, text: text, retry: retryAction)
         case .classic, .instrument:
             legacyBody
         }
@@ -1525,11 +1504,7 @@ struct ToolbarIconButton: View {
         .frame(width: 24, height: 22)
         .background {
             if hovering {
-                switch theme.visualMode {
-                case .pila: Capsule().fill(theme.pila.cardWarm)
-                case .classic, .instrument:
-                    RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(theme.surfaceRaised)
-                }
+                RoundedRectangle(cornerRadius: AGYTheme.controlRadius, style: .continuous).fill(theme.surfaceRaised)
             }
         }
         .contentShape(Rectangle()).help(helpText)
@@ -1624,9 +1599,7 @@ struct TelemetryTabBar: View {
     var body: some View {
         switch theme.visualMode {
         case .pila:
-            PilaTabStrip(items: items, selection: $selection,
-                         statuses: sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] },
-                         count: sessionStore.filteredLiveCount, loc: loc)
+            PilaChromeTabBar(items: items, selection: $selection, sessionStore: sessionStore, loc: loc)
         case .classic, .instrument:
             legacyBody
         }
@@ -1661,80 +1634,6 @@ struct TelemetryTabBar: View {
             }
             Rectangle().fill(theme.hairline).frame(height: 1)
         }
-    }
-}
-
-private struct PilaTabStrip: View {
-    let items: [DisplayTab]
-    @Binding var selection: DisplayTab
-    let statuses: [AgentLiveIndicatorState]
-    let count: Int
-    let loc: Localizer
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Namespace private var selectionPlate
-    var motion = PilaMotionGate()
-    @State private var hovered: DisplayTab?
-
-    private var liveIndicator: (alert: AlertPillKind?, running: Bool, label: String) {
-        if statuses.contains(where: \.hasError) { return (.error, false, loc("sourceError")) }
-        if statuses.contains(where: \.isWaiting) { return (.waiting, false, loc("sourceWaiting")) }
-        if statuses.contains(where: \.hasDoneUnseen) { return (.done, false, loc("badgeDone")) }
-        let busy = statuses.contains(where: \.isBusy)
-        return (nil, busy, loc(busy ? "sourceBusy" : "sourceIdle"))
-    }
-
-    var body: some View {
-        let indicator = liveIndicator
-        let colors = theme.pila
-        HStack(spacing: 2) {
-            ForEach(Array(items.enumerated()), id: \.element) { index, tab in
-                let selected = selection == tab
-                let ink = selected ? colors.inkPrimary : colors.readableMetaInk
-                let title = tab.accessibilityTitle(loc)
-                let label = tab == .session ? "\(title), \(count), \(indicator.label)" : title
-                HStack(spacing: 3) {
-                    monoText(String(format: "%02d", index + 1), 8.5, color: ink)
-                    monoText(tab.shortLabel(loc), 9.5, weight: selected ? .semibold : .medium, color: ink)
-                    if tab == .session {
-                        if let alert = indicator.alert {
-                            let style = theme.alertPillStyle(for: alert)
-                            let tag = alert == .error ? "ERR" : (alert == .waiting ? "WAIT" : "DONE")
-                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
-                            monoText(tag, 8.5, weight: .semibold, color: style.fg)
-                                .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(style.bg, in: Capsule())
-                        } else if indicator.running || count > 0 {
-                            if indicator.running {
-                                Circle().fill(colors.signalTextBlue).frame(width: 4, height: 4)
-                            }
-                            monoText("\(count)", 8.5, weight: .medium, color: ink, tabular: true)
-                        }
-                    }
-                }
-                .fixedSize()
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, minHeight: 27)
-                .background {
-                    if selected {
-                        Capsule().fill(colors.cardWarm)
-                            .matchedGeometryEffect(id: "pilaTab", in: selectionPlate)
-                    } else if hovered == tab {
-                        Capsule().fill(colors.cardElevated)
-                    }
-                }
-                .modifier(TelemetryStaticSafeActionModifier(
-                    isStaticRender: isStaticRender, cursorToken: "pila-tab-\(tab.rawValue)", enabled: true,
-                    helpText: label, a11yLabel: label, isSelected: selected,
-                    onHoverChanged: { inside in
-                        if inside { hovered = tab } else if hovered == tab { hovered = nil }
-                    },
-                    onActivate: { if !selected { selection = tab } }
-                ))
-            }
-        }
-        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
-        .padding(.horizontal, 12)
     }
 }
 

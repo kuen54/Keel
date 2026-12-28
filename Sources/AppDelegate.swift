@@ -42,6 +42,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         presentation = AppPresentationState(surface: store.displayMode == .notch ? .notch : .menubar, hotkeyEnabled: store.globalHotkeyEnabled)
         menuBarModel.preset = store.themePreset
         menuBarModel.visualMode = store.visualMode
+        menuBarModel.increasedContrast = store.pilaIncreasedContrast
         menuBarModel.isVisible = presentation.isMenuBarLogoActive
 
         statusItem = NSStatusBar.system.statusItem(withLength: CGFloat(menuBarAnchor.appliedWidth))
@@ -92,7 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentView = hostingView
         panel.onCancelOperation = { [weak self] in
             guard let self = self else { return }
-            if !self.store.dismissActiveDrillDownIfNeeded() { self.dispatchPanel(.escapePressed) }
+            if !self.store.handlePilaEscape() { self.dispatchPanel(.escapePressed) }
         }
         menuBarPanel = panel
         return (panel, hostingView)
@@ -185,6 +186,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     else { CraftEngine.shared.resetAcousticBaseline() }
                 }
             },
+            store.$pilaIncreasedContrast.removeDuplicates().sink { [weak self] in self?.menuBarModel.increasedContrast = $0 },
             store.$themePreset.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.menuBarModel.preset = $0 },
             store.$visualMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.menuBarModel.visualMode = $0 },
             store.$displayMode.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.dispatchPresentation(.displaySurfaceChanged($0 == .notch ? .notch : .menubar)) },
@@ -681,6 +683,7 @@ private extension ScreenRect {
 private final class MenuBarPanel: FloatingOverlayPanel {
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        autorecalculatesKeyViewLoop = true
         hidesOnDeactivate = false
         hasShadow = true
         animationBehavior = .none
@@ -720,6 +723,7 @@ final class MenuBarModel: ObservableObject {
     @Published var text: String
     @Published var preset: TelemetryThemePreset = .monolith
     @Published var visualMode: TelemetryVisualMode = .instrument
+    @Published var increasedContrast = false
     @Published var scopeBadge: CollapsedScopeBadge = .none
     @Published var isVisible: Bool
     init(text: String, isVisible: Bool = true) {
@@ -745,22 +749,24 @@ struct MenuBarContentView: View {
 
     var body: some View {
         let status = sessionStore.keelLiveStatus
-        let theme = AGYTheme(preset: model.preset, visualMode: model.visualMode, colorScheme: colorScheme)
-        let readout: Color = switch model.visualMode {
-        case .pila:
-            status.anyError ? theme.signalRed : (status.anyWaiting ? theme.signalAmber : theme.inkPrimary)
-        case .classic, .instrument:
-            status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)
-        }
-        HStack(spacing: 5) {
-            AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
-                                 dot: status.keelDot, isActive: true,
-                                 size: 17, color: theme.collapsedLogoInk(isBusy: status.anyBusy),
-                                 dotSize: 5, isVisible: model.isVisible)
-            HStack(spacing: 0) {
-                CollapsedScopeBadgeView(badge: model.scopeBadge)
-                Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                    .foregroundColor(readout).fixedSize()
+        let theme = AGYTheme(preset: model.preset, visualMode: model.visualMode, colorScheme: colorScheme,
+                             isIncreasedContrast: model.visualMode == .pila && model.increasedContrast)
+        Group {
+            if model.visualMode == .pila {
+                PilaMenuBarReading(status: status, scope: model.scopeBadge, value: model.text)
+            } else {
+                let readout: Color = status.anyError ? theme.signalRed : (status.anyWaiting ? .agyStatusWaiting : .primary)
+                HStack(spacing: 5) {
+                    AgentGlyphMotionView(kind: .keel, isBusy: status.anyBusy,
+                                         dot: status.keelDot, isActive: true,
+                                         size: 17, color: theme.collapsedLogoInk(isBusy: status.anyBusy),
+                                         dotSize: 5, isVisible: model.isVisible)
+                    HStack(spacing: 0) {
+                        CollapsedScopeBadgeView(badge: model.scopeBadge)
+                        Text(model.text).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
+                            .foregroundColor(readout).fixedSize()
+                    }
+                }
             }
         }
         .environment(\.agyTheme, theme)

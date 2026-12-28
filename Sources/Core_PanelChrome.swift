@@ -123,3 +123,41 @@ public enum TelemetryAnimationGate {
         active && panelVisible && !reduceMotion && !staticRender
     }
 }
+
+/// II-1. The app measures each run in its actual typeface (including the
+/// selected marker, the localized count and any alert). Only gaps stretch.
+struct PilaTabLayout: Equatable, Sendable {
+    enum Style: CaseIterable, Sendable { case indexed, labels, short }
+
+    struct Width: Equatable, Sendable {
+        let index, label, short, adornments: Double
+
+        func total(_ style: Style) -> Double {
+            adornments + (style == .indexed ? index : 0) + (style == .short ? short : label)
+        }
+    }
+
+    let style: Style
+    let spacing: Double
+    let intrinsic: Double
+
+    init(_ items: [Width], available: Double = 352) {
+        let width = max(0, available)
+        let style = Style.allCases.first { candidate in
+            items.reduce(0) { $0 + $1.total(candidate) } <= width
+        } ?? .short
+        self.style = style
+        intrinsic = items.reduce(0) { $0 + $1.total(style) }
+        spacing = items.count > 1 ? max(0, width - intrinsic) / Double(items.count - 1) : 0
+    }
+}
+
+struct PilaNotchEars: Equatable, Sendable {
+    let width: Double
+    var showsWordmark: Bool { width >= 96 }
+    var compactDate: Bool { !showsWordmark }
+
+    init(cameraWidth: Double) {
+        width = cameraWidth > 0 ? max(0, (456 - (cameraWidth + 12)) * 0.5 - 18) : 160
+    }
+}

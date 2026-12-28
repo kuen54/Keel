@@ -6,13 +6,6 @@ import AppKit
 struct TelemetryStepper: View {
     let label: String, canDecrement: Bool, canIncrement: Bool
     let onDecrement: () -> Void, onIncrement: () -> Void
-    var compact = false
-
-    static func compactDate(tab: DisplayTab, mode: TelemetryVisualMode, earWidth: CGFloat) -> Bool {
-        mode == .pila && earWidth < 96 && (tab == .cost || tab == .tokens || tab == .time)
-    }
-
-    static let compactWidth: CGFloat = 70
 
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -21,24 +14,20 @@ struct TelemetryStepper: View {
     @State private var hoverRight = false
 
     var body: some View {
-        HStack(spacing: compact ? 0 : 2) {
+        HStack(spacing: 2) {
             chevron("chevron.left", enabled: canDecrement, hovering: $hoverLeft, label: loc("stepperPrevious"), action: onDecrement)
-            monoText(label, 10.5, weight: .semibold, color: theme.inkPrimary).padding(.horizontal, compact ? 0 : 2).fixedSize()
+            monoText(label, 10.5, weight: .semibold, color: theme.inkPrimary).padding(.horizontal, 2).fixedSize()
             chevron("chevron.right", enabled: canIncrement, hovering: $hoverRight, label: loc("stepperNext"), action: onIncrement)
         }
     }
 
     private func chevron(_ name: String, enabled: Bool, hovering: Binding<Bool>, label: String, action: @escaping () -> Void) -> some View {
-        let hoverInk = theme.visualMode == .pila ? theme.pila.inkPrimary : theme.accent
-        return Image(systemName: name).font(.system(size: 8.5, weight: .bold))
-            .foregroundColor(enabled ? (hovering.wrappedValue ? hoverInk : theme.inkSecondary) : theme.inkMuted)
-            .frame(width: compact ? 12 : 18, height: 18)
+        Image(systemName: name).font(.system(size: 8.5, weight: .bold))
+            .foregroundColor(enabled ? (hovering.wrappedValue ? theme.accent : theme.inkSecondary) : theme.inkMuted)
+            .frame(width: 18, height: 18)
             .background {
                 if hovering.wrappedValue && enabled {
-                    switch theme.visualMode {
-                    case .pila: Capsule().fill(theme.pila.isDark ? theme.pila.cardElevated : theme.pila.cardWarm)
-                    case .classic, .instrument: theme.surfaceRaised
-                    }
+                    theme.surfaceRaised
                 }
             }
             .contentShape(Rectangle()).opacity(enabled ? 1 : 0.3)
@@ -49,65 +38,6 @@ struct TelemetryStepper: View {
                 CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled)
                 action()
             }
-    }
-}
-
-struct PilaChromeTabBar: View {
-    let items: [DisplayTab]
-    @Binding var selection: DisplayTab
-    @SessionChrome var sessionStore: SessionStore
-    let loc: Localizer
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Namespace private var selectionPlate
-    @State private var hovered: DisplayTab?
-    var motion = PilaMotionGate()
-
-    private var liveStatus: String {
-        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
-        if statuses.contains(where: \.hasError) { return loc("sourceError") }
-        if statuses.contains(where: \.isWaiting) { return loc("sourceWaiting") }
-        if statuses.contains(where: \.hasDoneUnseen) { return loc("badgeDone") }
-        return loc(statuses.contains(where: \.isBusy) ? "sourceBusy" : "sourceIdle")
-    }
-
-    var body: some View {
-        let colors = theme.pila
-        let count = sessionStore.filteredLiveCount
-        HStack(spacing: 2) {
-            ForEach(Array(items.enumerated()), id: \.element) { index, tab in
-                let selected = selection == tab
-                let ink = selected || hovered == tab ? colors.inkPrimary : colors.readableMetaInk
-                let title = tab.accessibilityTitle(loc)
-                let label = tab == .session ? "\(title), \(count), \(liveStatus)" : title
-                let suffix = tab == .session && count > 0 ? " · \(count)" : ""
-                HStack(spacing: 4) {
-                    monoText(String(format: "%02d", index + 1), 8.5, color: ink, tabular: true)
-                    monoText(tab.shortLabel(loc) + suffix, 9.5, weight: selected ? .semibold : .medium,
-                             color: ink, tabular: true)
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                }
-                .frame(maxWidth: .infinity, minHeight: 27)
-                .background {
-                    if selected {
-                        Capsule().fill(colors.isDark ? colors.cardElevated : colors.cardWarm)
-                            .matchedGeometryEffect(id: "pilaTab", in: selectionPlate)
-                    } else if hovered == tab {
-                        Capsule().fill(colors.cardElevated.opacity(colors.isDark ? 0.55 : 0.72))
-                    }
-                }
-                .modifier(TelemetryStaticSafeActionModifier(
-                    isStaticRender: isStaticRender, cursorToken: "pila-tab-\(tab.rawValue)", enabled: true,
-                    helpText: label, a11yLabel: label, isSelected: selected,
-                    onHoverChanged: { inside in
-                        if inside { hovered = tab } else if hovered == tab { hovered = nil }
-                    },
-                    onActivate: { if !selected { selection = tab } }
-                ))
-            }
-        }
-        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
-        .padding(.horizontal, 12)
     }
 }
 
@@ -366,17 +296,30 @@ struct PopoverView: View {
     private var currentHeightKey: PanelHeightKey { heightKey() }
     private var loc: Localizer { Localizer(language: store.language) }
     private var isNotch: Bool { store.displayMode == .notch }
-    private var allowsPanelHeightAnimation: Bool { isNotch && !isStaticRender }
+    private var allowsPilaMotion: Bool {
+        TelemetryAnimationGate.shouldAnimate(panelVisible: store.isPanelVisible, reduceMotion: reduceMotion, staticRender: isStaticRender)
+    }
+    private var allowsPanelHeightAnimation: Bool { isNotch && (store.visualMode == .pila ? allowsPilaMotion : !isStaticRender) }
     private var tactileHapticsEnabled: Bool { !isStaticRender && store.visualMode.supportsTactileHaptics && store.craftPreferences.hapticsEnabled }
     private var theme: AGYTheme {
-        AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: colorScheme, isNotch: isNotch)
+        AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: colorScheme, isNotch: isNotch,
+                 isIncreasedContrast: store.visualMode == .pila && store.pilaIncreasedContrast)
     }
     private var presentation: EffectiveVisualPresentation { theme.presentation }
     private var visibleTabs: [DisplayTab] { store.hasPlanTabSurface ? Self.canonicalTabOrder : [.cost, .tokens, .time, .session] }
     private var tabContentAnimation: Animation? {
-        isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
+        if store.visualMode == .pila { return allowsPilaMotion ? PilaShellMotion.page : nil }
+        return isStaticRender ? nil : (reduceMotion ? TelemetryMotion.reduced : (isNotch ? TelemetryMotion.tabContent : TelemetryMotion.popoverTabContent))
     }
-    private var panelHeightAnimation: Animation? { allowsPanelHeightAnimation ? (reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.panelHeight) : nil }
+    private var tabContentTransition: AnyTransition {
+        if store.visualMode == .pila { return allowsPilaMotion ? PilaShellMotion.transition : .identity }
+        return TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion)
+    }
+    private var panelHeightAnimation: Animation? {
+        guard allowsPanelHeightAnimation else { return nil }
+        if store.visualMode == .pila { return PilaMotion.surfaceMove }
+        return reduceMotion ? TelemetryMotion.reduced : TelemetryMotion.panelHeight
+    }
     private static func contentBudget(store: UsageStore, hostHeight: CGFloat? = nil, notchHeight: CGFloat = 32) -> CGFloat {
         let budget = PanelHeightBudget.maxContentHeight(
             hostAvailableHeight: Double(hostHeight ?? NSScreen.main?.visibleFrame.height ?? 900),
@@ -423,11 +366,7 @@ struct PopoverView: View {
         VStack(spacing: 0) {
             header
             VStack(spacing: 0) {
-                if store.visualMode == .pila {
-                    PilaChromeTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
-                } else {
-                    TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
-                }
+                TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
 
                 if isStaticRender && store.visualMode == .pila && activeTab == .subscription {
                     // Exports have no second pass to replace the initial scroll viewport height.
@@ -441,20 +380,25 @@ struct PopoverView: View {
                             }
                         }
                         .id("\(activeTab.rawValue)-\(activeTab == .session ? sessionDeckMode.rawValue : "")")
-                        .transition(TelemetryMotion.tabContentTransition(direction: tabTransition.direction, isNotch: isNotch, reduceMotion: reduceMotion))
+                        .transition(tabContentTransition)
                     }
                     .frame(maxWidth: .infinity, alignment: .top).animation(tabContentAnimation, value: tabTransition)
                     .frame(height: isNotch ? rawH : ceil(rawH), alignment: .top).clipped()
                     .onPreferenceChange(ContentHeightsKey.self, perform: handleMeasuredHeights)
                 }
 
-                if store.legacyImportState.showsBanner { LegacyImportBannerStrip(store: store) }
-                UpdateBannerStrip(updateService: updateService)
-                switch store.visualMode {
-                case .pila: Color.clear.frame(height: activeTab == .subscription ? 0 : 6)
-                case .classic, .instrument: HairlineRule(showCrosshairs: true)
+                if store.legacyImportState.showsBanner {
+                    if store.visualMode == .pila { PilaImportBanner(store: store) }
+                    else { LegacyImportBannerStrip(store: store) }
                 }
-                footer
+                UpdateBannerStrip(updateService: updateService)
+                if store.visualMode == .pila {
+                    PilaShellFooter(store: store, showsWordmark: isNotch && !ears.showsWordmark,
+                                    onClose: onClose, onQuit: onQuit).frame(width: 352)
+                } else {
+                    HairlineRule(showCrosshairs: true)
+                    footer
+                }
             }
             .frame(width: AGYTheme.panelWidth)
             .padding(.horizontal, isNotch ? Self.notchBodyInset : 0)
@@ -464,6 +408,7 @@ struct PopoverView: View {
             isNotch ? Color.clear : theme.canvas
             if presentation.usesArchivalGrain { ArchivalGrainOverlay() }
         })
+        .pilaPanelRoot(store: store)
         .onChange(of: store.selectedTab) { nextTab in
             if store.isPanelVisible { CraftEngine.shared.perform(.tabDetent, enabled: tactileHapticsEnabled) }
             var next = tabTransition
@@ -648,14 +593,8 @@ struct PopoverView: View {
         return notchVM.closedNotchSize.width
     }
 
-    private var earWidth: CGFloat {
-        guard notchCameraWidth > 0 else { return 160 }
-        return max(0, (Self.notchWidth - (notchCameraWidth + 12)) * 0.5 - Self.notchHeaderInset)
-    }
-
-    private var compactDate: Bool {
-        isNotch && TelemetryStepper.compactDate(tab: tabTransition.activeId, mode: store.visualMode, earWidth: earWidth)
-    }
+    private var ears: PilaNotchEars { PilaNotchEars(cameraWidth: notchCameraWidth) }
+    private var earWidth: CGFloat { ears.width }
 
     private var headerAccessory: some View {
         ZStack(alignment: .trailing) {
@@ -667,9 +606,12 @@ struct PopoverView: View {
 
     @ViewBuilder
     private var header: some View {
-        if isNotch {
+        if store.visualMode == .pila {
+            PilaShellHeader(store: store, tab: tabTransition.activeId, ears: isNotch ? ears : nil,
+                            notchHeight: notchVM?.closedNotchSize.height ?? 32)
+        } else if isNotch {
             let width = earWidth
-            let minimum = compactDate ? TelemetryStepper.compactWidth : 96
+            let minimum: CGFloat = 96
             HStack(spacing: 0) {
                 NotchHeaderSources(store: store, sessionStore: store.sessionStore, showsWordmark: width >= Self.notchWordmarkMinWidth)
                     .fixedSize()
@@ -705,8 +647,8 @@ struct PopoverView: View {
                 }
             }
             .frame(height: 20).padding(.horizontal, 14)
-            .padding(.top, store.visualMode == .pila ? 7 : 10)
-            .padding(.bottom, store.visualMode == .pila ? 7 : 8)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
         }
     }
 
@@ -718,22 +660,13 @@ struct PopoverView: View {
             if store.timeRange == .year {
                 TelemetryStepper(label: String(store.viewingTimeYear), canDecrement: true,
                                  canIncrement: store.viewingTimeYear < store.currentCalendarYear,
-                                 onDecrement: { store.navigateTimeYear(offset: -1) }, onIncrement: { store.navigateTimeYear(offset: 1) },
-                                 compact: compactDate)
+                                 onDecrement: { store.navigateTimeYear(offset: -1) }, onIncrement: { store.navigateTimeYear(offset: 1) })
             } else { monthStepper }
         case .session: LiveHeaderCountView(sessionStore: store.sessionStore)
         case .subscription:
             if let source = store.dataSources.singleActiveSource {
                 let tier = store.planPresentationSummary(for: source).planTier
-                if store.visualMode == .pila {
-                    if let badge = PlanSummaryBuilder.compactTierLabel(tier) {
-                        HStack(spacing: 4) {
-                            AgentSourceIcon(source: source, size: 9, color: theme.pila.inkSecondary)
-                            PilaOvalBadge(text: badge)
-                        }
-                        .frame(maxWidth: 96, alignment: .trailing)
-                    }
-                } else if let badge = formatPlanTierBadge(tier) {
+                if let badge = formatPlanTierBadge(tier) {
                     let c = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
                         AgentSourceIcon(source: source, size: 8, color: c)
@@ -746,8 +679,7 @@ struct PopoverView: View {
 
     private var monthStepper: some View {
         TelemetryStepper(label: store.viewingMonthCompactLabel, canDecrement: true, canIncrement: !store.isCurrentMonth,
-                         onDecrement: { store.navigateMonth(offset: -1) }, onIncrement: { store.navigateMonth(offset: 1) },
-                         compact: compactDate)
+                         onDecrement: { store.navigateMonth(offset: -1) }, onIncrement: { store.navigateMonth(offset: 1) })
     }
 
     private var footer: some View {
@@ -758,21 +690,9 @@ struct PopoverView: View {
             statusText.lineLimit(1)
             Spacer()
             HStack(spacing: 4) {
-                if isStaticRender && store.visualMode == .pila {
-                    // ImageRenderer cannot draw the AppKit menu buttons.
-                    monoText(store.language.displayName, 9.5, weight: .semibold, color: theme.pila.inkSecondary)
-                        .frame(width: 26, height: 22)
-                } else {
-                    LanguageSwitcher(store: store)
-                }
+                LanguageSwitcher(store: store)
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                if isStaticRender && store.visualMode == .pila {
-                    Image(systemName: "ellipsis").font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(theme.pila.inkSecondary)
-                        .frame(width: 24, height: 22)
-                } else {
-                    OptionsMenu(store: store, loc: loc, onClose: onClose)
-                }
+                OptionsMenu(store: store, loc: loc, onClose: onClose)
                 Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
                 ToolbarIconButton(
                     systemName: "arrow.clockwise",
@@ -783,7 +703,7 @@ struct PopoverView: View {
                 ToolbarIconButton(systemName: "power", helpText: loc("quit"), action: onQuit)
             }
         }
-        .frame(height: 22).padding(.horizontal, 14).padding(.vertical, store.visualMode == .pila ? 4 : 7)
+        .frame(height: 22).padding(.horizontal, 14).padding(.vertical, 7)
     }
 
     private var statusText: some View {
@@ -797,23 +717,22 @@ struct PopoverView: View {
             }
             return store.lastUpdate.map { String(format: loc("updated"), timeAgo($0, loc)).uppercased() }
         }()
-        let pila = store.visualMode == .pila
         return HStack(spacing: 6) {
             if store.isLoading {
-                Circle().fill(pila ? theme.pila.ceramicCobalt : theme.accent).frame(width: 4.5, height: 4.5)
-                monoText(loc("syncing"), 9.5, weight: .semibold, color: pila ? theme.pila.inkSecondary : theme.accent)
+                Circle().fill(theme.accent).frame(width: 4.5, height: 4.5)
+                monoText(loc("syncing"), 9.5, weight: .semibold, color: theme.accent)
             } else if let label {
-                monoText(label, 9, weight: .medium, color: pila ? theme.pila.inkSecondary : theme.inkSecondary)
+                monoText(label, 9, weight: .medium, color: theme.inkSecondary)
             }
             let shortcuts = presentation.showsThemeShortcutHint ? "⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘I · ⌘E"
-            monoText((store.isLoading || label != nil) ? "· " + shortcuts : shortcuts, 8.5, weight: .medium, color: pila ? theme.pila.readableMetaInk : theme.inkMuted)
+            monoText((store.isLoading || label != nil) ? "· " + shortcuts : shortcuts, 8.5, weight: .medium, color: theme.inkMuted)
         }
     }
 }
 
 // MARK: - Zero-Layer Local KeyDown Shortcut Monitor (Replaces 12 Hidden SwiftUI Buttons)
 
-private final class PopoverKeyboardShortcutMonitor: ObservableObject {
+final class PopoverKeyboardShortcutMonitor: ObservableObject {
     private static let canonicalTabOrder: [DisplayTab] = [.cost, .tokens, .time, .session, .subscription]
     private static let significantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
@@ -852,7 +771,7 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
     }
 
     @MainActor
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
+    func handleKeyDown(_ event: NSEvent) -> Bool {
         guard let store, store.isPanelVisible else { return false }
         guard NSApp.modalWindow == nil else { return false }
         guard let window = event.window, window is FloatingOverlayPanel else { return false }
@@ -861,7 +780,15 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
         let mods = event.modifierFlags.intersection(Self.significantModifiers)
 
         if mods.isEmpty && event.keyCode == 53 {
-            if !store.dismissActiveDrillDownIfNeeded() { onClose?() }
+            // Local monitors run before keyDown / SwiftUI onExitCommand.
+            // Let a focused view handle Esc first. An unhandled cancel travels
+            // up to FloatingOverlayPanel.cancelOperation (same fallback below).
+            if store.visualMode == .pila, let focused = window.firstResponder as? NSView {
+                // The two AppKit toolbar buttons have no SwiftUI exit command.
+                if focused is NSButton { return window.makeFirstResponder(nil) }
+                return false
+            }
+            if !store.handlePilaEscape() { onClose?() }
             return true
         }
         if mods == .option {
@@ -906,8 +833,11 @@ private final class PopoverKeyboardShortcutMonitor: ObservableObject {
     }
 
     private func stepContext(_ offset: Int, store: UsageStore) {
-        if store.selectedTab == .time && store.timeRange == .year { store.navigateTimeYear(offset: offset) }
-        else if [.cost, .tokens, .time].contains(store.selectedTab) { store.navigateMonth(offset: offset) }
+        switch store.selectedTab {
+        case .time: store.pilaStepTimeContext(range: store.timeRange, offset: offset)
+        case .cost, .tokens: store.navigateMonth(offset: offset)
+        default: break
+        }
     }
 }
 
@@ -981,7 +911,7 @@ private struct LegacyImportBannerStrip: View {
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .leading)
-        .overlay(alignment: .top) { PanelBannerRule() }
+        .overlay(alignment: .top) { HairlineRule(showCrosshairs: false) }
     }
 
     private func action(_ key: String, color: Color, perform: @escaping () -> Void) -> some View {
@@ -993,16 +923,6 @@ private struct LegacyImportBannerStrip: View {
     }
 }
 
-private struct PanelBannerRule: View {
-    @Environment(\.agyTheme) private var theme
-    var body: some View {
-        switch theme.visualMode {
-        case .pila: EmptyView()
-        case .classic, .instrument: HairlineRule(showCrosshairs: false)
-        }
-    }
-}
-
 struct UpdateBannerStrip: View {
     @ObservedObject var updateService: UpdateService
     @Environment(\.agyTheme) private var theme
@@ -1010,38 +930,28 @@ struct UpdateBannerStrip: View {
     @State private var hoverView = false
     @State private var hoverSkip = false
 
-    private var pila: Bool { theme.visualMode == .pila }
-    private var actionInk: Color {
-        if pila { return hoverView ? theme.pila.inkPrimary : theme.pila.inkSecondary }
-        return hoverView ? theme.invertedInk : theme.accent
+    var body: some View {
+        if theme.visualMode == .pila { PilaUpdateBanner(service: updateService) }
+        else { legacyBody }
     }
 
-    var body: some View {
+    @ViewBuilder private var legacyBody: some View {
         switch updateService.state.bannerDisplay {
         case .none: EmptyView()
         case .available(let release):
             VStack(spacing: 0) {
-                PanelBannerRule()
+                HairlineRule(showCrosshairs: false)
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        if pila {
-                            Circle().fill(theme.pila.opticalMint).frame(width: 4.5, height: 4.5)
-                        } else {
-                            Rectangle().fill(theme.accent).frame(width: 5, height: 5).rotationEffect(.degrees(45))
-                        }
+                        Rectangle().fill(theme.accent).frame(width: 5, height: 5).rotationEffect(.degrees(45))
                         monoText(String(format: loc("updateBannerAvailableFmt"), release.version.displayTag), 9.5, weight: .semibold, color: theme.inkPrimary, tracking: 0.4).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    monoText(loc("updateBannerView"), 8.5, weight: .bold, color: actionInk, tracking: 0.5)
+                    monoText(loc("updateBannerView"), 8.5, weight: .bold, color: hoverView ? theme.invertedInk : theme.accent, tracking: 0.5)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background {
-                            switch theme.visualMode {
-                            case .pila:
-                                Capsule().fill(hoverView ? theme.pila.canvas : theme.pila.cardElevated)
-                            case .classic, .instrument:
-                                (hoverView ? theme.accent : theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
-                                    .overlay(Rectangle().strokeBorder(theme.accent.opacity(hoverView ? 1.0 : 0.55), lineWidth: 0.75))
-                            }
+                            (hoverView ? theme.accent : theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
+                                .overlay(Rectangle().strokeBorder(theme.accent.opacity(hoverView ? 1.0 : 0.55), lineWidth: 0.75))
                         }
                         .contentShape(Rectangle()).pointingCursor("updateBanner.view") { hoverView = $0 }
                         .onTapGesture { updateService.openReleasePage() }
@@ -1059,31 +969,25 @@ struct UpdateBannerStrip: View {
                 }
                 .padding(.horizontal, 14).padding(.vertical, 6)
                 .background {
-                    switch theme.visualMode {
-                    case .pila:
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(theme.pila.cardCool).padding(.horizontal, 6)
-                    case .classic, .instrument:
-                        theme.accent.opacity(theme.isDark ? 0.09 : 0.055)
-                            .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 2) }
-                    }
+                    theme.accent.opacity(theme.isDark ? 0.09 : 0.055)
+                        .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 2) }
                 }
             }
         case .checking:
-            transientRow(dot: pila ? theme.pila.ceramicCobalt : theme.accent, text: loc("updateChecking"),
-                         color: pila ? theme.pila.inkSecondary : theme.accent)
+            transientRow(dot: theme.accent, text: loc("updateChecking"),
+                         color: theme.accent)
         case .upToDate(let v):
-            transientRow(dot: pila ? theme.pila.opticalMint : theme.signalGreen,
+            transientRow(dot: theme.signalGreen,
                          text: String(format: loc("updateUpToDateFmt"), v.displayTag), color: theme.inkSecondary)
         case .failed:
-            transientRow(dot: pila ? theme.pila.opticalCoral : theme.signalAmber, text: loc("updateCheckFailed"),
-                         color: pila ? theme.pila.signalTextRed : theme.signalAmber)
+            transientRow(dot: theme.signalAmber, text: loc("updateCheckFailed"),
+                         color: theme.signalAmber)
         }
     }
 
     private func transientRow(dot: Color, text: String, color: Color) -> some View {
         VStack(spacing: 0) {
-            PanelBannerRule()
+            HairlineRule(showCrosshairs: false)
             HStack(spacing: 6) {
                 Circle().fill(dot).frame(width: 4.5, height: 4.5)
                 monoText(text, 9, weight: .semibold, color: color, tracking: 0.4).lineLimit(1)
@@ -1091,12 +995,7 @@ struct UpdateBannerStrip: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 6)
             .background {
-                if pila {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(theme.pila.cardCool).padding(.horizontal, 6)
-                } else {
-                    theme.surface.opacity(theme.isNotch ? 0.0 : 0.65)
-                }
+                theme.surface.opacity(theme.isNotch ? 0.0 : 0.65)
             }
         }
     }

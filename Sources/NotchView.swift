@@ -70,7 +70,7 @@ private struct NotchContentSizeKey: PreferenceKey {
     }
 }
 
-private struct NotchWingWidthsKey: PreferenceKey {
+struct NotchWingWidthsKey: PreferenceKey {
     static var defaultValue: [Bool: CGFloat] = [:]
     static func reduce(value: inout [Bool: CGFloat], nextValue: () -> [Bool: CGFloat]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
@@ -106,45 +106,43 @@ extension EnvironmentValues {
 
 // MARK: - Compact Notch Pill & Root Notch View
 
-private struct PilaNotchCeramicWave: View, Equatable {
-    let tps: LiveTPSSnapshot
-    let colors: PilaSurfaceTokens
-
-    var body: some View {
-        let wave = PilaLiveHalftoneMistLayout.build(snapshot: tps)
-        Canvas { context, size in
-            let end = 10
-            for index in 0...end {
-                let fraction = Double(index) / Double(end)
-                let x = 2 + (size.width - 4) * fraction
-                let crest = wave.isActive ? wave.normalizedCrest(atNormalizedX: fraction) : 0.5
-                let y = 2 + (size.height - 4) * (1 - crest)
-                let latest = wave.isActive && index == end
-                let radius: CGFloat = latest ? 1.75 : 0.95
-                let ink = latest ? colors.opticalMint : colors.ceramicInk(index: index, endIndex: end - 1)
-                let rect = CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)
-                context.fill(Path(ellipseIn: rect), with: .color(ink))
-            }
-        }
-        .frame(width: 32, height: 12)
-        .accessibilityHidden(true)
-    }
-}
-
 struct CompactNotchView: View {
     @ObservedObject var store: UsageStore
-    @ObservedObject var sessionStore: SessionStore
+    let sessionStore: SessionStore
     @ObservedObject var vm: NotchViewModel
     var notchWidth: CGFloat
     var notchHeight: CGFloat
 
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-
     private var loc: Localizer { Localizer(language: store.language) }
-    private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true) }
+    private var darkTheme: AGYTheme { AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true,
+                 isIncreasedContrast: store.visualMode == .pila && store.pilaIncreasedContrast) }
 
     var body: some View {
-        let tps = store.visualMode == .pila ? sessionStore.liveTPS.pilaPresentation : sessionStore.liveTPS
+        if darkTheme.visualMode == .pila {
+            PilaCompactNotch(store: store, sessions: sessionStore, vm: vm,
+                             notchWidth: notchWidth, notchHeight: notchHeight)
+                .pilaPanelRoot(store: store, limit: 1)
+                .environment(\.agyTheme, darkTheme)
+                .environment(\.localizer, loc)
+                .environment(\.telemetryPanelVisible, vm.isPanelShown && !vm.isOpen)
+        } else {
+            LegacyCompactNotch(store: store, sessionStore: sessionStore, vm: vm,
+                               notchWidth: notchWidth, notchHeight: notchHeight, darkTheme: darkTheme)
+        }
+    }
+}
+
+private struct LegacyCompactNotch: View {
+    @ObservedObject var store: UsageStore
+    @ObservedObject var sessionStore: SessionStore
+    @ObservedObject var vm: NotchViewModel
+    let notchWidth, notchHeight: CGFloat
+    let darkTheme: AGYTheme
+    @Environment(\.telemetryStaticRender) private var isStaticRender
+    private var loc: Localizer { Localizer(language: store.language) }
+
+    var body: some View {
+        let tps = sessionStore.liveTPS
         let mode = NotchLiveTelemetryWingResolver.resolvePresentation(
             activePresentation: vm.activePresentation, liveTPS: tps)
         HStack(spacing: 0) {
@@ -173,22 +171,18 @@ struct CompactNotchView: View {
 
     @ViewBuilder
     private func rightBlock(mode: NotchCompactWingPresentation, tps: LiveTPSSnapshot) -> some View {
-        let pila = darkTheme.visualMode == .pila
-        let colors = darkTheme.pila
         switch mode {
         case .alert(let p, let abbrTool):
-            let style = pila ? AlertPillStyle(bg: colors.waitChipBg, fg: colors.waitChipFg)
-                : darkTheme.alertPillStyle(for: p.reason.isError ? .error : .waiting)
-            let label = alertBadgeText(presentation: p, abbreviatedTool: abbrTool)
+            let style = darkTheme.alertPillStyle(for: p.reason.isError ? .error : .waiting)
+            let label = loc.alertBadgeText(presentation: p, abbreviatedTool: abbrTool)
 
             let alertPill = HStack(spacing: 4) {
-                if pila { coralDot }
                 AgentSourceIcon(source: p.triggerSource, size: 12, color: style.fg)
                 monoText(label + " ↗", 9, weight: .bold, color: style.fg)
                     .lineLimit(1)
             }
-            .padding(.horizontal, pila ? 7 : 6).padding(.vertical, pila ? 3 : 2)
-            .background(wingBackground(style.bg, border: colors.waitChipBorder))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(style.bg)
             .fixedSize()
 
             if isStaticRender {
@@ -211,38 +205,21 @@ struct CompactNotchView: View {
 
         case .streaming(let currentTPS):
             // Aggregate TPS pill NEVER attaches an arbitrary single brand icon.
-            let ink = pila ? colors.inkPrimary : (sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary)
+            let ink = sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary
             let tpsLabel = monoText(LiveTPSTracker.formatCompactTPS(currentTPS), 10.5, weight: .semibold,
                                     color: ink, tabular: true)
                 .lineLimit(1).frame(minWidth: 44, alignment: .trailing).fixedSize()
             HStack(spacing: 5) {
-                if pila {
-                    PilaNotchCeramicWave(tps: tps, colors: colors).equatable()
-                    if sessionStore.keelLiveStatus.anyWaiting { coralDot }
-                } else {
-                    TPSSparklineCanvas(samples: tps.sparkline, peak: tps.peakTPS, accent: darkTheme.accent, lineWidth: 1.25)
-                        .equatable().frame(width: 24, height: 11)
-                }
+                TPSSparklineCanvas(samples: tps.sparkline, peak: tps.peakTPS, accent: darkTheme.accent, lineWidth: 1.25)
+                    .equatable().frame(width: 24, height: 11)
                 if isStaticRender { tpsLabel } else { tpsLabel.help(loc("liveTpsHelp")) }
             }
             .fixedSize()
 
         case .thinking(let count):
-            let ink = pila ? colors.inkPrimary : (sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.accent)
+            let ink = sessionStore.keelLiveStatus.anyWaiting ? darkTheme.signalAmber : darkTheme.accent
             HStack(spacing: 4) {
-                if pila {
-                    HStack(spacing: 2) {
-                        ForEach(0..<3) { index in
-                            Circle().fill(colors.ceramicInk(index: index, endIndex: 2))
-                                .frame(width: 3, height: 3)
-                                .offset(y: index == 1 ? -1.5 : 0)
-                        }
-                    }
-                    .accessibilityHidden(true)
-                    if sessionStore.keelLiveStatus.anyWaiting { coralDot }
-                } else {
-                    Circle().fill(darkTheme.accent).frame(width: 4.5, height: 4.5)
-                }
+                Circle().fill(darkTheme.accent).frame(width: 4.5, height: 4.5)
                 monoText(count > 1 ? "THINK ×\(count)" : "THINK", 9.5, weight: .semibold,
                          color: ink, tracking: 0.6, tabular: true)
                     .lineLimit(1).fixedSize()
@@ -252,23 +229,20 @@ struct CompactNotchView: View {
         case .done(let p):
             let showSourceIcon = p.triggerSource != .antigravity || store.dataSources.hasMultipleSources
             let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
-            let style = pila ? AlertPillStyle(bg: colors.mintPaperTapeBg, fg: colors.mintPaperTapeInk)
-                : darkTheme.alertPillStyle(for: .done)
+            let style = darkTheme.alertPillStyle(for: .done)
             let donePill = HStack(spacing: 4) {
                 if showSourceIcon {
                     AgentSourceIcon(source: p.triggerSource, size: 12, color: style.fg)
                         .equatable()
                         .frame(width: 12, height: 12)
-                } else if pila {
-                    Circle().fill(colors.mintPaperTapeInk).frame(width: 4, height: 4)
                 } else {
                     monoText("●", 8.5, weight: .bold, color: style.fg)
                 }
                 monoText(loc("badgeDone") + surf + " ↗", 9, weight: .bold, color: style.fg)
                     .lineLimit(1)
             }
-            .padding(.horizontal, pila ? 7 : 6).padding(.vertical, pila ? 3 : 2)
-            .background(wingBackground(style.bg, border: colors.opticalMint.opacity(0.45)))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(style.bg)
             .fixedSize()
 
             if isStaticRender {
@@ -290,36 +264,22 @@ struct CompactNotchView: View {
 
         case .fallbackValue:
             let status = sessionStore.keelLiveStatus
-            let attention = status.anyError || status.anyWaiting
-            let legacyInk = status.anyError ? darkTheme.signalRed : (status.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary)
-            let ink = pila ? (attention ? colors.waitChipFg : colors.inkPrimary) : legacyInk
+            let ink = status.anyError ? darkTheme.signalRed : (status.anyWaiting ? darkTheme.signalAmber : darkTheme.inkPrimary)
             HStack(spacing: 0) {
                 CollapsedScopeBadgeView(badge: .resolve(activeSources: store.dataSources.activeSources,
                                                         enabledSources: store.dataSources.enabledSources,
                                                         sourcesWithData: store.collapsedBadgeSourcesWithData))
-                if pila && attention { coralDot.padding(.trailing, 4) }
                 monoText(store.menuBarValue, 11.5, weight: .semibold, color: ink,
                          tabular: true).lineLimit(1).fixedSize()
             }
         }
     }
 
-    private var coralDot: some View {
-        Circle().fill(darkTheme.pila.opticalCoral).frame(width: 4, height: 4)
-            .accessibilityHidden(true)
-    }
+}
 
-    @ViewBuilder
-    private func wingBackground(_ color: Color, border: Color) -> some View {
-        if darkTheme.visualMode == .pila {
-            Capsule().fill(color).overlay(Capsule().strokeBorder(border, lineWidth: 0.55))
-        } else {
-            color
-        }
-    }
-
+extension Localizer {
     /// Formats concise alert badge text: omits secondary surface before truncating any tool name or delegated reason.
-    private func alertBadgeText(presentation p: NotchWingPresentation, abbreviatedTool: String?) -> String {
+    func alertBadgeText(presentation p: NotchWingPresentation, abbreviatedTool: String?) -> String {
         let roundPrefix = p.delegationKey.map { "R\($0.round) · " } ?? ""
         switch p.reason {
         case .childError:
@@ -331,22 +291,22 @@ struct CompactNotchView: View {
         case .parentStalled:
             return "STALLED"
         case .childInput:
-            return "\(roundPrefix)\(loc("badgeInput"))"
+            return "\(roundPrefix)\(self("badgeInput"))"
         case .parentConfirm:
             if let tool = abbreviatedTool, !tool.isEmpty {
                 return "WAIT · \(tool)"
             }
             let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
-            return loc("badgeConfirm") + surf
+            return self("badgeConfirm") + surf
         case .parentInput:
             if let tool = abbreviatedTool, !tool.isEmpty {
                 return "WAIT · \(tool)"
             }
             let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
-            return loc("badgeInput") + surf
+            return self("badgeInput") + surf
         case .done:
             let surf = p.surface.map { " · \($0.uppercased())" } ?? ""
-            return loc("badgeDone") + surf
+            return self("badgeDone") + surf
         }
     }
 }
@@ -363,7 +323,8 @@ struct NotchRootView: View {
     @State private var rightWidth: CGFloat = 56
 
     private var darkTheme: AGYTheme {
-        AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true)
+        AGYTheme(preset: store.themePreset, visualMode: store.visualMode, colorScheme: .dark, isNotch: true,
+                 isIncreasedContrast: store.visualMode == .pila && store.pilaIncreasedContrast)
     }
 
     private var currentShape: NotchShape {
@@ -397,7 +358,7 @@ struct NotchRootView: View {
         })
         .overlay {
             if darkTheme.visualMode == .pila {
-                currentShape.stroke(darkTheme.pila.hairlineCool, lineWidth: 0.55).allowsHitTesting(false)
+                if vm.isOpen { currentShape.stroke(darkTheme.pila.hairline, lineWidth: 0.55).allowsHitTesting(false) }
             } else {
                 currentShape.stroke(Color.white.opacity(vm.isOpen ? 0.14 : ((vm.activePresentation != nil || vm.activeWing != nil) ? 0.18 : 0.10)), lineWidth: 1).allowsHitTesting(false)
             }

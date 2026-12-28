@@ -2,6 +2,12 @@ import Foundation
 
 let i18nPilaShell: [AppLanguage: [String: String]] = [
     .en: [
+        "pilaShellSyncing": "SYNCING",
+        "pilaShellCost": "CST",
+        "pilaShellTokens": "TK",
+        "pilaShellTime": "TM",
+        "pilaShellLive": "LV",
+        "pilaShellPlan": "PL",
         "pilaLoadingLabel": "(LOADING)",
         "pilaRefresh": "REFRESH",
         "pilaLoginInfo": "LOGIN INFO",
@@ -14,6 +20,12 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "CACHE CLIFF",
     ],
     .zhHans: [
+        "pilaShellSyncing": "同步中",
+        "pilaShellCost": "费",
+        "pilaShellTokens": "量",
+        "pilaShellTime": "时",
+        "pilaShellLive": "会话",
+        "pilaShellPlan": "额",
         "pilaLoadingLabel": "（加载中）",
         "pilaRefresh": "刷新",
         "pilaLoginInfo": "登录信息",
@@ -26,6 +38,12 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "缓存骤降",
     ],
     .zhHant: [
+        "pilaShellSyncing": "同步中",
+        "pilaShellCost": "費",
+        "pilaShellTokens": "量",
+        "pilaShellTime": "時",
+        "pilaShellLive": "會話",
+        "pilaShellPlan": "額",
         "pilaLoadingLabel": "（載入中）",
         "pilaRefresh": "重新整理",
         "pilaLoginInfo": "登入資訊",
@@ -38,6 +56,12 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "快取驟降",
     ],
     .ja: [
+        "pilaShellSyncing": "同期中",
+        "pilaShellCost": "費",
+        "pilaShellTokens": "量",
+        "pilaShellTime": "時",
+        "pilaShellLive": "稼働",
+        "pilaShellPlan": "枠",
         "pilaLoadingLabel": "（読み込み中）",
         "pilaRefresh": "更新",
         "pilaLoginInfo": "ログイン情報",

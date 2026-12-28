@@ -8,14 +8,14 @@ private final class MenuActionBox: NSObject {
     init(_ run: @escaping () -> Void) { self.run = run }
 }
 
-private func makeToolbarButton(width: CGFloat, target: AnyObject, action: Selector) -> NSButton {
-    let btn = NSButton(frame: NSRect(x: 0, y: 0, width: width, height: 22))
+private func makeToolbarButton(width: CGFloat, height: CGFloat = 22, target: AnyObject, action: Selector) -> NSButton {
+    let btn = NSButton(frame: NSRect(x: 0, y: 0, width: width, height: height))
     btn.isBordered = false
     btn.target = target
     btn.action = action
     btn.setContentHuggingPriority(.required, for: .horizontal)
     btn.widthAnchor.constraint(equalToConstant: width).isActive = true
-    btn.heightAnchor.constraint(equalToConstant: 22).isActive = true
+    btn.heightAnchor.constraint(equalToConstant: height).isActive = true
     return btn
 }
 
@@ -36,14 +36,24 @@ struct LanguageSwitcher: NSViewRepresentable {
     @ObservedObject var store: UsageStore
 
     func makeNSView(context: Context) -> NSButton {
-        let btn = makeToolbarButton(width: 26, target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
+        let pila = store.visualMode == .pila
+        let btn = makeToolbarButton(width: pila ? 24 : 26, height: pila ? 24 : 22, target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
         btn.bezelStyle = .inline
-        btn.font = .monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        btn.font = pila ? PilaType.value.nsFont(language: store.language) : .monospacedSystemFont(ofSize: 9.5, weight: .semibold)
         return btn
     }
 
     func updateNSView(_ btn: NSButton, context: Context) {
         context.coordinator.notchVM = context.environment.notchViewModel
+        let theme = context.environment.agyTheme
+        if theme.visualMode == .pila {
+            btn.attributedTitle = NSAttributedString(string: store.language.pilaCode, attributes: [
+                .font: PilaType.value.nsFont(language: store.language),
+                .kern: PilaType.value.tracking(language: store.language),
+                .foregroundColor: NSColor(theme.pila.ink),
+            ])
+            return
+        }
         btn.attributedTitle = NSAttributedString(string: store.language.displayName, attributes: [
             .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold),
             .foregroundColor: NSColor(context.environment.agyTheme.inkSecondary),
@@ -87,8 +97,15 @@ struct OptionsMenu: NSViewRepresentable {
     var onClose: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> NSButton {
-        let btn = makeToolbarButton(width: 24, target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
+        let btn = makeToolbarButton(width: 24, height: store.visualMode == .pila ? 24 : 22, target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
         let desc = loc("optionsMenuHelp")
+        if store.visualMode == .pila {
+            // The SwiftUI overlay supplies the same S1 glyph as ImageRenderer.
+            btn.title = ""
+            btn.setAccessibilityLabel(desc)
+            btn.toolTip = desc
+            return btn
+        }
         btn.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: desc)
         btn.setAccessibilityLabel(desc)
         btn.toolTip = desc
@@ -103,7 +120,7 @@ struct OptionsMenu: NSViewRepresentable {
         context.coordinator.onClose = onClose
         let desc = loc("optionsMenuHelp")
         if btn.toolTip != desc {
-            btn.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: desc)
+            if store.visualMode != .pila { btn.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: desc) }
             btn.setAccessibilityLabel(desc)
             btn.toolTip = desc
         }

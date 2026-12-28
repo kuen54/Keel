@@ -81,3 +81,72 @@ extension UIStateTests {
         #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: 120, isNotch: true) == PanelHeightBudget.minContentHeight)
     }
 }
+
+extension UIStateTests {
+    @Test("Pila Esc unwinds the visible track's transient entries before panel cancellation")
+    func pilaDismissalOrder() {
+        var entries = PilaEscapeStack()
+        for key in ["pinnedDay", "modelFocus", "drilldown"] {
+            entries.push(id: key, ownerTrack: "A")
+        }
+        for key in ["drilldown", "modelFocus", "pinnedDay"] {
+            #expect(entries.top?.id == key)
+            let consumed = entries.dismissTop()
+            #expect(consumed)
+        }
+        let empty = entries.dismissTop()
+        #expect(!empty)
+        #expect(entries.top == nil)
+    }
+
+    @Test("Pila tab width includes selection, two-digit LIVE count and off-tab alert before either fallback")
+    func pilaTabWidths() {
+        func items(_ label: Double) -> [PilaTabLayout.Width] {
+            (0..<5).map { i in
+                .init(index: 18, label: label, short: 22, adornments: i == 0 ? 10 : (i == 3 ? 44 : 0))
+            }
+        }
+        let normal = PilaTabLayout(items(30))
+        #expect(normal.style == .indexed)
+        #expect(normal.intrinsic == 294)
+        #expect(normal.spacing == 14.5)
+        let four = PilaTabLayout(Array(items(30).prefix(4)))
+        #expect(four.style == .indexed)
+        #expect(four.intrinsic + 3 * four.spacing == 352)
+        #expect(PilaTabLayout(items(30), available: 294).style == .indexed)
+        #expect(PilaTabLayout(items(30), available: 293.5).style == .labels)
+        let noIndex = PilaTabLayout(items(48))
+        #expect(noIndex.style == .labels)
+        #expect(noIndex.intrinsic + 4 * noIndex.spacing == 352)
+        let abbreviated = PilaTabLayout(items(64))
+        #expect(abbreviated.style == .short)
+        #expect(abbreviated.intrinsic == 164)
+        #expect(abbreviated.spacing == 47)
+        #expect(PilaTabLayout(items(64), available: 100).spacing == 0)
+    }
+
+    @Test("Pila panel budget follows alert specificity, distinct faces and compact vs expanded limits")
+    func pilaPanelGrantTransitions() {
+        func alert(_ id: String, _ specificity: Int) -> PilaOrbCandidate {
+            .init(id: id, priority: .p1, semantic: .rose, faceId: id,
+                  dedupKey: "live.alert", specificity: specificity)
+        }
+        let tab = alert("shell.tabbar", 1)
+        let preview = alert("preview", 2)
+        let row = alert("row", 3)
+        let stream = PilaOrbCandidate(id: "stream", priority: .p2, semantic: .blue, faceId: "row")
+        let peak = PilaOrbCandidate(id: "peak", priority: .p3, semantic: .indigo, faceId: "cost")
+        let done = PilaOrbCandidate(id: "done", priority: .p4, semantic: .mint, faceId: "notch.compact.right")
+        var candidates = [done, peak]
+        #expect(PilaOrbBudget.grants(for: candidates) == ["peak", "done"])
+        candidates += [tab, stream]
+        #expect(PilaOrbBudget.grants(for: candidates) == ["shell.tabbar", "stream"])
+        candidates.append(preview)
+        #expect(PilaOrbBudget.grants(for: candidates) == ["preview", "stream"])
+        candidates.append(row)
+        #expect(PilaOrbBudget.grants(for: candidates) == ["row", "peak"])
+        #expect(PilaOrbBudget.grants(for: candidates, limit: 1) == ["row"])
+        #expect(PilaOrbBudget.grants(for: [done, stream], limit: 1) == ["stream"])
+        #expect(PilaOrbBudget.grants(for: [done], limit: 1) == ["done"])
+    }
+}

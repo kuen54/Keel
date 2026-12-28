@@ -291,16 +291,21 @@ private func makeDemoScan(epoch: UInt64, singleRelay: Bool) -> SessionScan {
 }
 
 @MainActor
-func populateSessions(_ s: UsageStore) {
-    let sessions = s.sessionStore
+private func publishPreview(_ scan: SessionScan, to sessions: SessionStore) {
     // SessionStore has no public preview setter for its atomic snapshot. Feed the
     // synthetic scan through the existing monitor callback without starting it.
     guard let monitor = Mirror(reflecting: sessions).children.compactMap({ $0.value as? SessionMonitor }).first,
           let publish = Mirror(reflecting: monitor).descendant("onChange") as? (SessionScan) -> Void else {
         fatalError("SessionMonitor preview callback unavailable")
     }
-    publish(makeDemoScan(epoch: sessions.liveSnapshot.sourceAuthEpoch,
-                         singleRelay: s.visualMode == .pila && s.selectedTab == .session))
+    publish(scan)
+}
+
+@MainActor
+func populateSessions(_ s: UsageStore) {
+    let sessions = s.sessionStore
+    publishPreview(makeDemoScan(epoch: sessions.liveSnapshot.sourceAuthEpoch,
+                                singleRelay: s.visualMode == .pila && s.selectedTab == .session), to: sessions)
     precondition(sessions.activeRelayEdges.contains { $0.from == .antigravity && $0.to == .codex })
     precondition(sessions.filteredLiveCount > 0 && sessions.sourceLiveStatuses.count == demoSources.count)
     let now = Date()
@@ -518,6 +523,7 @@ func makeStore(
     s.language = .en
     s.themePreset = preset
     s.visualMode = visualMode
+    s.pilaIncreasedContrast = false
     s.displayMode = notch ? .notch : .menubar
     s.hasOAuthToken = true
     s.selectedTab = tab
@@ -637,7 +643,8 @@ struct DemoPopover: View {
 
     private var theme: AGYTheme {
         AGYTheme(preset: store.themePreset, visualMode: store.visualMode,
-                 colorScheme: dark || notch ? .dark : .light, isNotch: notch)
+                 colorScheme: dark || notch ? .dark : .light, isNotch: notch,
+                 isIncreasedContrast: store.pilaIncreasedContrast)
     }
     private var presentation: EffectiveVisualPresentation { theme.presentation }
     private var visibleTabs: [DisplayTab] {
@@ -674,6 +681,7 @@ struct DemoPopover: View {
             notch ? Color.clear : theme.canvas
             if presentation.usesArchivalGrain { ArchivalGrainOverlay() }
         })
+        .pilaPanelRoot(store: store)
         .environment(\.localizer, loc)
         .environment(\.agyTheme, theme)
         .environment(\.telemetryStaticRender, true)
@@ -685,8 +693,11 @@ struct DemoPopover: View {
     @ViewBuilder
     private var header: some View {
         let multiple = store.dataSources.enabledSources.count >= 2
-        if notch {
-            let minimum = compactDate ? TelemetryStepper.compactWidth : 96
+        if store.visualMode == .pila {
+            let ears = PilaNotchEars(cameraWidth: DemoNotch.cameraWidth(for: earWidth))
+            PilaShellHeader(store: store, tab: store.selectedTab, ears: notch ? ears : nil)
+        } else if notch {
+            let minimum: CGFloat = 96
             HStack(spacing: 0) {
                 HStack(spacing: 5) {
                     if multiple {
@@ -730,18 +741,14 @@ struct DemoPopover: View {
                 }
             }
             .frame(height: 20).padding(.horizontal, 14)
-            .padding(.top, store.visualMode == .pila ? 7 : 10)
-            .padding(.bottom, store.visualMode == .pila ? 7 : 8)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
         }
     }
 
     private var panelBody: some View {
         VStack(spacing: 0) {
-            if store.visualMode == .pila {
-                PilaChromeTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
-            } else {
-                TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
-            }
+            TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
 
             // Live production SwiftUI content
             Group {
@@ -779,55 +786,52 @@ struct DemoPopover: View {
 
             UpdateBannerStrip(updateService: store.updateService)
 
-            switch presentation.visualMode {
-            case .pila: Color.clear.frame(height: store.selectedTab == .subscription ? 0 : 6)
-            case .classic, .instrument: HairlineRule(showCrosshairs: true)
-            }
-
-            // Bare Statusline Footer
-            HStack(spacing: 6) {
-                if movesWordmarkToFooter {
-                    monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
-                }
-                let statusLabel: String? = {
-                    if store.selectedTab == .subscription {
-                        return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo(GalleryClock.wallRelative($0), loc)).uppercased() }
-                    }
-                    return String(format: loc("updated"), loc("justNow")).uppercased()
-                }()
+            if store.visualMode == .pila {
+                PilaShellFooter(store: store, showsWordmark: notch && earWidth < 96, onQuit: {})
+                    .frame(width: 352)
+            } else {
+                HairlineRule(showCrosshairs: true)
+                // Bare Statusline Footer
                 HStack(spacing: 6) {
-                    if let statusLabel {
-                        Text(statusLabel)
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundColor(theme.inkSecondary)
+                    if movesWordmarkToFooter {
+                        monoText("KEEL ·", 9, weight: .semibold, color: theme.inkMuted, tracking: 1).fixedSize()
                     }
-                    let shortcuts = presentation.showsThemeShortcutHint ? "⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘I · ⌘E"
-                    Text(statusLabel != nil ? "· " + shortcuts : shortcuts)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.inkMuted)
-                }.lineLimit(1)
-                Spacer()
-                HStack(spacing: 4) {
-                    Text(loc.language.displayName)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(theme.inkSecondary)
-                        .frame(width: 26, height: 22)
-                    Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                    demoBareIcon("ellipsis")
-                    Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                    demoBareIcon("arrow.clockwise")
-                    Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
-                    demoBareIcon("power")
+                    let statusLabel: String? = {
+                        if store.selectedTab == .subscription {
+                            return store.activePlanUpdatedAt.map { String(format: loc("updated"), timeAgo(GalleryClock.wallRelative($0), loc)).uppercased() }
+                        }
+                        return String(format: loc("updated"), loc("justNow")).uppercased()
+                    }()
+                    HStack(spacing: 6) {
+                        if let statusLabel {
+                            Text(statusLabel)
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundColor(theme.inkSecondary)
+                        }
+                        let shortcuts = presentation.showsThemeShortcutHint ? "⌘R · ⌘T · ⌘I · ⌘E" : "⌘R · ⌘I · ⌘E"
+                        Text(statusLabel != nil ? "· " + shortcuts : shortcuts)
+                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.inkMuted)
+                    }.lineLimit(1)
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Text(loc.language.displayName)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(theme.inkSecondary)
+                            .frame(width: 26, height: 22)
+                        Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
+                        demoBareIcon("ellipsis")
+                        Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
+                        demoBareIcon("arrow.clockwise")
+                        Rectangle().fill(theme.hairline).frame(width: 1, height: 11)
+                        demoBareIcon("power")
+                    }
                 }
+                .frame(height: 22)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-            .frame(height: 22)
-            .padding(.horizontal, 14)
-            .padding(.vertical, store.visualMode == .pila ? 4 : 7)
         }
-    }
-
-    private var compactDate: Bool {
-        notch && TelemetryStepper.compactDate(tab: store.selectedTab, mode: store.visualMode, earWidth: earWidth)
     }
 
     @ViewBuilder
@@ -839,7 +843,7 @@ struct DemoPopover: View {
                 canDecrement: true,
                 canIncrement: false,
                 onDecrement: {},
-                onIncrement: {}, compact: compactDate
+                onIncrement: {}
             )
         case .time:
             TelemetryStepper(
@@ -847,7 +851,7 @@ struct DemoPopover: View {
                 canDecrement: true,
                 canIncrement: false,
                 onDecrement: {},
-                onIncrement: {}, compact: compactDate
+                onIncrement: {}
             )
         case .session:
             let sessions = store.sessionStore
@@ -856,15 +860,7 @@ struct DemoPopover: View {
         case .subscription:
             if let source = store.dataSources.singleActiveSource {
                 let tier = store.planPresentationSummary(for: source).planTier
-                if store.visualMode == .pila {
-                    if let badge = PlanSummaryBuilder.compactTierLabel(tier) {
-                        HStack(spacing: 4) {
-                            AgentSourceIcon(source: source, size: 9, color: theme.pila.inkSecondary)
-                            PilaOvalBadge(text: badge)
-                        }
-                        .frame(maxWidth: 96, alignment: .trailing)
-                    }
-                } else if let badge = formatPlanTierBadge(tier) {
+                if let badge = formatPlanTierBadge(tier) {
                     let badgeColor = theme.isMultiColorSpectrum ? theme.accent : theme.accentSecondary
                     HStack(spacing: 4) {
                         AgentSourceIcon(source: source, size: 8, color: badgeColor)
@@ -947,7 +943,7 @@ struct DemoNotch: View {
             CompactNotchView(store: store, sessionStore: sessions, vm: vm,
                              notchWidth: cameraWidth, notchHeight: menuBarHeight)
                 .background(NotchShape().fill(.black))
-                .overlay(NotchShape().stroke(.white.opacity(0.18), lineWidth: 1))
+                .overlay { if store.visualMode != .pila { NotchShape().stroke(.white.opacity(0.18), lineWidth: 1) } }
         }.fixedSize()
     }
 
@@ -993,13 +989,14 @@ struct DemoNotch: View {
             .background(shape.fill(.black))
             .overlay {
                 if store.visualMode == .pila {
-                    shape.stroke(PilaSurfaceTokens.notch.hairlineCool, lineWidth: 0.55)
+                    let tokens = PilaSurfaceTokens(isDark: true, isNotch: true, isIncreasedContrast: store.pilaIncreasedContrast)
+                    shape.stroke(tokens.hairline, lineWidth: 0.55)
                 } else {
                     shape.stroke(.white.opacity(0.14), lineWidth: 1)
                 }
             }
             .clipShape(shape)
-            .overlay(alignment: .top) { camera }
+            .overlay(alignment: .top) { if store.visualMode != .pila { camera } }
     }
 
     var body: some View {
@@ -1063,6 +1060,7 @@ struct PilaRenderHarness {
                           focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil) {
         let name = (notch ? "notch-pila-" : "pila-") + suffix
         let size: CGSize
+        let loc = Localizer(language: store.language)
         if notch {
             let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail, staticFocus: focus, selectedDay: day).expandedPanel
             size = renderPilaPanel(name, panel, to: dir, palette: notch ? "notch" : (dark ? "dark" : "light"), budget: budget)
@@ -1085,6 +1083,7 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
     var harness = PilaRenderHarness(dir: dir, dark: dark, notch: notch, loc: loc, contentBudget: contentBudget)
 
     // Keep the gallery in the same capture order across all three modes.
+    try harness.renderPilaShell()
     harness.renderPilaUsage(.cost)
     harness.renderPilaLive(.sessions)
     harness.renderPilaTimePlan(.plan)
@@ -1565,7 +1564,7 @@ private func writePilaJSON(_ value: some Encodable, to url: URL) throws {
 @MainActor
 @discardableResult
 private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, palette: String,
-                             budget: Double? = nil, scale: CGFloat = 2) -> CGSize {
+                             budget: Double? = nil, scale: CGFloat = 2, limit: Int = 2) -> CGSize {
     var candidates = [PilaOrbCandidate]()
     var meta = PilaMetadata(palette: palette, scale: scale, faces: [], orbs: [])
     let panel = view.environment(\.telemetryStaticRender, true).environment(\.displayScale, scale)
@@ -1575,7 +1574,7 @@ private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, 
     })
     probe.scale = scale
     precondition(probe.cgImage != nil)
-    let grants = PilaOrbBudget.grants(for: candidates)
+    let grants = PilaOrbBudget.grants(for: candidates, limit: limit)
     let capture = panel.environment(\.pilaOrbGrants, grants)
         .overlayPreferenceValue(PilaFaceRegistry.self) { faces in
             let _ = meta.faces = faces
@@ -1586,6 +1585,7 @@ private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, 
             Color.clear
         }
     let size = render(name, capture, to: dir, scale: scale, maxHeightBudget: budget)
+    precondition(Set(meta.orbs.map(\.id)) == grants && meta.orbs.count == grants.count, "Orb capture mismatch for \(name)")
     let out = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
     do { try writePilaJSON(meta, to: out) }
     catch { fatalError("Cannot save \(out.path): \(error)") }
@@ -2079,7 +2079,7 @@ private extension PilaAuditCLI {
         for language in AppLanguage.allCases {
             let loc = Localizer(language: language)
             let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
-            let sheet = PilaFoundationSheet(loc: loc).environment(\.agyTheme, theme)
+            let sheet = PilaFoundationSheet(loc: loc).pilaPanelRoot(store: time).environment(\.agyTheme, theme)
             let name = "pila-foundation-" + language.rawValue
             renderPilaPanel(name, sheet, to: dir.path, palette: "light")
             let meta = try PilaMetadata.read(dir.appendingPathComponent(name + ".png"))
@@ -2233,5 +2233,181 @@ private extension PilaAuditCLI {
         try sheet(blind.map(\.1), columns: 5, width: 600, to: dir.appendingPathComponent("blind-test.png"))
         try writePilaJSON(["rowMajor": blind.map(\.0)], to: dir.appendingPathComponent("blind-test-key.json"))
         print("Wrote P1–P9, five pages, blind-test.png and blind-test-key.json to \(dir.path)")
+    }
+}
+
+// MARK: - Track D. Exercise the production shell with isolated, registered state cards.
+
+private extension PilaRenderHarness {
+    mutating func renderPilaShell() throws {
+        let store = fixture(.cost)
+        verifyEscape(store)
+        verifyResponderOrder(store)
+        store.currentMonthLoadPhase = .empty
+        for language in AppLanguage.allCases {
+            store.language = language
+            let loc = Localizer(language: language)
+            var widest: CGFloat = 0
+            for age: TimeInterval in [0.0, 59 * 60, 23 * 3600, 999 * 86400, -1] {
+                store.isLoading = age < 0
+                store.lastUpdate = Date.now.addingTimeInterval(-age)
+                let footer = PilaShellFooter(store: store, showsWordmark: true, onQuit: {})
+                    .fixedSize()
+                    .environment(\.localizer, loc)
+                    .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
+                    .environment(\.telemetryStaticRender, true)
+                let renderer = ImageRenderer(content: footer)
+                renderer.scale = 2
+                let size = renderer.nsImage!.size
+                precondition(size.height == 30 && size.width <= 352, "Footer overflow: \(language), \(size)")
+                widest = max(widest, size.width)
+            }
+            print("Pila footer \(language.rawValue) including narrow-ear wordmark: \(widest)pt")
+            store.isLoading = false
+            store.lastUpdate = Date.now.addingTimeInterval(-999 * 86400)
+            capture("shell-\(language.rawValue)", store, earWidth: 95)
+        }
+        store.language = .en
+        store.lastUpdate = Date.now.addingTimeInterval(-120)
+        store.pilaIncreasedContrast = true
+        capture("shell-contrast", store)
+        store.pilaIncreasedContrast = false
+        store.setPreviewMultiSource(state: .init(enabledSources: [.antigravity]))
+        store.hasOAuthToken = false
+        precondition(!store.hasPlanTabSurface)
+        capture("shell-four-tabs", store)
+
+        let sessions = store.sessionStore
+        let waiting = (0..<12).map { index in
+            SessionInfo(pid: 7100 + index, sessionId: "waiting-\(index)", cwd: "/demo/Keel",
+                        status: .waiting, waitingFor: "input", kind: "cli")
+        }
+        let pids = Set(waiting.map(\.pid))
+        let resolution = SessionLogic.reconcileDelegationsDetailed(sessions: waiting, manifests: [],
+            alivePids: pids, authorizedOrphanSources: [], now: demoDate.timeIntervalSince1970)
+        publishPreview(SessionScan(scannedAt: demoDate.timeIntervalSince1970, sessions: resolution.sessions,
+            resolution: resolution, labels: [:], sourceAuthEpoch: sessions.liveSnapshot.sourceAuthEpoch,
+            rawObservedSessions: waiting, alivePids: pids), to: sessions)
+        precondition(sessions.filteredLiveCount == 12 && sessions.keelLiveStatus.anyWaiting && !sessions.keelLiveStatus.anyError)
+        store.hasOAuthToken = true
+        capture("shell-wait-12", store)
+        let prefix = notch ? "notch-pila-" : "pila-"
+        let png = URL(fileURLWithPath: dir).appendingPathComponent(prefix + "shell-wait-12.png")
+        let meta = try PilaMetadata.read(png)
+        precondition(meta.faces.count == 1 && meta.orbs.map(\.semantic) == ["rose"] && meta.orbs.first?.faceId == "shell.tabbar")
+        if notch { try renderCompactWings() }
+    }
+
+    func verifyEscape(_ store: UsageStore) {
+        var dismissed = [String]()
+        for id in ["pinnedDay", "modelFocus", "drilldown"] {
+            store.pilaEscape.push(id: id) { dismissed.append(id) }
+        }
+        store.costDrillDown = .init(phase: .empty(target: .workspace(name: "Keel", expectedCostUSD: 1)))
+        for id in ["drilldown", "modelFocus", "pinnedDay"] {
+            precondition(store.handlePilaEscape() && dismissed.last == id && store.costDrillDown.isExpanded)
+        }
+        precondition(store.handlePilaEscape() && !store.costDrillDown.isExpanded)
+        precondition(!store.handlePilaEscape())
+    }
+
+    func renderCompactWings() throws {
+        let store = fixture(.cost)
+        let vm = NotchViewModel()
+        vm.closedNotchSize = CGSize(width: DemoNotch.cameraWidth(for: 112), height: 32)
+        let owner = SessionKey(source: .antigravity, rawId: "a1aa0001-0000-0000-0000-000000000001")
+        let sessions = store.sessionStore
+        let stream = sessions.liveTPS
+        let isolated = SessionStore()
+        isolated.setEnabledSources(store.dataSources.enabledSources)
+        isolated.setActiveSources(store.dataSources.activeSources)
+        func captureWing(_ name: String, _ source: SessionStore, _ semantic: PilaOrbSemantic?) throws {
+            let compact = CompactNotchView(store: store, sessionStore: source, vm: vm,
+                                           notchWidth: vm.closedNotchSize.width, notchHeight: vm.closedNotchSize.height)
+                .background(NotchShape().fill(.black))
+                .environment(\.colorScheme, .dark)
+            let file = "notch-pila-compact-" + name
+            let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1)
+            let meta = try PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(file + ".png"))
+            precondition(size.height == 32 && meta.orbs.map(\.semantic) == (semantic.map { [$0.rawValue] } ?? []))
+            precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" })
+        }
+        for reason in [NotchWingAlertReason.childInput, .childStalled] {
+            vm.activePresentation = NotchWingPresentation(ownerSessionKey: owner, triggerSource: .codex,
+                delegationKey: .init(childSource: .codex, jobId: "replay-verify", round: 2),
+                workspace: "Keel", reason: reason, needsConfirm: false)
+            try captureWing(reason == .childInput ? "alert" : "stalled", sessions, reason == .childInput ? .rose : .coral)
+        }
+        vm.activePresentation = nil
+        let running = SessionInfo(pid: 6101, sessionId: owner.rawId, cwd: "/demo/Keel", status: .busy)
+        let resolution = SessionLogic.reconcileDelegationsDetailed(sessions: [running], manifests: [],
+            alivePids: [6101], authorizedOrphanSources: [], now: demoDate.timeIntervalSince1970)
+        publishPreview(SessionScan(sessions: resolution.sessions, resolution: resolution, labels: [:], liveTPS: stream,
+            enabledSources: demoSources, sourceAuthEpoch: isolated.liveSnapshot.sourceAuthEpoch,
+            rawObservedSessions: [running], alivePids: [6101]), to: isolated)
+        isolated.liveTPS = stream
+        precondition(!isolated.keelLiveStatus.anyWaiting && sessions.keelLiveStatus.anyWaiting)
+        try captureWing("streaming", isolated, .blue)
+        try captureWing("streaming-with-wait", sessions, .blue)
+        isolated.liveTPS = .init(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [],
+                                  isWorking: true, activeGeneratingCount: 2, thinkingSessionCount: 2)
+        try captureWing("thinking", isolated, nil)
+        let idle = SessionStore()
+        vm.activePresentation = NotchWingPresentation(ownerSessionKey: owner, triggerSource: .antigravity,
+            workspace: "Keel", surface: "CLI", reason: .done, needsConfirm: false, isDone: true)
+        try captureWing("done", idle, .mint)
+        vm.activePresentation = nil
+        try captureWing("fallback", idle, nil)
+    }
+}
+
+private extension PilaRenderHarness {
+    /// Exercise the monitor with window-scoped events. Keep the test panel
+    /// offscreen and dispatch locally only. Never synthesize system input.
+    func verifyResponderOrder(_ store: UsageStore) {
+        let panel = NotchPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 120))
+        panel.isInteractive = true
+        let monitor = PopoverKeyboardShortcutMonitor()
+        var closes = 0
+        panel.onCancelOperation = { if !store.handlePilaEscape() { closes += 1 } }
+        store.isPanelVisible = true
+        monitor.configure(store: store, onClose: { closes += 1 }, active: true)
+        defer {
+            store.isPanelVisible = false
+            monitor.uninstall()
+            panel.onCancelOperation = nil
+            panel.close()
+        }
+
+        func key(_ code: UInt16, modifiers: NSEvent.ModifierFlags = []) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+            precondition(event.window === panel)
+            return monitor.handleKeyDown(event)
+        }
+
+        var dismissed = 0
+        store.pilaEscape.push(id: "focus") { dismissed += 1 }
+        let field = NSTextView(frame: panel.contentView!.bounds)
+        panel.contentView?.addSubview(field)
+        precondition(panel.makeFirstResponder(field))
+        precondition(!key(53))
+        let control = NSButton(frame: NSRect(x: 10, y: 0, width: 24, height: 24))
+        panel.contentView?.addSubview(control)
+        precondition(panel.makeFirstResponder(control))
+        precondition(key(53) && panel.firstResponder !== control)
+        let host = NSHostingView(rootView: PilaLink(title: "TEST", action: {}))
+        panel.contentView?.addSubview(host)
+        precondition(panel.makeFirstResponder(host))
+        precondition(!key(53))
+        precondition(!key(48) && !key(48, modifiers: .shift))
+        for arrow: UInt16 in 123...126 { precondition(!key(arrow, modifiers: [.numericPad, .function])) }
+        precondition(dismissed == 0 && closes == 0)
+        // A declined exit propagates to the panel's cancelOperation.
+        panel.cancelOperation(nil)
+        precondition(dismissed == 1 && closes == 0)
+        precondition(panel.makeFirstResponder(nil))
+        precondition(key(53) && closes == 1)
     }
 }

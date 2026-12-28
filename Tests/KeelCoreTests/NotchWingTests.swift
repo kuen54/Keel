@@ -89,3 +89,29 @@ extension LiveTelemetryTests {
         )
     }
 }
+
+extension LiveTelemetryTests {
+    @Test("Pila typed compact presentation preserves delegation identity and drops stale rates")
+    func pilaTypedWingOrder() {
+        let owner = SessionKey(source: .antigravity, rawId: "owner")
+        let input = NotchWingPresentation(ownerSessionKey: owner, triggerSource: .codex,
+            delegationKey: .init(childSource: .codex, jobId: "job", round: 2),
+            workspace: "Keel", reason: .childInput, needsConfirm: false)
+        let done = NotchWingPresentation(ownerSessionKey: owner, triggerSource: .antigravity,
+            workspace: "Keel", surface: "CLI", reason: .done, needsConfirm: false, isDone: true)
+        let stream = LiveTPSSnapshot(currentTPS: 45, peakTPS: 50, perSessionTPS: [:], sparkline: [50, 45],
+                                     isWorking: true, thinkingSessionCount: 2)
+        let think = LiveTPSSnapshot(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [],
+                                    isWorking: true, thinkingSessionCount: 2)
+        let stale = LiveTPSSnapshot(currentTPS: 45, peakTPS: 50, perSessionTPS: [:], sparkline: [50, 45],
+                                    isWorking: true, isStale: true)
+        func resolve(_ notice: NotchWingPresentation?, _ tps: LiveTPSSnapshot) -> NotchCompactWingPresentation {
+            NotchLiveTelemetryWingResolver.resolvePresentation(activePresentation: notice, liveTPS: tps.pilaPresentation)
+        }
+        #expect(resolve(input, stream) == .alert(input, abbreviatedToolTag: nil))
+        #expect(resolve(done, stream) == .streaming(tps: 45))
+        #expect(resolve(done, think) == .thinking(count: 2))
+        #expect(resolve(done, stale) == .done(done))
+        #expect(resolve(nil, stale) == .fallbackValue)
+    }
+}
