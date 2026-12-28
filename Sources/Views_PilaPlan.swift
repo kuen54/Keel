@@ -1,4 +1,35 @@
 import SwiftUI
+import CoreText
+
+/// Measure and render the same line fragments, including unbroken provider identifiers.
+struct PilaLedgerValue {
+    static let width: CGFloat = 352 - 104
+    let original: String
+    let lines: [String]
+    var height: CGFloat { CGFloat(lines.count) * PilaType.value.lineHeight }
+
+    init(_ value: String, language: AppLanguage) {
+        original = value
+        let type = PilaType.value
+        let text = PilaType.uppercase(value, language: language)
+        let attributed = NSMutableAttributedString(string: text, attributes: [
+            .font: type.nsFont(language: language), .kern: type.tracking
+        ])
+        for range in PilaType.cjkRanges(in: text) { attributed.removeAttribute(.kern, range: range) }
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        let source = text as NSString
+        var fragments = [String]()
+        var start = 0
+        while start < source.length {
+            let count = CTTypesetterSuggestLineBreak(typesetter, start, Self.width - 1)
+            let length = count > 0 ? count : source.rangeOfComposedCharacterSequence(at: start).length
+            let line = source.substring(with: NSRange(location: start, length: length))
+            fragments.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+            start += length
+        }
+        lines = fragments.isEmpty ? [""] : fragments
+    }
+}
 
 @MainActor private final class PilaPlanDeckRoutes: ObservableObject {
     private var routers = [AgentSource: PilaPlanSourceRouter]()
@@ -146,8 +177,8 @@ private struct PlanTierKey: View {
             // value available without displacing the refresh action or numbers.
             let short = label.count <= 12 ? label : "\(label.prefix(5))…\(label.suffix(5))"
             PilaBadgeKey(text: short)
-                .accessibilityLabel(label)
-                .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStatic, helpText: label))
+                .accessibilityLabel(tier ?? label)
+                .modifier(PlanStaticSafeHoverModifier(isStaticRender: isStatic, helpText: tier ?? label))
         }
     }
 }
@@ -176,7 +207,7 @@ struct PilaPlanDeckView: View {
                     .equatable()
                 if sources.count > 1 {
                     PilaCard(tone: .cool, faceId: "plan-sources", kind: .register) {
-                        VStack(alignment: .leading, spacing: theme.isIncreasedContrast ? 0 : 4) {
+                        VStack(alignment: .leading, spacing: 4) {
                             PilaType.label.planText(loc("pilaPlanSources") + String(format: " // %02d", sources.count), loc)
                                 .foregroundStyle(theme.pila.inkMuted).frame(height: 17)
                             ForEach(summaries.filter { $0.source != source }) { other in
@@ -349,33 +380,27 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
         let viewport = min(bands.count, PilaPlanConstants.maxExpandedWindowsBeforeScrolling - windows.primary.count)
         let risk = windows.presentationRisk(isOverflowExpanded: expanded)
         let focus = PilaPlanFocus([summary], single: snapshot.isSingleSource)
-        let ledgerHeight = rows.reduce(CGFloat.zero) { $0 + $1.height }
+        let fallback = bands.isEmpty && rows.isEmpty
+            ? PilaLedgerValue(windows.primary.map(\.compactBalance).joined(separator: " · "), language: loc.language) : nil
+        let ledgerHeight = rows.reduce(fallback?.height ?? CGFloat.zero) { $0 + $1.height }
         let detailHeight = CGFloat(viewport * 34 + (hidden > 0 ? 24 : 0) + (risk == nil ? 0 : 17))
         let lower = 40 + max(17, ledgerHeight + detailHeight)
-        // Leave the 128pt dials and register rows intact. The notch spends
-        // another 34pt on its header and bottom edge, taken from the spacers.
-        let height: CGFloat = switch windows.primary.count {
-        case 1: 316
-        case 2 where bands.count > 2: theme.isIncreasedContrast ? 410 : 394
-        case 2: theme.isIncreasedContrast ? 438 : 420
-        case 3: 536
-        default: 640
-        }
-        let dialHeight = height + (expandedLogin ? 17 : 0) - (theme.isNotch ? 34 : 0)
+        let accountHeight: CGFloat = source == .codex
+            ? (showsLogin ? 24 : 17) + (expandedLogin ? 17 : 0)
+            : (summary.isOfflineCached || CoreKit.nonEmpty(quota?.accountEmail) != nil ? 17 : 0)
+        let dialRows: CGFloat = windows.primary.count > 2 ? 2 : 1
+        let dialHeight = 40 + 24 + accountHeight + dialRows * (16 + 17 + 128 + 34)
         return PilaTimePlanDuplex(primaryId: "plan-primary-dials", secondaryId: "plan-primary-ledger",
-                                  primaryKind: .field, secondaryKind: .register,
+                                  primaryKind: .chart, secondaryKind: .register,
                                   primaryHeight: dialHeight, secondaryHeight: lower) {
-            VStack(spacing: 0) {
-                header(compactAccount: theme.isIncreasedContrast && windows.primary.count == 4)
-                Spacer()
+            VStack(spacing: 16) {
+                header()
                 dialRow(windows.primary.prefix(2), focus: focus, grid: windows.primary.count == 4,
                         sharingColumns: windows.sharesColumnHeadings)
                 if windows.primary.count > 2 {
-                    Spacer()
                     dialRow(windows.primary.dropFirst(2), focus: focus, grid: windows.primary.count == 4,
                             sharingColumns: windows.sharesColumnHeadings)
                 }
-                Spacer()
             }
         } secondary: {
             VStack(alignment: .leading, spacing: 0) {
@@ -395,16 +420,14 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                         .accessibilityLabel(expanded ? title : String(format: loc("planOverflowA11yFmt"), hidden))
                 }
                 ledger(rows)
-                if bands.isEmpty && rows.isEmpty {
-                    entry(loc("pilaPlanRemaining"), windows.primary.map(\.compactBalance).joined(separator: " · "))
-                }
+                if let fallback { entry(loc("pilaPlanRemaining"), fallback) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     // MARK: - Header and account disclosure
 
-    private func header(compactAccount: Bool = false) -> some View {
+    private func header() -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 PilaDotGlyph(kind: source.planGlyph)
@@ -429,7 +452,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                         PilaPlanClock { now in
                             let prefix = summary.isSampleTimestampFallback ? "FILE" : "LOG"
                             let age = PlanSummaryBuilder.formatCompactAge(since: sample, now: now)
-                            PilaType.label.planText("\(prefix) · \(age)", loc).foregroundStyle(theme.pila.inkMuted)
+                            PilaType.label.planText("\(prefix) · \(age)", loc).foregroundStyle(theme.pila.inkQuiet)
                         }
                     }
                     Spacer(minLength: 0)
@@ -447,7 +470,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                 PilaBadgeKey(text: loc("pilaPlanOffline")).frame(height: 17)
             } else if let email = CoreKit.nonEmpty(quota?.accountEmail) {
                 entity(email, level: .quiet)
-                    .frame(maxWidth: compactAccount ? 76 : .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: 17)
             }
         }
@@ -558,9 +581,8 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
         }
         .overlay(alignment: .bottom) {
             // At four windows, read each pair as a register. Shared labels
-            // keep both numbers aligned under their own 128pt dial. The
-            // high-contrast grid uses one legend for both rows.
-            if grid && (!theme.isIncreasedContrast || windows.startIndex == 0) {
+            // keep both numbers aligned under their own 128pt dial.
+            if grid {
                 VStack(spacing: 0) {
                     sharedLabel("planResetShortFmt")
                     sharedLabel("planPaceFmt")
@@ -661,7 +683,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                             entity(window.pilaTitle, level: .label).frame(width: 104, alignment: .leading)
                             PilaDotScale(fraction: Double(window.pilaRemaining) / 100, dotCount: 40,
                                          tick: pace?.expectedRemainingFraction)
-                                .frame(maxWidth: theme.isIncreasedContrast ? 136 : .infinity)
+                                .frame(maxWidth: .infinity)
                             PilaType.value.planText("\(window.pilaRemaining)%", loc)
                                 .foregroundStyle(theme.pila.ink)
                                 .frame(width: 44, alignment: .trailing)
@@ -685,14 +707,14 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
     // MARK: - Source-specific ledger
 
     private enum LedgerRow {
-        case amount(label: String, value: String, fraction: Double? = nil)
+        case amount(label: String, value: PilaLedgerValue, fraction: Double? = nil)
         case expired(PlanWindowSummary)
         case failure(PilaPlanFailure)
         case offline
 
         var height: CGFloat {
             switch self {
-            case .amount(_, _, .some): return 34
+            case .amount(_, let value, let fraction): return value.height + (fraction == nil ? 0 : 17)
             case .failure: return 24
             default: return 17
             }
@@ -702,6 +724,9 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
     private var ledgerRows: [LedgerRow] {
         guard let quota else { return [] }
         var rows: [LedgerRow] = []
+        func amountRow(label: String, value: String, fraction: Double? = nil) -> LedgerRow {
+            .amount(label: label, value: PilaLedgerValue(value, language: loc.language), fraction: fraction)
+        }
         switch source {
         case .antigravity:
             let pools = [(loc("subPromptCredits"), quota.promptCredits), (loc("subFlowCredits"), quota.flowCredits),
@@ -713,15 +738,15 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                     .font: PilaType.value.nsFont(language: loc.language), .kern: PilaType.value.tracking
                 ]).width
                 if width <= 244 {
-                    rows.append(.amount(label: loc("subCreditsTitle"), value: details))
+                    rows.append(amountRow(label: loc("subCreditsTitle"), value: details))
                 } else {
                     for (index, pool) in pools.enumerated() {
-                        rows.append(.amount(label: index == 0 ? loc("subCreditsTitle") : "", value: pool))
+                        rows.append(amountRow(label: index == 0 ? loc("subCreditsTitle") : "", value: pool))
                     }
                 }
             }
             if quota.extra_usage?.is_enabled == true {
-                rows.append(.amount(label: loc("claudeExtraUsageTitle"), value: loc("pilaPlanEnabled")))
+                rows.append(amountRow(label: loc("claudeExtraUsageTitle"), value: loc("pilaPlanEnabled")))
             }
         case .codex:
             if let credits = quota.codex?.credits {
@@ -729,11 +754,11 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                 case .unlimited: loc("codexUnlimited")
                 case .metered(let amount): amount.map { NSDecimalNumber(decimal: $0).stringValue } ?? "—"
                 }
-                rows.append(.amount(label: loc("codexCreditsTitle"), value: balance))
+                rows.append(amountRow(label: loc("codexCreditsTitle"), value: balance))
             }
             rows.append(contentsOf: summary.expiredWindows.map(LedgerRow.expired))
             for reason in quota.codex?.limitReasons ?? [] {
-                rows.append(.amount(label: loc("pilaPlanLimit"), value: reasonLabel(reason)))
+                rows.append(amountRow(label: loc("pilaPlanLimit"), value: reasonLabel(reason)))
             }
         case .claudeCode:
             if let extra = quota.extra_usage, extra.is_enabled {
@@ -741,13 +766,13 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                 if let used = extra.used_credits, used.isFinite && used >= 0 {
                     let amount = formatCostTabular(used / 100)
                     if let cap = extra.monthly_limit, cap.isFinite && cap > 0 {
-                        rows.append(.amount(label: title, value: "\(amount) / \(formatCostTabular(cap / 100))",
+                        rows.append(amountRow(label: title, value: "\(amount) / \(formatCostTabular(cap / 100))",
                                             fraction: used / cap))
                     } else {
-                        rows.append(.amount(label: title, value: amount))
+                        rows.append(amountRow(label: title, value: amount))
                     }
                 } else {
-                    rows.append(.amount(label: title, value: loc("pilaPlanEnabled")))
+                    rows.append(amountRow(label: title, value: loc("pilaPlanEnabled")))
                 }
             }
         }
@@ -799,12 +824,21 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
             .frame(width: 104, alignment: .leading)
     }
 
-    private func entry(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 0) {
-            key(label)
-            PilaType.value.planText(value, loc).foregroundStyle(theme.pila.ink).fixedSize()
-        }.frame(height: 17)
-        .accessibilityElement(children: .combine)
+    private func entry(_ label: String, _ value: PilaLedgerValue) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            key(label).frame(minHeight: 17)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(value.lines.indices, id: \.self) { index in
+                    PilaType.value.text(value.lines[index], language: loc.language)
+                        .foregroundStyle(theme.pila.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: PilaType.value.lineHeight)
+                }
+            }.frame(width: PilaLedgerValue.width, alignment: .leading)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: label + " " + value.original))
+        .modifier(PlanStaticSafeHoverModifier(isStaticRender: exporting, helpText: value.original))
     }
 }
 

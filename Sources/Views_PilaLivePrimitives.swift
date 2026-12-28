@@ -12,6 +12,7 @@ struct PilaReplayDeck: View {
     let timer: ReplayTimelineBox
     let hover: ReplayWaterfallHoverModel
     @Binding var folded: Bool
+    @FocusState private var scrubFocused: Bool
     let active, reduceMotion: Bool
     let select: (String) -> Void
     let retry: () -> Void
@@ -196,13 +197,34 @@ struct PilaReplayDeck: View {
                     if duration > 0 {
                         PilaPlayhead(cursor: timer.cursor, scrubber: true)
                         if !isStatic {
-                            Color.clear.contentShape(Rectangle()).pointingCursor("pila-replay-scrub")
-                                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                                    guard geo.size.width > 0 else { return }
-                                    dispatch(.beginScrub)
-                                    dispatch(.scrub(progress: CoreKit.clamp01(value.location.x / geo.size.width), index: index.scrub))
-                                }.onEnded { _ in endScrub() })
-                                .onDisappear { endScrub() }
+                            ReplayReadout(channel: timer.clock) { seconds in
+                                Color.clear.contentShape(Rectangle()).pointingCursor("pila-replay-scrub")
+                                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                                        guard geo.size.width > 0 else { return }
+                                        scrubFocused = true
+                                        dispatch(.beginScrub)
+                                        dispatch(.scrub(progress: CoreKit.clamp01(value.location.x / geo.size.width), index: index.scrub))
+                                    }.onEnded { _ in endScrub() })
+                                    .focusable()
+                                    .focused($scrubFocused)
+                                    .focusedValue(\.pilaScrubber, true)
+                                    .overlay {
+                                        if scrubFocused {
+                                            RoundedRectangle(cornerRadius: 4).strokeBorder(theme.pila.ink, lineWidth: 1)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                                    .onExitCommand { scrubFocused = false }
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(Text(verbatim: loc("sessionModeBlackBox") + " · " + loc("pilaLiveDuration")))
+                                    .accessibilityValue(Text(verbatim: ReplayLogic.formatClock(seconds)
+                                        + " / " + ReplayLogic.formatClock(duration)))
+                                    .accessibilityAdjustableAction { direction in
+                                        let step = ReplayScrubCommand.step(forward: direction == .increment, coarse: false)
+                                        seek(step.progress(from: timer.cursor.value), tl)
+                                    }
+                                    .onDisappear { endScrub() }
+                            }
                         }
                     }
                 }
@@ -218,7 +240,7 @@ struct PilaReplayDeck: View {
                 Spacer()
                 PilaType.label.text(total)
             }
-            .foregroundStyle(theme.pila.inkMuted)
+            .foregroundStyle(theme.pila.inkQuiet)
             .frame(height: 17)
         }
     }

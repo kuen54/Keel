@@ -157,6 +157,10 @@ struct PilaNotchEars: Equatable, Sendable {
     var showsWordmark: Bool { width >= 96 }
     var compactDate: Bool { !showsWordmark }
 
+    func requiresLowerRow(measuredWidth: Double) -> Bool {
+        !measuredWidth.isFinite || measuredWidth.rounded(.up) > width
+    }
+
     init(cameraWidth: Double) {
         width = cameraWidth > 0 ? max(0, (456 - (cameraWidth + 12)) * 0.5 - 18) : 160
     }

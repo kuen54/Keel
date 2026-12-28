@@ -329,9 +329,8 @@ private struct TimeArtwork: View, Equatable {
             // Area encodes duration. Distinguish the peak from the rest of
             // the field when the two halftone inks gain extra contrast.
             let dense = resolveCGColor(colors.halftoneDense, isDark: theme.isDark)
-            let sparse = resolveCGColor(colors.halftoneSparse, isDark: theme.isDark)
             for cell in grid.cells where cell.isInYear {
-                let ink = colors.isIncreasedContrast && cell.normalizedIntensity < 1 ? sparse : dense
+                let ink = colors.isIncreasedContrast && cell.normalizedIntensity == 1 ? activeInk : dense
                 dot(geometry.center(cell.col, cell.row), radius: cell.dotRadius(maxRadius: geometry.radius),
                     color: cell.seconds > 0 ? ink : gridInk)
             }
@@ -497,8 +496,8 @@ private struct WeekPage: View {
     var body: some View {
         VStack(spacing: 10) {
             PilaTimePlanDuplex(primaryId: "time-week-hero", secondaryId: "time-week-field",
-                               primaryKind: .register, secondaryKind: .field, secondaryTone: .cool,
-                               primaryHeight: theme.isNotch ? 162 : 174, secondaryHeight: selectedRow == nil ? 372 : 282) {
+                               primaryKind: .register, secondaryKind: .chart, secondaryTone: .cool,
+                               primaryHeight: 174, secondaryHeight: 40 + 17 + 6 + 7 * 24) {
                 TimeHero(title: loc("timeWeek"), seconds: week.weekTotal, weekLabel: weekLabel) {
                     TimeMetric(key: loc("timeDailyAvg"), value: timeDuration(week.avgTotal), note: denominator)
                     TimeMetric(key: loc("timeLongest"), value: week.longestSec == 0 && week.weekTotal > 0 ?
@@ -506,11 +505,8 @@ private struct WeekPage: View {
                     WeekInspection(grid: grid, channel: channel)
                 }
             } secondary: {
-                // Reuse lower whitespace for the day tape without moving
-                // the hit strips under the pointer when the paper opens.
+                // Opening the tape appends a sibling without shifting any row.
                 field
-                    .padding(.top, 42)
-                    .frame(maxHeight: .infinity, alignment: .top)
             }
             if let row = selectedRow {
                 DayTape(row: row, todayKey: snapshot.todayKey,
@@ -543,19 +539,19 @@ private struct WeekPage: View {
                     if let today {
                         TimeNowOverlay(dayKey: today.dayKey, todayKey: snapshot.todayKey,
                                        snapshotMinute: today.nowMin, tape: false)
-                            .frame(height: 22).offset(y: CGFloat(today.index) * 22)
+                            .frame(height: 24).offset(y: CGFloat(today.index) * 24)
                     }
                 }
                 edges(symbols: symbols, totals: true)
             }
-            .frame(height: 154)
+            .frame(height: 7 * 24)
         }
     }
 
     private func edges(symbols: [String], totals: Bool) -> some View {
         VStack(spacing: 0) {
             ForEach(week.rows, id: \.dayKey) { row in
-                HStack(spacing: 6) {
+                let label = HStack(spacing: 6) {
                     if totals {
                         PilaType.value.text(timeDuration(row.totalSeconds)).foregroundStyle(theme.pila.ink)
                     } else {
@@ -566,12 +562,19 @@ private struct WeekPage: View {
                     }
                 }
                 .fixedSize()
-                .frame(width: totals ? 50 : 34, height: 22, alignment: totals ? .trailing : .leading)
+                .frame(width: totals ? 50 : 34, height: 24, alignment: totals ? .trailing : .leading)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    guard interactive, row.dayKey >= "1970-01-01", row.dayKey <= snapshot.todayKey else { return }
-                    router.actions.onSelectDay(.init(dayKey: row.dayKey))
-                }
+                if interactive, let day = PilaTimeSelection.fullDay(row.dayKey, today: snapshot.todayKey) {
+                    if totals {
+                        label.onTapGesture { router.actions.onSelectDay(day) }
+                    } else {
+                        Button { router.actions.onSelectDay(day) } label: { label }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text(verbatim: timeDay(day.dayKey, language: loc.language)
+                                + " · " + timeDuration(row.totalSeconds)))
+                            .accessibilityAddTraits(day == snapshot.selection ? .isSelected : [])
+                    }
+                } else { label }
             }
         }
     }
@@ -849,8 +852,8 @@ private struct MonthPage: View {
                                                        dayKeys: grid.cells.compactMap(\.dayKey))
         let title = monthNames(loc.language, short: false)[grid.month - 1]
         PilaTimePlanDuplex(primaryId: "time-month-hero", secondaryId: "time-month-field",
-                           primaryKind: .register, secondaryKind: .field, secondaryTone: .cool,
-                           primaryHeight: 182, secondaryHeight: 378) {
+                           primaryKind: .register, secondaryKind: .chart, secondaryTone: .cool,
+                           primaryHeight: 182, secondaryHeight: 40 + 17 + 8 + CGFloat(rows) * 26) {
             TimeHero(title: title, seconds: grid.monthTotalSeconds) {
                 TimeMetric(key: loc("pilaTimeActiveDayAvg"), value: grid.activeDayCount > 0 ? timeDuration(average) : "—",
                            note: loc("specimenDaysLabel"))
@@ -950,7 +953,7 @@ private struct YearPage: View {
                     calendar(labels: labels, selection: selection, start: .init(col: fallback.col, row: fallback.row))
                 }
             }
-            PilaCard(tone: .warm, faceId: "time-year-months", kind: .field) {
+            PilaCard(tone: .warm, faceId: "time-year-months", kind: .chart) {
                 YearMonths(layout: barcode, labels: labels, selectedKey: selection,
                            channel: months, interactive: interactive, onSelect: router.onSelectMonth)
             }
@@ -1105,7 +1108,6 @@ private struct YearMonths: View {
             }
         }
         .foregroundStyle(theme.pila.ink)
-        .frame(height: theme.isNotch ? 220 : 234)
     }
 
     private func text(_ slot: PilaBarcodeLayout.Slot) -> String {

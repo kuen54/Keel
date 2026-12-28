@@ -40,35 +40,26 @@ private struct PilaCostModels: View {
     let snapshot: PilaUsageRenderSnapshot
     let entries: [DisplayModelEntry]
     let focus: PilaUsageFocus
-    @State private var expanded = false
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let limit = snapshot.selectedScope == .today ? 1 : 2
         let total = max(snapshot.usage.cost, entries.reduce(0) { $0 + $1.usage.cost })
         PilaCard(tone: .cool, faceId: "cost.models") {
             VStack(alignment: .leading, spacing: 0) {
-                PilaUsageListHeader(title: loc("pilaUsageModels"), count: entries.count,
-                                    hiddenCount: entries.count - limit, faceID: "cost.models", expanded: $expanded) {
+                PilaUsageListHeader(title: loc("pilaUsageModels"), count: entries.count) {
                     PilaUsageLabel(loc("pilaUsageShareCost"))
                 }
                 if entries.isEmpty {
                     PilaType.quiet.text(loc("noData"), language: loc.language).foregroundStyle(theme.pila.inkQuiet)
                 }
                 PilaModelFocusObserver(focus) { target in
-                    let selected = entries.firstIndex { $0.id == target?.rowId }
-                    let leading = (selected ?? 0) >= limit ? limit - 1 : limit
                     ForEach(entries.indices, id: \.self) { i in
-                        let entry = entries[i]
-                        if expanded || i < leading || selected == i {
-                            PilaCostModelRow(index: i, entry: entry, total: total, target: target,
-                                             breakdown: snapshot.sourceBreakdown, router: focus.router)
-                        }
+                        PilaCostModelRow(index: i, entry: entries[i], total: total, target: target,
+                                         breakdown: snapshot.sourceBreakdown, router: focus.router)
                     }
                 }
             }
-            .padding(.vertical, expanded ? 12 : 0)
         }
     }
 }
@@ -128,7 +119,7 @@ private struct PilaCostModelRow: View {
             isStaticRender: isStatic || !visible, cursorToken: "pila-model-\(entry.id)",
             enabled: true, helpText: summary + "\n" + hint, a11yLabel: summary, isSelected: selected,
             onHoverChanged: { hovered = $0 }, onActivate: {
-                router.onFocus(selected ? nil : entry.focusTarget)
+                router.focusModel(selected ? nil : entry.focusTarget)
                 CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
             }))
         .accessibilityHint(hint)
@@ -157,7 +148,6 @@ private struct PilaWorkspaces: View {
     let snapshot: PilaUsageRenderSnapshot
     let router: PilaUsageRouter
     let workspaces: [WorkspaceUsage]
-    @State private var expanded = false
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
@@ -167,19 +157,18 @@ private struct PilaWorkspaces: View {
             totalCost: snapshot.usage.cost, breakdown: snapshot.sourceBreakdown)
         PilaCard(tone: .warm, faceId: "cost.workspaces") {
             VStack(alignment: .leading, spacing: 0) {
-                PilaUsageListHeader(title: loc("pilaUsageWorkspaces"), count: workspaces.count,
-                                    hiddenCount: workspaces.count - 1, faceID: "cost.workspaces", expanded: $expanded) {
+                PilaUsageListHeader(title: loc("pilaUsageWorkspaces"), count: workspaces.count) {
                     switch attribution {
                     case .knownSources:
                         PilaBadgeKey(text: loc("workspaceKnownSourcesTag")).help(loc("workspaceApproxFootnote"))
                     case .selectedShare(let fraction):
-                        PilaUsageLabel(String(format: "◆ %.1f%%", fraction * 100))
+                        PilaType.label.text(String(format: "◆ %.1f%%", fraction * 100)).foregroundStyle(theme.pila.inkQuiet)
                     case .none: EmptyView()
                     }
                 }
                 ForEach(workspaces.indices, id: \.self) { i in
                     let workspace = workspaces[i]
-                    if expanded || (selected.map { $0 == workspace.name } ?? (i == 0)) {
+                    if selected == nil || selected == workspace.name {
                         PilaWorkspaceRow(snapshot: snapshot, router: router, index: i, workspace: workspace,
                                          approximate: attribution == .knownSources)
                     }

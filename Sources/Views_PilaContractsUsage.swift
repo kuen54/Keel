@@ -41,6 +41,17 @@ struct PilaUsageRenderSnapshot: Equatable {
     var actions: PilaUsageActions
     var onSelectScope: (UsagePeriodScope) -> Void
     var onFocus: (ModelFocusTarget?) -> Void
+    private weak var escape: PilaEscapeStackBox?
+
+    func bindEscape(_ stack: PilaEscapeStackBox?) {
+        if escape !== stack { escape?.remove(id: PilaUsageEscape.modelFocus.rawValue) }
+        escape = stack
+    }
+
+    func focusModel(_ target: ModelFocusTarget?) {
+        onFocus(target)
+        escape?.setUsage(.modelFocus, active: target != nil) { [weak self] in self?.onFocus(nil) }
+    }
 
     init(actions: PilaUsageActions, onSelectScope: @escaping (UsagePeriodScope) -> Void,
          onFocus: @escaping (ModelFocusTarget?) -> Void) {

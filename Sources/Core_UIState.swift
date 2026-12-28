@@ -1333,9 +1333,41 @@ public struct SessionKeyModifiers: OptionSet, Equatable, Sendable {
     public static let arrowKeyBenign: SessionKeyModifiers = [.numericPad, .function]
 }
 
+enum TimeStepperRoute: Equatable, Sendable {
+    case pila, month, year
+
+    static func resolve(mode: TelemetryVisualMode, isYear: Bool) -> Self {
+        mode == .pila ? .pila : isYear ? .year : .month
+    }
+}
+
+extension PilaTimeSelection {
+    static func fullDay(_ key: String, today: String) -> Self? {
+        guard key >= "1970-01-01", key <= today, AppDate.parseDayKeyComponents(key) != nil else { return nil }
+        return Self(dayKey: key)
+    }
+}
+
+struct PilaBarcodeInspection: Equatable, Sendable {
+    private(set) var pointer: String?
+    private(set) var keyboard: String?
+    var target: String? { keyboard ?? pointer }
+
+    mutating func hover(_ day: String?) {
+        pointer = day
+        if day != nil { keyboard = nil }
+    }
+
+    mutating func inspect(_ day: String?) { keyboard = day }
+}
+
+public enum SessionKeyFocus: Equatable, Sendable {
+    case canvas, nativeControl, action, selector, scrubber
+}
+
 public enum SessionKeyAction: Equatable, Sendable {
     case moveSelection(delta: Int), activateSelected, expandSelection, collapseSelection
-    case replayTogglePlay, replayStepPrev, replayStepNext, ignore
+    case replayTogglePlay, replayStepPrev, replayStepNext, replayScrub(ReplayScrubCommand), ignore
 }
 
 public enum SessionKeyRouter {
@@ -1347,8 +1379,24 @@ public enum SessionKeyRouter {
     public static let keyCodeDownArrow: UInt16 = 125
     public static let keyCodeUpArrow: UInt16 = 126
 
-    public static func route(keyCode: UInt16, modifiers: SessionKeyModifiers, isPanelVisible: Bool, isSessionTabActive: Bool, mode: SessionDeckMode = .live) -> SessionKeyAction {
-        guard isPanelVisible, isSessionTabActive, modifiers.subtracting(.arrowKeyBenign).isEmpty else { return .ignore }
+    public static func route(keyCode: UInt16, modifiers: SessionKeyModifiers, isPanelVisible: Bool,
+                             isSessionTabActive: Bool, mode: SessionDeckMode = .live,
+                             focus: SessionKeyFocus = .canvas) -> SessionKeyAction {
+        guard isPanelVisible, isSessionTabActive, focus != .nativeControl else { return .ignore }
+        let mods = modifiers.subtracting(.arrowKeyBenign)
+        if focus == .scrubber, mode == .blackBox {
+            guard mods.isEmpty || mods == .shift else { return .ignore }
+            switch keyCode {
+            case 115: return .replayScrub(.start)
+            case 119: return .replayScrub(.end)
+            case keyCodeLeftArrow, keyCodeRightArrow:
+                return .replayScrub(.step(forward: keyCode == keyCodeRightArrow, coarse: mods == .shift))
+            default: return .ignore
+            }
+        }
+        guard mods.isEmpty else { return .ignore }
+        if focus != .canvas && [keyCodeSpace, keyCodeReturn, keyCodeEnter].contains(keyCode) { return .ignore }
+        if focus == .selector && [keyCodeLeftArrow, keyCodeRightArrow].contains(keyCode) { return .ignore }
         switch (mode, keyCode) {
         case (.live, keyCodeDownArrow): return .moveSelection(delta: 1)
         case (.live, keyCodeUpArrow): return .moveSelection(delta: -1)

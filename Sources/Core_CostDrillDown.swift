@@ -9,6 +9,21 @@ public struct CostDrillDownScope: Equatable, Hashable, Sendable {
     }
 }
 
+struct PilaDayScope: Equatable, Sendable {
+    let range: CostDrillDownScope
+    let sources: Set<AgentSource>
+    let deviceRevision: UInt64
+    let today: String
+}
+
+typealias PilaDayInspection = ChartInspectionState<PilaDayScope, String>
+
+extension ChartInspectionState where Scope == PilaDayScope, Target == String {
+    mutating func toggleDay(_ key: String) {
+        setTarget(target == key ? nil : key)
+    }
+}
+
 public enum CostDrillDownTarget: Equatable, Hashable, Sendable {
     case day(dateString: String, day: Int, expectedCostUSD: Double)
     case workspace(name: String, expectedCostUSD: Double)

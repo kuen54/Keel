@@ -2006,6 +2006,8 @@ public enum PlanSummaryBuilder {
             return "Plus"
         case "CHATGPT PRO":
             return "Pro"
+        case "CHATGPT BUSINESS", "BUSINESS":
+            return "Business"
         case "CHATGPT TEAM", "TEAM":
             return "Team"
         case "CHATGPT ENTERPRISE", "ENTERPRISE_AGENT_TIER", "ENTERPRISE_TIER", "ENTERPRISE":

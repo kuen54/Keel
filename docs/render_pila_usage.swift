@@ -6,7 +6,11 @@ extension PilaRenderHarness {
     mutating func renderPilaUsage(_ scene: UsageFixture) {
         switch scene {
         case .cost:
-            let cost = fixture(.cost, fiveWorkspaces: true)
+            // The six-model/five-workspace stress case scrolls in the live panel.
+            // Capture its entire scroll content separately and use a naturally
+            // shorter two-source data set for the complete chrome specimens.
+            captureCostScrollContent(fixture(.cost, fiveWorkspaces: true))
+            let cost = compactCost()
             capture("cost-with-live-alert", cost)
             captureUsage("cost", cost, localized: true)
             capture("cost-hover", cost, hover: .day("2026-12-11"))
@@ -14,7 +18,7 @@ extension PilaRenderHarness {
             captureUsage("cost-focused", cost, focus: ModelFocusObservable(staticTarget: .single(top.id)))
 
             for scope in [UsagePeriodScope.today, .week] {
-                let scoped = fixture(.cost)
+                let scoped = compactCost(today: scope == .today)
                 scoped.selectedPeriodScope = scope
                 captureUsage("cost-" + scope.rawValue, scoped)
             }
@@ -23,7 +27,7 @@ extension PilaRenderHarness {
             captureUsage("cost-zero", calendarFixture(zero: true))
             captureUsage("cost-tiny", calendarFixture(tiny: true))
             captureUsage("cost-peak-near-today", calendarFixture(peak: 15))
-            let partial = fixture(.cost, fiveWorkspaces: true)
+            let partial = compactCost()
             let split = partial.activeUsageAttribution(for: .month, isCurrentMonth: true)
             let truncated = UsageSourceBreakdown(requestedSources: split.requestedSources, entries: split.entries,
                 totalCostUSD: split.totalCostUSD, totalTokens: split.totalTokens, modelSourcesById: split.modelSourcesById,
@@ -118,6 +122,11 @@ extension PilaRenderHarness {
                 }
             }
         }
+    }
+
+    private func compactCost(today: Bool = false) -> UsageStore {
+        makeStore(tab: .cost, notch: notch, preset: .google, visualMode: .pila,
+                  codexWorkspace: "mia", usageSources: today ? [.codex] : [.codex, .claudeCode])
     }
 
     private func costForDay(_ store: UsageStore) -> Double {

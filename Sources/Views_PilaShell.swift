@@ -55,6 +55,7 @@ extension View {
     func pilaPanelRoot(store: UsageStore, limit: Int = 2) -> some View {
         if store.visualMode == .pila {
             modifier(PilaPanelRoot(escape: store.pilaEscape, limit: limit))
+                .environment(\.pilaPinnedDay, store.pilaPinnedDay)
         } else {
             self
         }
@@ -103,6 +104,7 @@ private struct PilaChromeButton<Label: View>: View {
             .buttonStyle(.plain)
             .disabled(!enabled)
             .focused($focused)
+            .focusedValue(\.telemetryAction, true)
             .onExitCommand { focused = false }
             .onHover { hovered = $0 }
             .help(help)
@@ -223,19 +225,45 @@ struct PilaShellHeader: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
-    private var sources: some View { PilaSourceStrip(store: store, sessions: store.sessionStore) }
+    @SessionChrome private var sessions: SessionStore
+
+    init(store: UsageStore, tab: DisplayTab, ears: PilaNotchEars? = nil, notchHeight: CGFloat = 32) {
+        self.store = store
+        self.tab = tab
+        self.ears = ears
+        self.notchHeight = notchHeight
+        _sessions = SessionChrome(wrappedValue: store.sessionStore)
+    }
+
+    private var sources: some View { PilaSourceStrip(store: store, sessions: sessions) }
+    private var dateLabel: String {
+        tab == .time ? store.pilaTimeRangeLabel(range: store.timeRange) : store.viewingMonthCompactLabel
+    }
+    private var countLabel: String { String(format: loc("liveTagFmt"), sessions.filteredLiveCount) }
+    private var planTier: (source: AgentSource, full: String, badge: String)? {
+        guard let source = store.dataSources.singleActiveSource,
+              let full = store.planPresentationSummary(for: source).planTier,
+              let badge = PlanSummaryBuilder.compactTierLabel(full) else { return nil }
+        return (source, full, badge)
+    }
+
+    static func tierWidth(_ badge: String, language: AppLanguage) -> CGFloat {
+        let text = PilaType.uppercase(badge, language: language)
+        return 12 + 4 + 8 + PilaType.micro.chromeWidth(text, language: language)
+    }
+
+    private var contextWidth: CGFloat {
+        switch tab {
+        case .cost, .tokens, .time: return 48 + PilaType.value.chromeWidth(dateLabel, language: .en)
+        case .session: return PilaType.value.chromeWidth(countLabel, language: loc.language)
+        case .subscription: return planTier.map { Self.tierWidth($0.badge, language: loc.language) } ?? 0
+        }
+    }
 
     var body: some View {
         if let ears {
-            // Keep physical 24pt hit areas even when the camera leaves too
-            // little space for the wordmark, relays or a full week label.
             let lowerSources = ears.width < (ears.showsWordmark ? 132 : 92)
-            let lowerContext = switch tab {
-            case .cost, .tokens: ears.compactDate
-            case .time: ears.compactDate || (store.timeRange == .week && ears.width < 120)
-            case .session: ears.width < 60
-            case .subscription: ears.width < 96 && store.dataSources.singleActiveSource != nil
-            }
+            let lowerContext = ears.requiresLowerRow(measuredWidth: contextWidth)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack(spacing: 4) {
@@ -271,20 +299,23 @@ struct PilaShellHeader: View {
         case .cost, .tokens, .time:
             HStack(spacing: 0) {
                 step(-1)
-                let label = tab == .time ? store.pilaTimeRangeLabel(range: store.timeRange) : store.viewingMonthCompactLabel
-                PilaType.value.text(label).foregroundStyle(theme.pila.ink).fixedSize()
+                PilaType.value.text(dateLabel).foregroundStyle(theme.pila.ink).fixedSize()
                 step(1)
             }
-        case .session: PilaLiveCount(sessions: store.sessionStore)
+        case .session:
+            PilaType.value.text(countLabel, language: loc.language)
+                .foregroundStyle(theme.pila.ink).fixedSize()
         case .subscription:
-            if let source = store.dataSources.singleActiveSource,
-               let tier = PlanSummaryBuilder.compactTierLabel(store.planPresentationSummary(for: source).planTier) {
+            if let tier = planTier {
+                let description = "\(tier.source.displayName) \(tier.full)"
                 HStack(spacing: 4) {
-                    PilaDotGlyph(kind: source.pilaShellGlyph, size: 12)
-                    PilaBadgeKey(text: tier)
+                    PilaDotGlyph(kind: tier.source.pilaShellGlyph, size: 12)
+                    // Keep unknown provider names clear of the centered wordmark too.
+                    PilaBadgeKey(text: tier.badge, textLimit: ears == nil ? 144 : 264)
                 }
+                .help(description)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(verbatim: "\(source.displayName) \(tier)"))
+                .accessibilityLabel(Text(verbatim: description))
             }
         }
     }
@@ -300,16 +331,6 @@ struct PilaShellHeader: View {
                 .foregroundStyle(enabled ? theme.pila.ink : theme.pila.inkMuted)
                 .frame(width: 24, height: 24)
         }
-    }
-}
-
-private struct PilaLiveCount: View {
-    @SessionChrome var sessions: SessionStore
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-    var body: some View {
-        PilaType.value.text(String(format: loc("liveTagFmt"), sessions.filteredLiveCount), language: loc.language)
-            .foregroundStyle(theme.pila.ink).fixedSize()
     }
 }
 
@@ -443,11 +464,15 @@ struct PilaShellFooter: View {
     }
 
     var body: some View {
-        let text = [status, "⌘R · ⌘I · ⌘E"].compactMap { $0 }.joined(separator: " · ")
+        let status = self.status
         HStack(spacing: 0) {
             if showsWordmark { PilaWordmark().padding(.trailing, 5) }
             if store.isLoading { Circle().fill(theme.pila.ink).frame(width: 4, height: 4).padding(.trailing, 4) }
-            PilaType.micro.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+            if let status {
+                PilaType.micro.text(PilaType.uppercase(status, language: loc.language), language: loc.language)
+                    .foregroundStyle(theme.pila.inkQuiet).fixedSize()
+            }
+            PilaType.micro.text((status == nil ? "" : " · ") + "⌘R · ⌘I · ⌘E", language: loc.language)
                 .foregroundStyle(theme.pila.inkMuted).fixedSize()
             Spacer(minLength: 0)
             HStack(spacing: 8) {

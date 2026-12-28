@@ -1361,6 +1361,7 @@ struct FormalStateMachineProofTests {
             case .playing: return 1
             case .scrubbing(false): return 2
             case .scrubbing(true): return 3
+            case .occluded: return 4
             }
         }
 
@@ -1382,6 +1383,8 @@ struct FormalStateMachineProofTests {
             ("stepPrev", .stepPrev(timeline: timeline)),
             ("stepNext", .stepNext(timeline: timeline)),
             ("cycleSpeed", .cycleSpeed),
+            ("occluded", .setActive(false, reduceMotion: false, occluded: true)),
+            ("visible", .setActive(true, reduceMotion: false)),
             ("active(F)", .setActive(false, reduceMotion: false)),
         ]
 

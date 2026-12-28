@@ -48,6 +48,7 @@ extension PilaRenderHarness {
             codex.isPlanAuthDisclosureExpanded = true
             precondition(staticPlanImage(codex) == closed, "Codex login information leaked into export")
             capture("plan-codex", codex)
+            verifyCodexStrings(identity)
             let anonymous = CodexQuotaUsage(windows: identity.windows, sampledAt: identity.sampledAt,
                 planTier: identity.planTier, authPlanTier: nil, accountEmail: nil, credits: identity.credits,
                 limitReasons: identity.limitReasons)
@@ -247,6 +248,36 @@ extension PilaRenderHarness {
         let renderer = ImageRenderer(content: deck)
         renderer.scale = 2
         return renderer.cgImage!.dataProvider!.data! as Data
+    }
+
+    private mutating func verifyCodexStrings(_ sample: CodexQuotaUsage) {
+        let kind = "individual_weekly_usage_limit_reached"
+        let ears = PilaNotchEars(cameraWidth: DemoNotch.cameraWidth(for: 96))
+        let business = "ChatGPT Business"
+        let long = String(repeating: "Business ", count: 12)
+        for language in AppLanguage.allCases {
+            let loc = Localizer(language: language)
+            let reason = "\(loc("codexLimitReached")) · \(kind)"
+            let value = PilaLedgerValue(reason, language: language)
+            precondition(value.height >= 34 && value.lines.joined().contains(kind.uppercased()))
+            precondition(value.lines.allSatisfy { PilaType.value.usageWidth($0, language: language) <= PilaLedgerValue.width })
+            precondition(PilaLedgerValue("19", language: language).height == 17)
+            let badge = PlanSummaryBuilder.compactTierLabel(business)!
+            precondition(!ears.requiresLowerRow(measuredWidth: PilaShellHeader.tierWidth(badge, language: language)))
+            precondition(ears.requiresLowerRow(measuredWidth: PilaShellHeader.tierWidth(long, language: language)))
+        }
+        for tier in [business, long] {
+            let store = fixture(.subscription)
+            let account = CodexQuotaUsage(windows: sample.windows, sampledAt: sample.sampledAt,
+                planTier: tier, authPlanTier: nil, accountEmail: nil, credits: sample.credits,
+                limitReasons: [.rateLimit(kind), .individual])
+            let quota = OAuthUsage(codex: account, five_hour: .init(utilization: 0),
+                                   planTier: tier, planSnapshot: .init(codex: account))
+            store.setPreviewMultiSource(state: .init(enabledSources: [.codex]), quotas: [
+                .codex: .ready(snapshot: quota, source: .live, updatedAt: sample.sampledAt, notice: .none)
+            ])
+            capture(tier == business ? "plan-business" : "plan-long-tier", store, earWidth: 96)
+        }
     }
 
     private func checkFaces(_ suffix: String, ids: [String], orbFace: String) {

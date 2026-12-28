@@ -45,7 +45,9 @@ class UsageStore: ObservableObject {
     @Published private(set) var currentTimeHasEstimatedDuration = false
     @Published private(set) var historicalTimeHasMergedOverlaps = false
     @Published private(set) var historicalTimeHasEstimatedDuration = false
-    @Published private(set) var deviceScopeRevision: UInt64 = 0
+    @Published private(set) var deviceScopeRevision: UInt64 = 0 {
+        didSet { if oldValue != deviceScopeRevision { syncPilaDayScope() } }
+    }
     @Published private(set) var yearTimeDataRevision: UInt64 = 0
     @Published private(set) var monthDataRevision: UInt64 = 0
     @Published private(set) var specimenYearProjection: YearTimeProjection?
@@ -74,7 +76,11 @@ class UsageStore: ObservableObject {
     @Published var themePreset: TelemetryThemePreset = .monolith
     @Published var visualMode: TelemetryVisualMode = .instrument {
         didSet {
-            if oldValue != visualMode && !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+            if oldValue != visualMode {
+                if !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+                syncPilaDayScope()
+                syncPilaUsageEscape()
+            }
         }
     }
     @Published var craftPreferences: CraftPreferences = .default
@@ -99,10 +105,16 @@ class UsageStore: ObservableObject {
             }
         }
     }
-    @Published var costDrillDown = CostDrillDownState()
+    @Published var costDrillDown = CostDrillDownState() {
+        didSet { if costDrillDown.isExpanded != oldValue.isExpanded { syncPilaUsageEscape() } }
+    }
+    @Published private var pilaDay: PilaDayInspection? {
+        didSet { if oldValue?.target != pilaDay?.target { syncPilaUsageEscape() } }
+    }
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
     @Published private(set) var dataSources: DataSourceSelectionState {
         didSet {
+            if oldValue.effectiveUsageSources != dataSources.effectiveUsageSources { syncPilaDayScope() }
             if !expandedPlanSources.isSubset(of: dataSources.activeSources) {
                 expandedPlanSources.formIntersection(dataSources.activeSources)
             }
@@ -1721,7 +1733,33 @@ class UsageStore: ObservableObject {
         )
     }
 
+    private var pilaDayScope: PilaDayScope {
+        PilaDayScope(range: currentDrillDownScope, sources: dataSources.effectiveUsageSources,
+                     deviceRevision: deviceScopeRevision, today: currentCalendarIdentity().localDayKey)
+    }
+
+    var pilaPinnedDay: String? {
+        guard let pilaDay, pilaDay.scope == pilaDayScope else { return nil }
+        return pilaDay.target
+    }
+
+    private func syncPilaDayScope() {
+        guard let pilaDay else { return }
+        if visualMode != .pila || pilaDay.scope != pilaDayScope { self.pilaDay = nil }
+    }
+
+    private func syncPilaUsageEscape() {
+        let usage = visualMode == .pila && (selectedTab == .cost || selectedTab == .tokens)
+        pilaEscape.setUsage(.pinnedDay, active: usage && pilaPinnedDay != nil) { [weak self] in
+            self?.pilaDay = nil
+        }
+        pilaEscape.setUsage(.drillDown, active: usage && costDrillDown.isExpanded) { [weak self] in
+            self?.collapseDrillDown()
+        }
+    }
+
     private func syncCostDrillDownScope() {
+        syncPilaDayScope()
         var next = costDrillDown
         _ = CostDrillDownMachine.reduce(&next, event: .syncScope(currentDrillDownScope))
         drillDownGenBox.set(next.generation)
@@ -1732,6 +1770,19 @@ class UsageStore: ObservableObject {
         let maxDay = AppDate.daysInMonth(year: viewingYear, month: viewingMonth) ?? 31
         guard day >= 1 && day <= maxDay else { return }
         let dateStr = daily?.dateString ?? String(format: "%04d-%02d-%02d", viewingYear, viewingMonth, day)
+        if visualMode == .pila {
+            let scope = pilaDayScope
+            guard dateStr == AppDate.formatDayKey(year: viewingYear, month: viewingMonth, day: day),
+                  dateStr <= scope.today else { return }
+            var inspection = pilaDay ?? PilaDayInspection(scope: scope)
+            inspection.syncScope(scope)
+            inspection.toggleDay(dateStr)
+            pilaDay = inspection.target == nil ? nil : inspection
+            if inspection.target == nil {
+                collapseDrillDown()
+                return
+            }
+        }
         dispatchDrillDown(.toggle(.day(dateString: dateStr, day: day, expectedCostUSD: daily?.cost ?? 0)))
     }
 
@@ -2616,6 +2667,7 @@ class UsageStore: ObservableObject {
         let prevCal = lastObservedCalendar
         guard nextCal != prevCal else { return false }
         lastObservedCalendar = nextCal
+        syncPilaDayScope()
         invalidatePublishedGitOutcomes()
 
         if nextCal.timeZoneId != prevCal.timeZoneId {

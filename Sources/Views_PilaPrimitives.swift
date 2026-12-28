@@ -18,15 +18,19 @@ private struct PilaFace: ViewModifier {
     let kind: PilaFaceKind
     @Environment(\.agyTheme) private var theme
 
+    @Environment(\.telemetryStaticRender) private var isStatic
+
     func body(content: Content) -> some View {
-        let paper = NSColor(tone.fill(theme.pila)).usingColorSpace(.sRGB) ?? .clear
-        let rgb = [paper.redComponent, paper.greenComponent, paper.blueComponent]
-            .reduce(0) { ($0 << 8) | Int(($1 * 255).rounded()) }
         content.background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: PilaFaceRegistry.self, value: [
-                    .init(id: id, frame: proxy.frame(in: .global), kind: kind, tone: tone, paperRGB: rgb)
-                ])
+            if isStatic {
+                let paper = NSColor(tone.fill(theme.pila)).usingColorSpace(.sRGB) ?? .clear
+                let rgb = [paper.redComponent, paper.greenComponent, paper.blueComponent]
+                    .reduce(0) { ($0 << 8) | Int(($1 * 255).rounded()) }
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PilaFaceRegistry.self, value: [
+                        .init(id: id, frame: proxy.frame(in: .global), kind: kind, tone: tone, paperRGB: rgb)
+                    ])
+                }
             }
         }
     }
@@ -460,6 +464,7 @@ struct PilaOrb: View {
     enum Size: CGFloat { case card = 18, inline = 12, micro = 8 }
     let candidate: PilaOrbCandidate
     var size: Size = .card
+    @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.pilaOrbGrants) private var grants
     @Environment(\.agyTheme) private var theme
 
@@ -491,11 +496,13 @@ struct PilaOrb: View {
                             }
                         }
                         .background {
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: PilaOrbRegistry.self, value: [
-                                    .init(id: candidate.id, faceId: candidate.faceId,
-                                          semantic: candidate.semantic.rawValue, frame: proxy.frame(in: .global))
-                                ])
+                            if isStatic {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: PilaOrbRegistry.self, value: [
+                                        .init(id: candidate.id, faceId: candidate.faceId,
+                                              semantic: candidate.semantic.rawValue, frame: proxy.frame(in: .global))
+                                    ])
+                                }
                             }
                         }
                 }
@@ -602,6 +609,7 @@ struct PilaTypeSelector<Option: Hashable>: View {
                         .buttonStyle(.plain)
                         .disabled(disabledOptions.contains(option))
                         .focused($focused, equals: option)
+                        .focusedValue(\.telemetryAction, true)
                         .onHover { hovered = $0 ? option : (hovered == option ? nil : hovered) }
                         .onMoveCommand(perform: move)
                         .onExitCommand { focused = nil }
@@ -665,6 +673,7 @@ struct PilaLink: View {
                     .disabled(disabledReason != nil)
                     .onHover { hovered = $0 }
                     .focused($focused)
+                    .focusedValue(\.telemetryAction, true)
                     .onExitCommand { focused = false }
             }
             if let disabledReason {
@@ -680,11 +689,13 @@ struct PilaLink: View {
 
 struct PilaBadgeKey: View {
     let text: String
+    var textLimit: CGFloat?
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     var body: some View {
         PilaType.micro.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
             .foregroundStyle(theme.pila.ink)
+            .lineLimit(1).truncationMode(.middle).frame(maxWidth: textLimit)
             .padding(.horizontal, 4).frame(height: 13)
             .overlay(Capsule().strokeBorder(theme.pila.inkMuted, lineWidth: 0.75))
             .fixedSize()
@@ -894,9 +905,7 @@ struct PilaHalftonePath: View {
         let dense = NSColor(p.halftoneDense).usingColorSpace(.sRGB)!
         context.setFillColorSpace(agySRGBColorSpace)
         for dot in layout.dots {
-            // Preserve area encoding. With the deeper contrast palette, reserve
-            // dense ink for the crest so the surrounding mist stays secondary.
-            let t = p.isIncreasedContrast ? pow(dot.density, 16) : dot.density
+            let t = dot.density
             if dot.density < 0.001 {
                 context.setFillColor(background)
             } else {
@@ -937,7 +946,7 @@ struct PilaBarcode: View {
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var isStatic
     @FocusState private var focused: Bool
-    @State private var inspection: String?
+    @State private var inspection = PilaBarcodeInspection()
 
     /// Measure the same string and face used by the SwiftUI axis. Also covers
     /// first and last slots inserted by a sparse calendar projection.
@@ -952,16 +961,18 @@ struct PilaBarcode: View {
     }
 
     private var current: PilaBarcodeLayout.Slot? {
-        for key in [inspection, selectedDayKey].compactMap({ $0 }) {
+        for key in [inspection.target, selectedDayKey].compactMap({ $0 }) {
             if let slot = layout.slot(dayKey: key), slot.state != .future { return slot }
         }
         return layout.todaySlot ?? layout.peakSlot ?? layout.slots.first { $0.state != .future }
     }
 
-    private func inspect(_ slot: PilaBarcodeLayout.Slot?) {
-        guard inspection != slot?.dayKey else { return }
-        inspection = slot?.dayKey
-        onInspect?(slot)
+    private func update(_ change: (inout PilaBarcodeInspection) -> Void) {
+        var next = inspection
+        change(&next)
+        guard next != inspection else { return }
+        inspection = next
+        onInspect?(next.target.flatMap { layout.slot(dayKey: $0) })
     }
 
     private func step(_ direction: Int) {
@@ -969,7 +980,10 @@ struct PilaBarcode: View {
         var index = current.index + direction
         while layout.slots.indices.contains(index) {
             let slot = layout.slots[index]
-            if slot.state != .future { inspect(slot); return }
+            if slot.state != .future {
+                update { $0.inspect(slot.dayKey) }
+                return
+            }
             index += direction
         }
     }
@@ -996,22 +1010,24 @@ struct PilaBarcode: View {
                     Color.clear.contentShape(Rectangle()).onTapGesture { point in
                         guard let slot = layout.hitTest(x: point.x) else { return }
                         focused = true
+                        update { $0.hover(slot.dayKey) }
                         onSelect?(slot)
                     }
                 }
                 .onContinuousHover { phase in
                     switch phase {
-                    case let .active(point): inspect(layout.hitTest(x: point.x))
-                    case .ended: inspect(nil)
+                    case let .active(point): update { $0.hover(layout.hitTest(x: point.x)?.dayKey) }
+                    case .ended: update { $0.hover(nil) }
                     }
                 }
                 .onMoveCommand { direction in
                     if direction == .left { step(-1) }
                     if direction == .right { step(1) }
                 }
-                .onExitCommand { focused = false; inspect(nil) }
+                .onExitCommand { focused = false }
+                .onChange(of: focused) { if !$0 { update { $0.inspect(nil) } } }
                 .accessibilityAction { if let current { onSelect?(current) } }
-                .onDisappear { inspect(nil) }
+                .onDisappear { update { $0 = .init() } }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: accessibilityText))
                 .accessibilityAdjustableAction { step($0 == .increment ? 1 : -1) }
@@ -1019,7 +1035,7 @@ struct PilaBarcode: View {
     }
 
     private var highlight: PilaBarcodeLayout.Slot? {
-        guard let day = inspection ?? selectedDayKey, let slot = layout.slot(dayKey: day),
+        guard let day = inspection.target ?? selectedDayKey, let slot = layout.slot(dayKey: day),
               slot.state != .future else { return nil }
         return slot
     }

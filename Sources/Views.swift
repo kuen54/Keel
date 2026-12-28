@@ -364,9 +364,10 @@ struct PopoverView: View {
         let rawH = min(max(CGFloat(heightState.currentHeight), 1), maxContentHeight)
 
         VStack(spacing: 0) {
-            header
+            header.focusedValue(\.telemetryAction, true)
             VStack(spacing: 0) {
                 TelemetryTabBar(items: visibleTabs, selection: $store.selectedTab, sessionStore: store.sessionStore, loc: loc)
+                    .focusedValue(\.telemetryAction, true)
 
                 if isStaticRender && store.visualMode == .pila && activeTab == .subscription {
                     // Exports have no second pass to replace the initial scroll viewport height.
@@ -389,15 +390,15 @@ struct PopoverView: View {
 
                 if store.legacyImportState.showsBanner {
                     if store.visualMode == .pila { PilaImportBanner(store: store) }
-                    else { LegacyImportBannerStrip(store: store) }
+                    else { LegacyImportBannerStrip(store: store).focusedValue(\.telemetryAction, true) }
                 }
-                UpdateBannerStrip(updateService: updateService)
+                UpdateBannerStrip(updateService: updateService).focusedValue(\.telemetryAction, true)
                 if store.visualMode == .pila {
                     PilaShellFooter(store: store, showsWordmark: isNotch && !ears.showsWordmark,
                                     onClose: onClose, onQuit: onQuit).frame(width: 352)
                 } else {
                     HairlineRule(showCrosshairs: true)
-                    footer
+                    footer.focusedValue(\.telemetryAction, true)
                 }
             }
             .frame(width: AGYTheme.panelWidth)
@@ -780,6 +781,12 @@ final class PopoverKeyboardShortcutMonitor: ObservableObject {
         let mods = event.modifierFlags.intersection(Self.significantModifiers)
 
         if mods.isEmpty && event.keyCode == 53 {
+            // Barcode and matrix focus must not consume an extra Esc before page layers.
+            if store.visualMode == .pila, store.selectedTab == .cost || store.selectedTab == .tokens,
+               !(window.firstResponder is NSControl) {
+                if !store.handlePilaEscape() { onClose?() }
+                return true
+            }
             // Local monitors run before keyDown / SwiftUI onExitCommand.
             // Let a focused view handle Esc first. An unhandled cancel travels
             // up to FloatingOverlayPanel.cancelOperation (same fallback below).
@@ -834,7 +841,12 @@ final class PopoverKeyboardShortcutMonitor: ObservableObject {
 
     private func stepContext(_ offset: Int, store: UsageStore) {
         switch store.selectedTab {
-        case .time: store.pilaStepTimeContext(range: store.timeRange, offset: offset)
+        case .time:
+            switch TimeStepperRoute.resolve(mode: store.visualMode, isYear: store.timeRange == .year) {
+            case .pila: store.pilaStepTimeContext(range: store.timeRange, offset: offset)
+            case .year: store.navigateTimeYear(offset: offset)
+            case .month: store.navigateMonth(offset: offset)
+            }
         case .cost, .tokens: store.navigateMonth(offset: offset)
         default: break
         }

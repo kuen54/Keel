@@ -27,6 +27,11 @@ final class PilaEscapeStackBox: ObservableObject {
         stack.push(id: id, ownerTrack: ownerTrack)
     }
 
+    func setUsage(_ layer: PilaUsageEscape, active: Bool, dismiss: @escaping () -> Void) {
+        if active { push(id: layer.rawValue, ownerTrack: "track-a", dismiss: dismiss) }
+        else { remove(id: layer.rawValue) }
+    }
+
     func remove(id: String) {
         guard actions.removeValue(forKey: id) != nil else { return }
         stack.remove(id: id)
@@ -43,6 +48,10 @@ final class PilaEscapeStackBox: ObservableObject {
 
 private enum PilaEscapeEnvironment: EnvironmentKey {
     static let defaultValue: PilaEscapeStackBox? = nil
+}
+
+private enum PilaPinnedDayEnvironment: EnvironmentKey {
+    static let defaultValue: String? = nil
 }
 
 private enum PilaGrantEnvironment: EnvironmentKey {
@@ -66,6 +75,11 @@ extension EnvironmentValues {
     var pilaHoverPreview: PilaHoverPreview? {
         get { self[PilaHoverEnvironment.self] }
         set { self[PilaHoverEnvironment.self] = newValue }
+    }
+
+    var pilaPinnedDay: String? {
+        get { self[PilaPinnedDayEnvironment.self] }
+        set { self[PilaPinnedDayEnvironment.self] = newValue }
     }
 
     var pilaEscape: PilaEscapeStackBox? {
@@ -100,7 +114,7 @@ struct PilaOrbRegistry: PreferenceKey {
     }
 }
 
-enum PilaFaceKind: String, Codable { case register, field }
+enum PilaFaceKind: String, Codable { case register, chart, field }
 
 struct PilaFaceRegistry: PreferenceKey {
     struct Record: Equatable, Codable {

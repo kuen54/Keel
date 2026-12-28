@@ -60,6 +60,20 @@ public enum PilaOrbBudget {
     }
 }
 
+enum PilaUsageEscape: String, CaseIterable, Sendable {
+    case pinnedDay = "usage.pinnedDay"
+    case modelFocus = "usage.modelFocus"
+    case drillDown = "usage.drillDown"
+
+    var priority: Int {
+        switch self {
+        case .pinnedDay: 0
+        case .modelFocus: 1
+        case .drillDown: 2
+        }
+    }
+}
+
 /// Pure ownership/order state. The app's box stores closures by entry ID and
 /// removes the top entry before invoking its callback (which may push again).
 public struct PilaEscapeStack: Equatable, Sendable {
@@ -74,7 +88,15 @@ public struct PilaEscapeStack: Equatable, Sendable {
 
     public mutating func push(id: String, ownerTrack: String = "") {
         remove(id: id)
-        entries.append(Entry(id: id, ownerTrack: ownerTrack))
+        let entry = Entry(id: id, ownerTrack: ownerTrack)
+        // Usage layers coexist. Rebinding a model or pin must never move it above a drawer.
+        if let layer = PilaUsageEscape(rawValue: id), let index = entries.firstIndex(where: {
+            (PilaUsageEscape(rawValue: $0.id)?.priority ?? -1) > layer.priority
+        }) {
+            entries.insert(entry, at: index)
+        } else {
+            entries.append(entry)
+        }
     }
 
     public mutating func remove(id: String) {

@@ -101,7 +101,7 @@ private struct PilaTokensMatrixCard: View {
         PilaCard(tone: .cool, faceId: "tokens.matrix") {
             VStack(alignment: .leading, spacing: geometry.sectionSpacing) {
                 PilaUsageListHeader(title: loc("pilaUsageModels"), count: layout.rows.count,
-                                    hiddenCount: drilling ? layout.rows.count : 0, faceID: "tokens.matrix", expanded: $expanded) {
+                                    hiddenCount: drilling ? layout.rows.count : 0, expanded: $expanded) {
                     PilaUsageLabel(loc(drilling ? "pilaUsageSortCost" : "pilaUsageAbsolute"))
                         .help(drilling ? loc("drillDownLocalTopCostHint") : loc("pilaUsageAbsolute"))
                 }
@@ -219,7 +219,7 @@ private struct PilaMatrixControl: View {
 
     private func select(_ hit: Target) {
         guard visible, !isStatic, let next = layout.focusTarget(at: hit) else { return }
-        focus.router.onFocus(target == next ? nil : next)
+        focus.router.focusModel(target == next ? nil : next)
         CraftEngine.shared.perform(.tokenStreamLock, enabled: hapticsEnabled)
     }
 
@@ -274,7 +274,8 @@ private struct PilaMatrixControl: View {
                         level.text(formatTokensShort(column.totalTokens).uppercased())
                             .foregroundStyle(quiet ? theme.pila.inkQuiet : theme.pila.ink)
                             .fixedSize().frame(height: 17)
-                        PilaUsageLabel(tokenShare(column.shareOfTotal))
+                        PilaType.label.text(tokenShare(column.shareOfTotal))
+                            .foregroundStyle(theme.pila.inkQuiet).fixedSize().frame(height: 17)
                     }.frame(width: metrics.pitch, height: metrics.footer)
                 }
             }.padding(.leading, metrics.nameWidth)

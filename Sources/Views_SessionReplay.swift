@@ -5,7 +5,7 @@ import AppKit
 // Universal Session Black Box Replay (Tab 04 — Flight Recorder).
 // ImageRenderer-safe (zero SwiftUI Buttons), 0% idle CPU when paused/hidden, cached static radar backdrop.
 
-enum ReplayKeyboardCommand: Equatable { case togglePlay, stepPrev, stepNext }
+enum ReplayKeyboardCommand: Equatable { case togglePlay, stepPrev, stepNext, scrub(ReplayScrubCommand) }
 struct ReplayKeyboardTrigger: Equatable { let id: UInt64, command: ReplayKeyboardCommand }
 
 // The clock, playhead and deck have different invalidation rates. Only the
@@ -84,8 +84,40 @@ final class ReplayTimelineBox: ObservableObject {
     }
 }
 
-private struct ReplayPlaybackGate: Equatable {
-    let isActive, reduceMotion, usesPila: Bool
+private struct ReplayWindowProbe: NSViewRepresentable {
+    let visibility: (Bool) -> Void
+
+    final class Probe: NSView {
+        var visibility: ((Bool) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+            if let window {
+                NotificationCenter.default.addObserver(self, selector: #selector(reportVisibility),
+                    name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            }
+            reportVisibility()
+        }
+
+        @objc private func reportVisibility() {
+            visibility?(window?.occlusionState.contains(.visible) == true)
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe {
+        let view = Probe()
+        view.visibility = visibility
+        return view
+    }
+
+    func updateNSView(_ view: Probe, context: Context) { view.visibility = visibility }
+
+    static func dismantleNSView(_ view: Probe, coordinator: ()) {
+        NotificationCenter.default.removeObserver(view)
+        view.visibility?(false)
+        view.visibility = nil
+    }
 }
 
 final class ReplayTimelineIndex {
@@ -498,6 +530,7 @@ struct SessionReplayDeckView: View {
     private var playback: ReplayPlaybackState { timerBox.playback }
     @StateObject private var timerBox: ReplayTimelineBox
     @State private var tickTimer: Timer?
+    @State private var isWindowVisible = false
     @StateObject private var hoverBox = ReplayHoverBox()
     @State private var episodeFoldingEnabled = false
 
@@ -513,8 +546,11 @@ struct SessionReplayDeckView: View {
         _timerBox = StateObject(wrappedValue: ReplayTimelineBox(timeline: tl, focus: initialFocus?.progress))
     }
 
-    private var playbackGate: ReplayPlaybackGate {
-        ReplayPlaybackGate(isActive: isPlaybackActive, reduceMotion: reduceMotion, usesPila: theme.usesPilaReplay)
+    private var playbackGate: ReplayPlaybackGate { gate(windowVisible: isWindowVisible) }
+
+    private func gate(windowVisible: Bool) -> ReplayPlaybackGate {
+        ReplayPlaybackGate(enabled: isActiveMode && isPanelVisible && !isStaticRender,
+                           isWindowVisible: windowVisible, reduceMotion: reduceMotion, usesPila: theme.usesPilaReplay)
     }
 
     private var missions: [ReplayMissionSummary] { replayChannel.missions }
@@ -541,7 +577,7 @@ struct SessionReplayDeckView: View {
         sessionStore.selectReplayMission(first.id)
     }
 
-    private var isPlaybackActive: Bool { isActiveMode && isPanelVisible && !isStaticRender }
+    private var isPlaybackActive: Bool { playbackGate.isActive }
     private var verifyCol: Color { theme.isMultiColorSpectrum ? theme.accentQuaternary : theme.accentSecondary }
     private var currentMissionIndex: Int? {
         if let selId = sessionStore.selectedReplayMissionId ?? timelinePhase.missionId {
@@ -615,18 +651,23 @@ struct SessionReplayDeckView: View {
             .onChange(of: sessionStore.replayState.targetFocusGeneration) { _ in
                 applyResolvedDelegationFocusIfPresent()
             }
-            .onChange(of: playbackGate) { gate in
-                timerBox.usesPila = gate.usesPila
-                timerBox.syncEpoch()
-                timerBox.isActive = gate.isActive
-                timerBox.reduceMotion = gate.reduceMotion
-                dispatchPlayback(.setActive(gate.isActive, reduceMotion: gate.reduceMotion))
+            .background {
+                if !isStaticRender {
+                    ReplayWindowProbe { visible in
+                        guard visible != isWindowVisible else { return }
+                        isWindowVisible = visible
+                        // Apply both edges synchronously. SwiftUI may coalesce a rapid cover/reveal.
+                        applyPlaybackGate(gate(windowVisible: visible))
+                    }.frame(width: 0, height: 0)
+                }
             }
+            .onChange(of: playbackGate, perform: applyPlaybackGate)
             .onChange(of: hapticsEnabled) { timerBox.hapticsEnabled = $0 }
             .onChange(of: keyboardTrigger) { trigger in
                 guard let trigger, isPlaybackActive, case .loaded(let tl) = timelinePhase else { return }
                 switch trigger.command {
                 case .togglePlay: dispatchPlayback(.togglePlay(durationSec: tl.totalDurationSec, isActive: isPlaybackActive, reduceMotion: reduceMotion))
+                case .scrub(let command): seekImmediate(to: command.progress(from: playback.progress), timeline: tl)
                 case .stepPrev:   dispatchPlayback(.stepPrev(timeline: tl))
                 case .stepNext:   dispatchPlayback(.stepNext(timeline: tl))
                 }
@@ -758,6 +799,14 @@ struct SessionReplayDeckView: View {
                     .overlay(alignment: .leading) { Rectangle().fill(theme.signalAmber).frame(width: 1.5) }
             }
         }
+    }
+
+    private func applyPlaybackGate(_ gate: ReplayPlaybackGate) {
+        timerBox.usesPila = gate.usesPila
+        timerBox.syncEpoch()
+        timerBox.isActive = gate.isActive
+        timerBox.reduceMotion = gate.reduceMotion
+        dispatchPlayback(gate.event)
     }
 
     private func dispatchPlayback(_ event: ReplayPlaybackEvent) {

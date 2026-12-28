@@ -3,6 +3,7 @@ import SwiftUI
 struct PilaUsagePage: ViewModifier {
     let focus: PilaUsageFocus
     let snapshot: PilaUsageRenderSnapshot
+    @Environment(\.pilaEscape) private var escape
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.telemetryPanelVisible) private var visible
     var gate = PilaMotionGate()
@@ -21,29 +22,30 @@ struct PilaUsagePage: ViewModifier {
             .background {
                 PilaModelFocusObserver(focus) { focusedModel in
                     Color.clear
-                        // A restored model focus must never outrank an open drawer.
-                        .pilaEscapeEntry(id: "usage.modelFocus", active: focusedModel != nil && !snapshot.drillDownPhase.isExpanded,
-                                         ownerTrack: "track-a") { clear() }
-                        .onAppear { reconcile() }
+                        .onAppear {
+                            if !staticRender { focus.router.bindEscape(escape) }
+                            reconcile()
+                        }
                         .onChange(of: focus.targets) { _ in reconcile() }
-                        .onChange(of: focus.current) { _ in reconcile() }
+                        .onChange(of: focusedModel) { _ in reconcile() }
                 }
             }
-            .pilaEscapeEntry(id: "usage.drillDown", active: snapshot.drillDownPhase.isExpanded && visible && snapshot.canCollapseDrillDown,
-                             ownerTrack: "track-a") { focus.router.actions.onCollapseDrillDown?() }
             .onChange(of: snapshot.inspectionKey) { _ in clear() }
             .onChange(of: visible) { if !$0 { clear() } }
-            .onDisappear { clear() }
+            .onDisappear {
+                clear()
+                if !staticRender { focus.router.bindEscape(nil) }
+            }
     }
 
     private func reconcile() {
         let resolved = visible ? focus.resolved(focus.current) : nil
         guard !staticRender, focus.current != resolved else { return }
-        focus.router.onFocus(resolved)
+        focus.router.focusModel(resolved)
     }
 
     private func clear() {
-        if !staticRender { focus.router.onFocus(nil) }
+        if !staticRender { focus.router.focusModel(nil) }
     }
 }
 
@@ -147,9 +149,8 @@ struct PilaUsageLabel: View {
 struct PilaUsageListHeader<Accessory: View>: View {
     let title: String
     let count: Int
-    let hiddenCount: Int
-    let faceID: String
-    @Binding var expanded: Bool
+    var hiddenCount: Int = 0
+    var expanded: Binding<Bool> = .constant(false)
     @ViewBuilder var accessory: () -> Accessory
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -159,18 +160,17 @@ struct PilaUsageListHeader<Accessory: View>: View {
         HStack(spacing: 8) {
             PilaUsageLabel(String(format: "%@ // %02d", title, count))
             if hiddenCount > 0 {
-                let text = expanded ? loc("pilaShowLess") : String(format: loc("pilaUsageMore"), hiddenCount)
+                let text = expanded.wrappedValue ? loc("pilaShowLess") : String(format: loc("pilaUsageMore"), hiddenCount)
                 let label = PilaType.value.text(text, language: loc.language)
                     .foregroundStyle(theme.pila.ink).fixedSize().frame(minHeight: 24)
                     .contentShape(Rectangle())
                 if isStatic { label }
-                else { Button { expanded.toggle() } label: { label }.buttonStyle(.plain) }
+                else { Button { expanded.wrappedValue.toggle() } label: { label }.buttonStyle(.plain) }
             }
             Spacer(minLength: 0)
             accessory()
         }
         .frame(height: hiddenCount > 0 ? 24 : 17)
-        .pilaEscapeEntry(id: faceID, active: hiddenCount > 0 && expanded, ownerTrack: "track-a") { expanded = false }
     }
 }
 
@@ -214,10 +214,7 @@ struct PilaUsageLedger: View {
         let stacked = stackedHeader
         let extra = (stacked ? 17 : 0) + (delta == nil ? 0 : 17)
         let top = CGFloat(extra) + (cost ? 194 : 190) + (snapshot.showingCachedAfterFailure ? 28 : 0)
-        // The expanded notch spends another 34pt on chrome. Reclaim that
-        // space from the centered field's surplus, preserving plot and insets.
-        let focusClearance: CGFloat = !cost && theme.isIncreasedContrast ? 6 : 0
-        let bottom = dailyHeight(chart, input: input) + focusClearance - (theme.isNotch ? 34 : 0)
+        let bottom = dailyHeight(chart, input: input)
         let height = top + 16 + bottom
         VStack(spacing: 0) {
             PilaTypeSelector(options: UsagePeriodScope.allCases, selection: snapshot.activeScope,
@@ -231,7 +228,7 @@ struct PilaUsageLedger: View {
 
             PilaDuplexCard(axis: .stacked, splitFraction: (top + 8) / height, tone: .warm, secondaryTone: .warm,
                            primaryId: cost ? "cost.hero" : "tokens.hero", secondaryId: cost ? "cost.daily" : "tokens.daily",
-                           primaryKind: .register, secondaryKind: .field) {
+                           primaryKind: .register, secondaryKind: .chart) {
                 hero(stacked: stacked)
             } secondary: {
                 VStack(alignment: .leading, spacing: 12) {
@@ -248,21 +245,16 @@ struct PilaUsageLedger: View {
     }
 
     private func dailyHeight(_ chart: PilaBarcodeLayout, input: PilaDrillDownInput) -> CGFloat {
-        if input.phase.activeDay != nil {
-            // At rest a pin dims the field. Reserve room for the readout,
-            // day register and the full (up to five session) inline detail.
-            let register: CGFloat = cost ? 366 : 340
-            return register + CGFloat(input.phase.sessions.count) * 66
-        }
-        // The 6pt clearance around adjacent S5 marks overlaps horizontally.
-        // Allow long, dense months to grow into the panel's normal scroll area.
-        let minimum: CGFloat = cost ? 244 : 214
-        let coverage = chart.slots.reduce(0.0) { area, slot in
-            guard slot.state == .value else { return area }
-            return area + (slot.height + 12) * chart.slotPitch
-        }
-        let markerAndLabelArea = 6_000.0
-        return max(minimum, ceil((coverage + markerAndLabelArea) / (396 * 0.15)))
+        // Two-line inspection header, gap, plot, marker band and axis.
+        let plot = CGFloat(chart.plotHeight + chart.markerBandHeight) + 46 + (chart.labels.isEmpty ? 0 : 17)
+        guard input.phase.activeDay != nil else { return 40 + plot }
+        // Inline detail shares the face insets. Both rules include 6pt padding per side.
+        let register = 17 + 2 * 17 + 17
+        let sessions = min(input.phase.sessions.count, CostDrillDownMachine.maxSessions)
+        let detail = sessions == 0 ? 17 : sessions * 24
+        let close = input.actions.onCollapseDrillDown == nil ? 0 : 24
+        let drawer = 12 + 2 * 13 + register + detail + close
+        return 40 + plot + CGFloat(drawer)
     }
 
     private var metadata: some View {
@@ -389,6 +381,7 @@ private struct PilaDailyPlot: View {
     let focusedLayouts: [String: PilaBarcodeLayout]
     @State private var hover = PilaChartHoverChannel<String>()
     @Environment(\.pilaHoverPreview) private var preview
+    @Environment(\.pilaPinnedDay) private var pinnedDay
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.telemetryPanelVisible) private var visible
@@ -397,7 +390,7 @@ private struct PilaDailyPlot: View {
     var body: some View {
         let pin: String?
         if isStatic, case .day(let key) = preview { pin = key }
-        else { pin = snapshot.drillDownPhase.activeTarget?.dateString }
+        else { pin = pinnedDay ?? (isStatic ? snapshot.drillDownPhase.activeTarget?.dateString : nil) }
         return plot(pin: pin)
     }
 
@@ -453,7 +446,10 @@ private struct PilaDailyHeader: View {
                     .fixedSize(horizontal: false, vertical: true).frame(minHeight: 17)
                     .accessibilityHidden(true)
             } else {
-                PilaUsageLabel(summary).help(loc("pilaMonthAvgActiveNote"))
+                PilaType.label.text(PilaType.uppercase(summary, language: loc.language), language: loc.language)
+                    .foregroundStyle(theme.pila.inkQuiet)
+                    .fixedSize(horizontal: false, vertical: true).frame(minHeight: 17)
+                    .help(loc("pilaMonthAvgActiveNote"))
             }
         }
     }

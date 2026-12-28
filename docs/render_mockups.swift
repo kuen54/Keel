@@ -1052,12 +1052,34 @@ struct PilaRenderHarness {
     private(set) var overflow = false
     private var palette: String { notch ? "notch" : dark ? "dark" : "light" }
 
+    func captureCostScrollContent(_ store: UsageStore) {
+        for increased in [false, true] {
+            store.pilaIncreasedContrast = increased
+            let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch,
+                                 isIncreasedContrast: increased)
+            let page = UsageOverviewSection(store: store, gitOutcomes: store.workspaceGitOutcomes,
+                onToggleDay: store.toggleDayDrillDown, onToggleWorkspace: store.toggleWorkspaceDrillDown,
+                onCollapseDrillDown: store.collapseDrillDown, onOpenReplay: store.openDrillDownReplay)
+                .frame(width: 420).background(theme.canvas).pilaPanelRoot(store: store)
+                .environment(\.localizer, loc).environment(\.agyTheme, theme)
+                .environment(\.colorScheme, dark ? .dark : .light)
+            let name = (notch ? "notch-pila-" : "pila-") + "cost-scroll-content" + (increased ? "-contrast" : "")
+            let size = renderPilaPanel(name, page, to: dir, palette: palette, budget: budget, increased: increased)
+            let meta = try! PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+            precondition(size.height <= budget)
+            for (face, rows) in [("cost.models", 6), ("cost.workspaces", CostDrillDownMachine.maxSessions)] {
+                let height = meta.faces.first { $0.id == face }?.frame.height
+                precondition(height == CGFloat(40 + 17 + rows * 24), "Incomplete \(face)")
+            }
+        }
+    }
+
     func captureGlyphs() {
         for increased in [false, true] {
             let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch,
                                  isIncreasedContrast: increased)
             let name = (notch ? "notch-pila-" : "pila-") + "glyphs-and-state" + (increased ? "-contrast" : "")
-            let size = renderPilaPanel(name, PilaAuditCLI.shellSpecimen(theme), to: dir, palette: palette, budget: budget)
+            let size = renderPilaPanel(name, PilaAuditCLI.shellSpecimen(theme), to: dir, palette: palette, budget: budget, increased: increased)
             precondition(size.height <= budget)
         }
     }
@@ -1100,11 +1122,11 @@ struct PilaRenderHarness {
         if notch {
             let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail, staticFocus: focus, selectedDay: day).expandedPanel
             size = renderPilaPanel(name, panel.environment(\.pilaHoverPreview, hover), to: dir,
-                                   palette: palette, budget: budget)
+                                   palette: palette, budget: budget, increased: store.pilaIncreasedContrast)
         } else {
             let panel = DemoPopover(store: store, loc: loc, dark: dark, expandedDetail: detail, staticFocus: focus, selectedDay: day)
             size = renderPilaPanel(name, panel.environment(\.pilaHoverPreview, hover), to: dir,
-                                   palette: palette, budget: budget)
+                                   palette: palette, budget: budget, increased: store.pilaIncreasedContrast)
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
@@ -1580,6 +1602,7 @@ struct RenderApp {
 private struct PilaMetadata: Codable {
     let palette: String
     let scale: Double
+    var isIncreasedContrast = false
     var faces: [PilaFaceRegistry.Record]
     var orbs: [PilaOrbRegistry.Record]
 
@@ -1600,9 +1623,9 @@ private func writePilaJSON(_ value: some Encodable, to url: URL) throws {
 @MainActor
 @discardableResult
 private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, palette: String,
-                             budget: Double? = nil, scale: CGFloat = 2, limit: Int = 2) -> CGSize {
+                             budget: Double? = nil, scale: CGFloat = 2, limit: Int = 2, increased: Bool = false) -> CGSize {
     var candidates = [PilaOrbCandidate]()
-    var meta = PilaMetadata(palette: palette, scale: scale, faces: [], orbs: [])
+    var meta = PilaMetadata(palette: palette, scale: scale, isIncreasedContrast: increased, faces: [], orbs: [])
     let panel = view.environment(\.telemetryStaticRender, true).environment(\.displayScale, scale)
     let probe = ImageRenderer(content: panel.overlayPreferenceValue(PilaOrbCandidatesKey.self) { values in
         let _ = candidates = values
@@ -1776,10 +1799,18 @@ private struct PilaMeasurement: Codable {
             if circles.filter({ rect.contains(CGPoint(x: $0.midX, y: $0.midY)) }).count > 1 {
                 failures.append("Multiple orb centers in \(id)")
             }
-            let field = face.kind == .field
-            let ratio = pixels.whitespace(in: rect, paper: face.paperRGB, threshold: field ? 80 : 40, distance: 6 * scale)
+            // Keep background texture below the mask in both palettes. On cool paper
+            // dense halftone reaches a channel delta of 75 normally and 107 increased.
+            let threshold: Int
+            let minimum: Double
+            switch face.kind {
+            case .register: (threshold, minimum) = (meta.isIncreasedContrast ? 76 : 40, 0.60)
+            case .chart: (threshold, minimum) = (meta.isIncreasedContrast ? 76 : 40, 0.67)
+            case .field: (threshold, minimum) = (meta.isIncreasedContrast ? 112 : 80, 0.85)
+            }
+            let ratio = pixels.whitespace(in: rect, paper: face.paperRGB, threshold: threshold, distance: 6 * scale)
             whitespace[id] = ratio
-            if ratio < (field ? 0.85 : 0.60) { failures.append("Insufficient whitespace \(id)") }
+            if ratio < minimum { failures.append("Insufficient whitespace \(id)") }
         }
     }
 }
@@ -1881,7 +1912,7 @@ private struct PilaReference {
                 [orb("field", "rose", 307, 647, 15), orb("path", "rose", 881, 405, 22)]),
             ref("k_1.3.png", [face("files", 158, 442, 764, 196)], [orb("files", "mint", 871, 499, 22)]),
             ref("k_1.7.png", [face("tide", 332, 275, 416, 531, .cool)], [orb("tide", "coral", 669, 399, 36)]),
-            ref("k_2.2.png", [face("ledger", 186, 397, 343, 286), face("endpoint", 551, 397, 343, 286)],
+            ref("k_2.2.png", [face("ledger", 186, 397, 343, 286), face("endpoint", 551, 397, 343, 286, .warm, .chart)],
                 [orb("ledger", "indigo", 225, 432, 28)]),
         ]
     }()
@@ -2044,7 +2075,7 @@ private struct PilaFoundationSheet: View {
         let plot = PilaBarcodeLayout.build(slots: slots, availableWidth: 352, mode: .bilateral,
                                             cliffDayKeys: ["2026-12-16"],
                                             labelWidths: PilaBarcode.labelWidths(for: slots, language: loc.language))
-        return PilaCard(faceId: "daily", kind: .field) {
+        return PilaCard(faceId: "daily", kind: .chart) {
             VStack(spacing: 22) {
                 HStack {
                     PilaType.label.text("DAILY")
@@ -2052,6 +2083,7 @@ private struct PilaFoundationSheet: View {
                     if let peak = plot.peakSlot {
                         PilaType.label.text(String(format: "AVG $%.2f/D · PK %02d $%.2f",
                                                    plot.activeAverageValue, peak.dayOfMonth, peak.value))
+                            .foregroundStyle(theme.pila.inkQuiet)
                     }
                 }
                 .foregroundStyle(theme.pila.inkMuted)
@@ -2076,7 +2108,7 @@ private struct PilaFoundationSheet: View {
                     ])
                 }
             }
-            PilaCard(tone: .cool, faceId: "quota", kind: .field) {
+            PilaCard(tone: .cool, faceId: "quota", kind: .chart) {
                 HStack {
                     PilaDotRing(layout: .build(remainingFraction: 0.427, expectedRemainingFraction: 0.6))
                     VStack(spacing: 12) {
@@ -2333,8 +2365,8 @@ private extension PilaAuditCLI {
 private extension PilaRenderHarness {
     mutating func renderPilaShell() throws {
         let store = fixture(.cost)
-        verifyEscape(store)
-        verifyResponderOrder(store)
+        verifyEscape()
+        verifyResponderOrder(fixture(.session))
         store.currentMonthLoadPhase = .empty
         for language in AppLanguage.allCases {
             store.language = language
@@ -2388,17 +2420,68 @@ private extension PilaRenderHarness {
         if notch { try renderCompactWings() }
     }
 
-    func verifyEscape(_ store: UsageStore) {
-        var dismissed = [String]()
-        for id in ["pinnedDay", "modelFocus", "drilldown"] {
-            store.pilaEscape.push(id: id) { dismissed.append(id) }
+    func verifyEscape() {
+        for tab in [DisplayTab.cost, .tokens] {
+            let store = fixture(tab)
+            let model = ModelFocusObservable()
+            model.syncScope(.init(tab: tab, period: .month, monthKey: "2026-12", visualMode: .pila,
+                                  usageFilter: store.dataSources.usageFilter,
+                                  effectiveSourcesMask: store.dataSources.effectiveUsageSourcesMask,
+                                  deviceScopeRevision: store.deviceScopeRevision, isPanelVisible: true))
+            let actions = PilaUsageActions(onToggleDay: store.toggleDayDrillDown,
+                onToggleWorkspace: store.toggleWorkspaceDrillDown, onCollapseDrillDown: store.collapseDrillDown,
+                onOpenReplay: store.openDrillDownReplay)
+            let router = PilaUsageRouter(actions: actions, onSelectScope: { store.selectedPeriodScope = $0 },
+                                          onFocus: model.setFocusedTarget)
+            router.bindEscape(store.pilaEscape)
+            let target = ModelFocusTarget.single(store.month!.models[0].id)
+            let day = store.dailyBreakdown!.first { $0.day == 11 }!
+            let panel = NotchPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 120))
+            panel.isInteractive = true
+            let monitor = PopoverKeyboardShortcutMonitor()
+            var closes = 0
+            store.isPanelVisible = true
+            monitor.configure(store: store, onClose: { closes += 1 }, active: true)
+            defer {
+                monitor.uninstall()
+                store.isPanelVisible = false
+                panel.close()
+            }
+            let host = NSHostingView(rootView: Color.clear)
+            panel.contentView = host
+            precondition(panel.makeFirstResponder(host))
+            func escape() {
+                let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "",
+                    charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53)!
+                precondition(monitor.handleKeyDown(event))
+            }
+            router.focusModel(target)
+            router.actions.onToggleDay!(day.day, day)
+            precondition(store.pilaEscape.stack.entries.map(\.id) == PilaUsageEscape.allCases.map(\.rawValue))
+            precondition(store.costDrillDown.isExpanded)
+            escape()
+            precondition(!store.costDrillDown.isExpanded && model.focusedTarget == target && store.pilaPinnedDay == day.dateString)
+            escape()
+            precondition(model.focusedTarget == nil && store.pilaPinnedDay == day.dateString)
+            escape()
+            precondition(store.pilaPinnedDay == nil && closes == 0)
+            escape()
+            precondition(closes == 1)
+            router.actions.onToggleDay!(day.day, day)
+            router.actions.onToggleDay!(day.day, day)
+            precondition(!store.costDrillDown.isExpanded && store.pilaPinnedDay == nil && !store.handlePilaEscape())
+            router.actions.onToggleDay!(day.day, day)
+            router.onSelectScope(.week)
+            precondition(!store.costDrillDown.isExpanded && store.pilaPinnedDay == nil && !store.handlePilaEscape())
+            router.actions.onToggleDay!(day.day, day)
+            router.actions.onCollapseDrillDown!()
+            store.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.codex]))
+            precondition(store.pilaPinnedDay == nil && !store.handlePilaEscape())
+            router.actions.onToggleDay!(day.day, day)
+            store.viewingMonth = 11
+            precondition(!store.costDrillDown.isExpanded && store.pilaPinnedDay == nil && !store.handlePilaEscape())
         }
-        store.costDrillDown = .init(phase: .empty(target: .workspace(name: "Keel", expectedCostUSD: 1)))
-        for id in ["drilldown", "modelFocus", "pinnedDay"] {
-            precondition(store.handlePilaEscape() && dismissed.last == id && store.costDrillDown.isExpanded)
-        }
-        precondition(store.handlePilaEscape() && !store.costDrillDown.isExpanded)
-        precondition(!store.handlePilaEscape())
     }
 
     func renderCompactWings() throws {
@@ -2419,7 +2502,7 @@ private extension PilaRenderHarness {
                     .background(NotchShape().fill(.black))
                     .environment(\.colorScheme, .dark)
                 let file = "notch-pila-compact-" + name + (increased ? "-contrast" : "")
-                let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1)
+                let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1, increased: increased)
                 let meta = try PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(file + ".png"))
                 precondition(size.height == 32 && meta.orbs.map(\.semantic) == (semantic.map { [$0.rawValue] } ?? []))
                 precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" })

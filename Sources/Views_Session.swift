@@ -16,11 +16,20 @@ private struct HostWindowProbe: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) { DispatchQueue.main.async { onWindow(nsView.window) } }
 }
 
+private struct PilaScrubberKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
 private struct PilaLiveSelectorKey: FocusedValueKey {
     typealias Value = Bool
 }
 
 extension FocusedValues {
+    var pilaScrubber: Bool? {
+        get { self[PilaScrubberKey.self] }
+        set { self[PilaScrubberKey.self] = newValue }
+    }
+
     var pilaLiveSelector: Bool? {
         get { self[PilaLiveSelectorKey.self] }
         set { self[PilaLiveSelectorKey.self] = newValue }
@@ -34,7 +43,14 @@ private final class SessionMonitorState {
     weak var window: NSWindow?
     var onKeyAction: ((SessionKeyAction) -> Bool)?
     var focusedActionTokens: Set<UUID> = []
-    var selectorFocusToken: UUID?
+    var navigationFocus: SessionKeyFocus = .canvas
+
+    func focus(for responder: NSResponder?) -> SessionKeyFocus {
+        if responder is NSControl || responder is NSTextView ||
+            responder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView { return .nativeControl }
+        if navigationFocus != .canvas { return navigationFocus }
+        return hasFocusedActionControl ? .action : .canvas
+    }
 
     // A path node may have no childSessionKey. Link the two views by row state directly.
     private weak var pathHover: LiveRowHoverState?
@@ -666,7 +682,7 @@ struct SessionTabView: View {
                 monitorState.window = nil
                 monitorState.onKeyAction = nil
                 monitorState.focusedActionTokens.removeAll()
-                monitorState.selectorFocusToken = nil
+                monitorState.navigationFocus = .canvas
                 hoverBox.observable.endHover()
             }
         ))
@@ -877,6 +893,10 @@ struct SessionTabView: View {
         case .activateSelected:
             guard !proj.orderedRowKeys.isEmpty else { return false }
             dispatchDeck(.activateSelectedRow(projection: proj))
+            return true
+        case .replayScrub(let command):
+            guard sessionStore.activeReplay != nil else { return false }
+            replayKeyTrigger = ReplayKeyboardTrigger(id: (replayKeyTrigger?.id ?? 0) &+ 1, command: .scrub(command))
             return true
         case .replayTogglePlay, .replayStepPrev, .replayStepNext:
             guard sessionStore.activeReplay != nil else { return false }
@@ -1271,18 +1291,10 @@ struct SessionTabView: View {
                 modifiers: mods,
                 isPanelVisible: state.isPanelVisible,
                 isSessionTabActive: state.isActiveTab,
-                mode: state.deckMode
+                mode: state.deckMode,
+                focus: state.focus(for: hw.firstResponder)
             )
             guard routed != .ignore else { return event }
-            // Let a focused PilaTypeSelector handle its own horizontal moves.
-            if event.keyCode == SessionKeyRouter.keyCodeLeftArrow || event.keyCode == SessionKeyRouter.keyCodeRightArrow,
-               state.selectorFocusToken != nil { return event }
-            // P0-06: Yield Return/Enter to any keyboard-focused individual action control!
-            if routed == .activateSelected || routed == .replayTogglePlay {
-                if event.window?.firstResponder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView { return event }
-                let yieldsToFocusedAction = MainActor.assumeIsolated { state.hasFocusedActionControl }
-                if yieldsToFocusedAction { return event }
-            }
             let consumed = MainActor.assumeIsolated { state.onKeyAction?(routed) ?? false }
             return consumed ? nil : event
         }
@@ -1309,6 +1321,10 @@ struct SessionTabView: View {
 private struct LiveTabLifecycleModifier: ViewModifier {
     @FocusedValue(\.telemetryAction) private var focusedAction
     @FocusedValue(\.pilaLiveSelector) private var focusedSelector
+    @FocusedValue(\.pilaScrubber) private var focusedScrubber
+    private var navigationFocus: SessionKeyFocus {
+        focusedScrubber == true ? .scrubber : focusedSelector == true ? .selector : .canvas
+    }
     @State private var actionToken = UUID()
     let isStaticRender: Bool
     let sessionStore: SessionStore
@@ -1360,9 +1376,9 @@ private struct LiveTabLifecycleModifier: ViewModifier {
                 .onChange(of: isActiveTab) { onActiveTabChanged($0) }
                 .onChange(of: isPanelVisible) { onPanelVisibleChanged($0) }
                 .onChange(of: focusedAction) { monitorState.setActionFocused(actionToken, focused: $0 == true) }
-                .onChange(of: focusedSelector) { monitorState.selectorFocusToken = $0 == true ? actionToken : nil }
+                .onChange(of: navigationFocus) { monitorState.navigationFocus = $0 }
                 .onAppear {
-                    monitorState.selectorFocusToken = focusedSelector == true ? actionToken : nil
+                    monitorState.navigationFocus = navigationFocus
                     monitorState.setActionFocused(actionToken, focused: focusedAction == true)
                     onAppearLive()
                 }
