@@ -176,7 +176,7 @@ struct PilaPlanDeckView: View {
                     .equatable()
                 if sources.count > 1 {
                     PilaCard(tone: .cool, faceId: "plan-sources", kind: .register) {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: theme.isIncreasedContrast ? 0 : 4) {
                             PilaType.label.planText(loc("pilaPlanSources") + String(format: " // %02d", sources.count), loc)
                                 .foregroundStyle(theme.pila.inkMuted).frame(height: 17)
                             ForEach(summaries.filter { $0.source != source }) { other in
@@ -231,14 +231,16 @@ private struct PilaPlanCollapsedSource: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var exporting
     @State private var hovered = false
+    @Environment(\.pilaHoverPreview) private var preview
 
     var body: some View {
+        let highlighted = exporting ? preview == .plan(summary.source) : hovered
         let windows = PilaPlanWindows(summary, isSingleSource: false)
         let failure = PilaPlanFailure(summary)
         let row = VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 PilaDotGlyph(kind: summary.source.planGlyph, size: 12)
-                (hovered ? PilaType.emphasis : .value).planText(summary.source.displayName, loc, literal: true)
+                (highlighted ? PilaType.emphasis : .value).planText(summary.source.displayName, loc, literal: true)
                     .foregroundStyle(theme.pila.ink).fixedSize()
                 PlanTierKey(tier: summary.planTier)
                 Spacer(minLength: 0)
@@ -250,7 +252,7 @@ private struct PilaPlanCollapsedSource: View {
             }.frame(height: 17)
         }
         .frame(height: 34)
-        .background(hovered ? theme.pila.hoverWash : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .background(highlighted ? theme.pila.hoverWash : .clear, in: RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         if exporting { row }
@@ -327,7 +329,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
             } else {
                 PilaCard(tone: .warm, faceId: "plan-primary-state", kind: .register) {
                     VStack(alignment: .leading, spacing: 20) {
-                        header
+                        header()
                         stateMessage
                         if !rows.isEmpty { ledger(rows) }
                     }
@@ -350,17 +352,21 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
         let ledgerHeight = rows.reduce(CGFloat.zero) { $0 + $1.height }
         let detailHeight = CGFloat(viewport * 34 + (hidden > 0 ? 24 : 0) + (risk == nil ? 0 : 17))
         let lower = 40 + max(17, ledgerHeight + detailHeight)
+        // Leave the 128pt dials and register rows intact. The notch spends
+        // another 34pt on its header and bottom edge, taken from the spacers.
         let height: CGFloat = switch windows.primary.count {
         case 1: 316
-        case 2: bands.count > 2 ? 394 : 420
+        case 2 where bands.count > 2: theme.isIncreasedContrast ? 410 : 394
+        case 2: theme.isIncreasedContrast ? 438 : 420
         case 3: 536
-        default: theme.pila.isNotch ? 632 : 640
+        default: 640
         }
+        let dialHeight = height + (expandedLogin ? 17 : 0) - (theme.isNotch ? 34 : 0)
         return PilaTimePlanDuplex(primaryId: "plan-primary-dials", secondaryId: "plan-primary-ledger",
                                   primaryKind: .field, secondaryKind: .register,
-                                  primaryHeight: height + (expandedLogin ? 17 : 0), secondaryHeight: lower) {
+                                  primaryHeight: dialHeight, secondaryHeight: lower) {
             VStack(spacing: 0) {
-                header
+                header(compactAccount: theme.isIncreasedContrast && windows.primary.count == 4)
                 Spacer()
                 dialRow(windows.primary.prefix(2), focus: focus, grid: windows.primary.count == 4,
                         sharingColumns: windows.sharesColumnHeadings)
@@ -398,7 +404,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
 
     // MARK: - Header and account disclosure
 
-    private var header: some View {
+    private func header(compactAccount: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 PilaDotGlyph(kind: source.planGlyph)
@@ -440,7 +446,9 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
             } else if summary.isOfflineCached {
                 PilaBadgeKey(text: loc("pilaPlanOffline")).frame(height: 17)
             } else if let email = CoreKit.nonEmpty(quota?.accountEmail) {
-                entity(email, level: .quiet).frame(height: 17)
+                entity(email, level: .quiet)
+                    .frame(maxWidth: compactAccount ? 76 : .infinity, alignment: .leading)
+                    .frame(height: 17)
             }
         }
     }
@@ -550,8 +558,9 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
         }
         .overlay(alignment: .bottom) {
             // At four windows, read each pair as a register. Shared labels
-            // keep both numbers aligned under their own 128pt dial.
-            if grid {
+            // keep both numbers aligned under their own 128pt dial. The
+            // high-contrast grid uses one legend for both rows.
+            if grid && (!theme.isIncreasedContrast || windows.startIndex == 0) {
                 VStack(spacing: 0) {
                     sharedLabel("planResetShortFmt")
                     sharedLabel("planPaceFmt")
@@ -652,6 +661,7 @@ private struct PilaPlanSourceRenderedView: View, Equatable {
                             entity(window.pilaTitle, level: .label).frame(width: 104, alignment: .leading)
                             PilaDotScale(fraction: Double(window.pilaRemaining) / 100, dotCount: 40,
                                          tick: pace?.expectedRemainingFraction)
+                                .frame(maxWidth: theme.isIncreasedContrast ? 136 : .infinity)
                             PilaType.value.planText("\(window.pilaRemaining)%", loc)
                                 .foregroundStyle(theme.pila.ink)
                                 .frame(width: 44, alignment: .trailing)

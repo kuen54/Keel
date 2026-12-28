@@ -7,7 +7,9 @@ extension PilaRenderHarness {
         switch scene {
         case .cost:
             let cost = fixture(.cost, fiveWorkspaces: true)
-            captureUsage("cost", cost)
+            capture("cost-with-live-alert", cost)
+            captureUsage("cost", cost, localized: true)
+            capture("cost-hover", cost, hover: .day("2026-12-11"))
             let top = cost.month!.models.max { $0.cost < $1.cost }!
             captureUsage("cost-focused", cost, focus: ModelFocusObservable(staticTarget: .single(top.id)))
 
@@ -28,13 +30,7 @@ extension PilaRenderHarness {
                 dailyModelSources: split.dailyModelSources, workspaceKnownSourcesByName: split.workspaceKnownSourcesByName,
                 workspaceAttributionIsTop5Truncated: true, partialSources: [.codex])
             partial.setPreviewMultiSource(state: partial.dataSources, currentAttributions: [.month: truncated])
-            captureUsage("cost-partial-trunc", partial)
-            for language in [AppLanguage.zhHans, .zhHant, .ja] {
-                var localized = PilaRenderHarness(dir: dir, dark: dark, notch: notch, loc: Localizer(language: language),
-                                                  contentBudget: contentBudget)
-                localized.captureUsage("cost-" + language.rawValue, partial)
-                precondition(!localized.overflow, "Localized panel exceeds budget")
-            }
+            captureUsage("cost-partial-trunc", partial, localized: true)
 
         case .loading:
             let loading = fixture(.cost)
@@ -47,14 +43,11 @@ extension PilaRenderHarness {
             precondition(tokens.month!.cacheCliffs == 9 && tokens.dailyBreakdown!.filter { $0.cacheCliffs > 0 }.count == 5)
             let matrix = PilaTokenMatrixLayout.build(models: tokens.month!.models)
             precondition(matrix.rows.count == 6 && PanelHeightKey.make(store: tokens).tokenModelRows == 6)
-            captureUsage("tokens", tokens)
+            capture("tokens-with-live-alert", tokens)
+            captureUsage("tokens", tokens, localized: true)
+            capture("tokens-hover", tokens, hover: .day("2026-12-11"))
             captureUsage("tokens-focused", tokens, focus: ModelFocusObservable(staticTarget: matrix.rows[0].focusTarget))
-            for language in [AppLanguage.zhHans, .zhHant, .ja] {
-                var localized = PilaRenderHarness(dir: dir, dark: dark, notch: notch, loc: Localizer(language: language),
-                                                  contentBudget: contentBudget)
-                localized.captureUsage("tokens-" + language.rawValue, tokens)
-                precondition(!localized.overflow, "Localized panel exceeds budget")
-            }
+
             captureUsage("tokens-tiny", calendarFixture(tab: .tokens, tiny: true))
             captureUsage("tokens-zero", calendarFixture(tab: .tokens, zero: true))
             let narrow = makeStore(tab: .tokens, notch: notch, preset: .google, visualMode: .pila,
@@ -65,6 +58,14 @@ extension PilaRenderHarness {
             let empty = fixture(.cost)
             empty.currentMonthLoadPhase = .empty
             captureUsage("empty", empty)
+
+            let tokens = fixture(.tokens)
+            tokens.currentMonthLoadPhase = .empty
+            captureUsage("tokens-empty", tokens)
+            tokens.currentMonthLoadPhase = .loading(cached: nil)
+            captureUsage("tokens-loading", tokens)
+            tokens.currentMonthLoadPhase = .failed(.scriptFailed, cached: nil)
+            captureUsage("tokens-error", tokens)
 
             let failed = fixture(.cost)
             let unidentified = failed.effectiveCurrentMonthPhase.value
@@ -125,7 +126,8 @@ extension PilaRenderHarness {
 
     // Usage fixtures have no live sessions. Publish through the same callback
     // as populateSessions so the shell has neither relay edges nor live alerts.
-    private mutating func captureUsage(_ name: String, _ store: UsageStore, focus: ModelFocusObservable? = nil) {
+    private mutating func captureUsage(_ name: String, _ store: UsageStore, focus: ModelFocusObservable? = nil,
+                                       localized: Bool = false) {
         let sessions = store.sessionStore
         guard let monitor = Mirror(reflecting: sessions).children.compactMap({ $0.value as? SessionMonitor }).first,
               let publish = Mirror(reflecting: monitor).descendant("onChange") as? (SessionScan) -> Void else {
@@ -136,7 +138,8 @@ extension PilaRenderHarness {
         scan.enabledSources = store.dataSources.enabledSources
         publish(scan)
         precondition(sessions.filteredLiveCount == 0)
-        capture(name, store, focus: focus)
+        if localized { captureLocalized(name, store) }
+        else { capture(name, store, focus: focus) }
     }
 
     private func calendarFixture(tab: DisplayTab = .cost, month: Int = 12, zero: Bool = false,

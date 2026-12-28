@@ -50,7 +50,7 @@ private struct PilaCostModels: View {
         PilaCard(tone: .cool, faceId: "cost.models") {
             VStack(alignment: .leading, spacing: 0) {
                 PilaUsageListHeader(title: loc("pilaUsageModels"), count: entries.count,
-                                    hiddenCount: entries.count - limit, expanded: $expanded) {
+                                    hiddenCount: entries.count - limit, faceID: "cost.models", expanded: $expanded) {
                     PilaUsageLabel(loc("pilaUsageShareCost"))
                 }
                 if entries.isEmpty {
@@ -168,7 +168,7 @@ private struct PilaWorkspaces: View {
         PilaCard(tone: .warm, faceId: "cost.workspaces") {
             VStack(alignment: .leading, spacing: 0) {
                 PilaUsageListHeader(title: loc("pilaUsageWorkspaces"), count: workspaces.count,
-                                    hiddenCount: workspaces.count - 1, expanded: $expanded) {
+                                    hiddenCount: workspaces.count - 1, faceID: "cost.workspaces", expanded: $expanded) {
                     switch attribution {
                     case .knownSources:
                         PilaBadgeKey(text: loc("workspaceKnownSourcesTag")).help(loc("workspaceApproxFootnote"))

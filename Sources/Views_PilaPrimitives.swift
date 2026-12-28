@@ -43,7 +43,6 @@ struct PilaCard<Content: View>: View {
     let faceId: String
     let kind: PilaFaceKind
     let content: Content
-    private let inset: Bool
     @Environment(\.agyTheme) private var theme
 
     init(tone: PilaCardTone = .warm, faceId: String, kind: PilaFaceKind = .register,
@@ -52,28 +51,13 @@ struct PilaCard<Content: View>: View {
         self.faceId = faceId
         self.kind = kind
         self.content = content()
-        inset = true
-    }
-
-    init(@ViewBuilder content: () -> Content) {
-        self.init(faceId: "", content: content)
-    }
-
-    // v3.6 pages already include their own insets in fixed row heights.
-    // New pages identify the face explicitly, as required for orb accounting.
-    init(tone: PilaCardTone, cornerRadius: CGFloat = 20, @ViewBuilder content: () -> Content) {
-        self.tone = tone
-        faceId = ""
-        kind = .register
-        self.content = content()
-        inset = false
     }
 
     var body: some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, inset ? 22 : 0)
-            .padding(.vertical, inset ? 20 : 0)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 20)
             .background(tone.fill(theme.pila))
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             .pilaFace(id: faceId, tone: tone, kind: kind)
@@ -128,12 +112,11 @@ struct PilaDuplexCard<Primary: View, Secondary: View>: View {
     let primaryKind, secondaryKind: PilaFaceKind
     let primary: Primary
     let secondary: Secondary
-    private let inset: Bool
     @Environment(\.agyTheme) private var theme
 
     init(axis: Axis, splitFraction: CGFloat = 0.5, tone: PilaCardTone = .warm,
          secondaryTone: PilaCardTone? = nil, bleed: PilaBleed = .none,
-         primaryId: String = "", secondaryId: String = "",
+         primaryId: String, secondaryId: String,
          primaryKind: PilaFaceKind = .register, secondaryKind: PilaFaceKind = .register,
          @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
         metrics = .init(axis: axis == .stacked ? .horizontalSeam : .verticalSeam, bleed: bleed)
@@ -146,29 +129,11 @@ struct PilaDuplexCard<Primary: View, Secondary: View>: View {
         self.secondaryKind = secondaryKind
         self.primary = primary()
         self.secondary = secondary()
-        inset = true
-    }
-
-    // Compatibility for pages that own their padding until Phase 1.
-    init(metrics: PilaBridgeTicketMetrics = .init(), splitFraction: CGFloat = 0.5,
-         tone: PilaCardTone = .warm, secondaryTone: PilaCardTone? = nil,
-         @ViewBuilder primary: () -> Primary, @ViewBuilder secondary: () -> Secondary) {
-        self.metrics = metrics
-        self.splitFraction = splitFraction
-        self.tone = tone
-        self.secondaryTone = secondaryTone ?? tone
-        primaryId = ""
-        secondaryId = ""
-        primaryKind = .register
-        secondaryKind = .register
-        self.primary = primary()
-        self.secondary = secondary()
-        inset = false
     }
 
     private func face(_ view: some View, leading: Bool, depth: CGFloat, size: CGSize) -> some View {
         let horizontal = metrics.axis == .horizontalSeam
-        let padded = inset && !(leading && metrics.bleed == .leading)
+        let padded = !(leading && metrics.bleed == .leading)
         return view
             .padding(.horizontal, padded ? 22 : 0)
             .padding(.vertical, padded ? 20 : 0)
@@ -194,8 +159,10 @@ struct PilaDuplexCard<Primary: View, Secondary: View>: View {
                 face(secondary, leading: false, depth: last, size: size)
             }
             .background(alignment: .topLeading) {
-                secondaryTone.fill(colors)
-                tone.fill(colors).frame(width: horizontal ? size.width : split, height: horizontal ? split : size.height)
+                ZStack(alignment: .topLeading) {
+                    secondaryTone.fill(colors)
+                    tone.fill(colors).frame(width: horizontal ? size.width : split, height: horizontal ? split : size.height)
+                }
             }
             .clipShape(shape)
             .overlay {
@@ -218,8 +185,6 @@ struct PilaDuplexCard<Primary: View, Secondary: View>: View {
         .environment(\.layoutDirection, .leftToRight)
     }
 }
-
-typealias PilaSplitTicketCard = PilaDuplexCard
 
 private struct PilaPerforationKey: Hashable {
     let splitHalfPt: CGFloat
@@ -413,65 +378,11 @@ final class PilaGlowDotNSView: NSView {
 // MARK: - Motion and local interaction
 
 enum PilaMotion {
-    static let microContact: Animation = .spring(response: 0.287, dampingFraction: 0.62)
     static let surfaceMove: Animation = .spring(response: 0.20, dampingFraction: 0.90)
     static let dataSettle: Animation = .easeOut(duration: 0.16)
 
     static func gated(_ animation: Animation, gate: PilaMotionGate, active: Bool = true) -> Animation? {
         gate.allows(active) ? animation : nil
-    }
-}
-
-struct PilaSegmentedTrack<Option: Hashable, Label: View>: View {
-    let options: [Option]
-    let selection: Option
-    var tone: PilaCardTone = .warm
-    var compact = false
-    var disabledOptions: Set<Option> = []
-    var locked = false
-    let onSelect: (Option) -> Void
-    @ViewBuilder let label: (Option, Bool) -> Label
-
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var staticRender
-    var gate = PilaMotionGate()
-
-    init(options: [Option], selection: Option, tone: PilaCardTone = .warm, compact: Bool = false,
-         disabledOptions: Set<Option> = [], locked: Bool = false, onSelect: @escaping (Option) -> Void,
-         @ViewBuilder label: @escaping (Option, Bool) -> Label) {
-        self.options = options
-        self.selection = selection
-        self.tone = tone
-        self.compact = compact
-        self.disabledOptions = disabledOptions
-        self.locked = locked
-        self.onSelect = onSelect
-        self.label = label
-    }
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.self) { option in
-                let selected = option == selection
-                let item = label(option, selected)
-                    .foregroundStyle(selected ? theme.pila.ink : (locked ? theme.pila.inkMuted : theme.pila.inkQuiet))
-                    .frame(maxWidth: .infinity, minHeight: compact ? 18 : 24)
-                    .contentShape(Rectangle())
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                if staticRender || locked {
-                    item
-                } else {
-                    Button {
-                        if !selected { onSelect(option) }
-                    } label: { item }
-                    .buttonStyle(.plain)
-                    .disabled(disabledOptions.contains(option))
-                }
-            }
-        }
-        .padding(2)
-        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: selection)
-        .allowsHitTesting(!staticRender)
     }
 }
 
@@ -793,18 +704,6 @@ struct PilaAlertKey: View {
     }
 }
 
-struct PilaOvalBadge: View {
-    let text: String
-    var tone: PilaCardTone = .warm
-    var accent: Color?
-    var alert: AlertPillKind?
-
-    var body: some View {
-        if alert != nil { PilaAlertKey(text: text) }
-        else { PilaBadgeKey(text: text) }
-    }
-}
-
 struct PilaRegister: View {
     enum Style { case kv, colon, list, pillKey }
 
@@ -916,8 +815,6 @@ struct PilaDotGlyph: View {
     }
 }
 
-typealias PilaDotMatrixGlyph = PilaDotGlyph
-
 struct PilaCrosshairField: View {
     @Environment(\.agyTheme) private var theme
 
@@ -997,8 +894,10 @@ struct PilaHalftonePath: View {
         let dense = NSColor(p.halftoneDense).usingColorSpace(.sRGB)!
         context.setFillColorSpace(agySRGBColorSpace)
         for dot in layout.dots {
-            let t = dot.density
-            if t < 0.001 {
+            // Preserve area encoding. With the deeper contrast palette, reserve
+            // dense ink for the crest so the surrounding mist stays secondary.
+            let t = p.isIncreasedContrast ? pow(dot.density, 16) : dot.density
+            if dot.density < 0.001 {
                 context.setFillColor(background)
             } else {
                 context.setFillColor(red: sparse.redComponent * (1 - t) + dense.redComponent * t,
@@ -1463,6 +1362,7 @@ struct PilaSkeletonCard: View {
                                     .foregroundStyle(theme.pila.inkMuted).frame(width: 104, alignment: .leading)
                             }
                             PilaHatchTrack()
+                                .frame(maxWidth: labels.isEmpty ? 248 : .infinity)
                         }.frame(height: 17)
                     }
                 }

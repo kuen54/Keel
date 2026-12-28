@@ -20,6 +20,7 @@ struct PilaTimeRenderedView: View, Equatable {
     let snapshot: PilaTimeRenderSnapshot
     let router: PilaTimeRouter
     @StateObject private var hover = TimeHoverChannels()
+    @Environment(\.pilaHoverPreview) private var preview
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.telemetryPanelVisible) private var panelVisible
@@ -48,6 +49,13 @@ struct PilaTimeRenderedView: View, Equatable {
         .onDisappear { hover.clear() }
     }
 
+    private var weekInspection: PilaChartHoverChannel<PilaGridCoord> {
+        guard staticRender, case .week(let point) = preview else { return hover.week }
+        let channel = PilaChartHoverChannel<PilaGridCoord>()
+        channel.update(point)
+        return channel
+    }
+
     // A confirmed zero-filled calendar is still navigable. Retain usable
     // observations across background loads and show any failure in the footer.
     @ViewBuilder private var content: some View {
@@ -55,7 +63,7 @@ struct PilaTimeRenderedView: View, Equatable {
         case .week:
             if let week = snapshot.weekChartData, let grid = snapshot.weekGrid, week.rows.count == 7 {
                 WeekPage(snapshot: snapshot, router: router, week: week, grid: grid,
-                         channel: hover.week, interactive: interactive)
+                         channel: weekInspection, interactive: interactive)
             } else { stateCard }
         case .month:
             if let grid = snapshot.monthGrid, let last = grid.cells.last(where: \.isInMonth) {
@@ -318,10 +326,14 @@ private struct TimeArtwork: View, Equatable {
                 }
             }
         case .year(let grid):
-            let density = resolveCGColor(colors.halftoneDense, isDark: theme.isDark)
+            // Area encodes duration. Distinguish the peak from the rest of
+            // the field when the two halftone inks gain extra contrast.
+            let dense = resolveCGColor(colors.halftoneDense, isDark: theme.isDark)
+            let sparse = resolveCGColor(colors.halftoneSparse, isDark: theme.isDark)
             for cell in grid.cells where cell.isInYear {
+                let ink = colors.isIncreasedContrast && cell.normalizedIntensity < 1 ? sparse : dense
                 dot(geometry.center(cell.col, cell.row), radius: cell.dotRadius(maxRadius: geometry.radius),
-                    color: cell.seconds > 0 ? density : gridInk)
+                    color: cell.seconds > 0 ? ink : gridInk)
             }
         }
     }
@@ -486,7 +498,7 @@ private struct WeekPage: View {
         VStack(spacing: 10) {
             PilaTimePlanDuplex(primaryId: "time-week-hero", secondaryId: "time-week-field",
                                primaryKind: .register, secondaryKind: .field, secondaryTone: .cool,
-                               primaryHeight: 174, secondaryHeight: selectedRow == nil ? 372 : 282) {
+                               primaryHeight: theme.isNotch ? 162 : 174, secondaryHeight: selectedRow == nil ? 372 : 282) {
                 TimeHero(title: loc("timeWeek"), seconds: week.weekTotal, weekLabel: weekLabel) {
                     TimeMetric(key: loc("timeDailyAvg"), value: timeDuration(week.avgTotal), note: denominator)
                     TimeMetric(key: loc("timeLongest"), value: week.longestSec == 0 && week.weekTotal > 0 ?
@@ -1093,7 +1105,7 @@ private struct YearMonths: View {
             }
         }
         .foregroundStyle(theme.pila.ink)
-        .frame(height: 234)
+        .frame(height: theme.isNotch ? 220 : 234)
     }
 
     private func text(_ slot: PilaBarcodeLayout.Slot) -> String {

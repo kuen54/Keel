@@ -36,11 +36,13 @@ extension PilaRenderHarness {
         switch scene {
         case .sessions:
             validateSelectors()
-            capture("session", fixture(.session))
+            let live = fixture(.session)
+            captureLocalized("session", live)
+            capture("session-hover", live, hover: .livePreview)
             let compact = fixture(.session)
             compact.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]))
             capture("session-compact", compact)
-            capture("session-alerts", relayFixture(count: 12))
+            captureLocalized("session-alerts", relayFixture(count: 12))
             capture("session-passthrough", relayFixture(count: 1))
             capture("session-empty", relayFixture(count: 0))
 
@@ -48,7 +50,7 @@ extension PilaRenderHarness {
             let detail = fixture(.session)
             let relay = detail.sessionStore.liveSnapshot.resolution.delegationsByParent.values.flatMap { $0 }
                 .first { $0.key.jobId == "ui-radar-fix" }!
-            capture("session-detail-expanded", detail, detail: relay.key)
+            captureLocalized("session-detail-expanded", detail, detail: relay.key)
 
             let scrub = fixture(.session)
             scrub.sessionStore.deckMode = .blackBox
@@ -70,7 +72,7 @@ extension PilaRenderHarness {
             let replay = fixture(.session)
             replay.sessionStore.deckMode = .blackBox
             precondition(replay.sessionStore.replayState.activeReplay != nil)
-            capture("replay", replay)
+            captureLocalized("replay", replay)
             replay.sessionStore.replayState = historicalReplay()
             validatePlaybackChannels(replay.sessionStore.replayState.timelinePhase.timeline!)
             capture("replay-history", replay)
@@ -110,6 +112,7 @@ extension PilaRenderHarness {
     }
 
     func validateLive(name: String, suffix: String, store: UsageStore, detail: DelegationKey?) {
+        let loc = Localizer(language: store.language)
         let snapshot = store.sessionStore.liveSnapshot
         let filter: SessionStatusFilter = detail == nil ? .all : .running
         let projection = LiveProjection.build(

@@ -21,7 +21,9 @@ struct PilaUsagePage: ViewModifier {
             .background {
                 PilaModelFocusObserver(focus) { focusedModel in
                     Color.clear
-                        .pilaEscapeEntry(id: "usage.modelFocus", active: focusedModel != nil, ownerTrack: "track-a") { clear() }
+                        // A restored model focus must never outrank an open drawer.
+                        .pilaEscapeEntry(id: "usage.modelFocus", active: focusedModel != nil && !snapshot.drillDownPhase.isExpanded,
+                                         ownerTrack: "track-a") { clear() }
                         .onAppear { reconcile() }
                         .onChange(of: focus.targets) { _ in reconcile() }
                         .onChange(of: focus.current) { _ in reconcile() }
@@ -146,6 +148,7 @@ struct PilaUsageListHeader<Accessory: View>: View {
     let title: String
     let count: Int
     let hiddenCount: Int
+    let faceID: String
     @Binding var expanded: Bool
     @ViewBuilder var accessory: () -> Accessory
     @Environment(\.localizer) private var loc
@@ -167,6 +170,7 @@ struct PilaUsageListHeader<Accessory: View>: View {
             accessory()
         }
         .frame(height: hiddenCount > 0 ? 24 : 17)
+        .pilaEscapeEntry(id: faceID, active: hiddenCount > 0 && expanded, ownerTrack: "track-a") { expanded = false }
     }
 }
 
@@ -210,9 +214,10 @@ struct PilaUsageLedger: View {
         let stacked = stackedHeader
         let extra = (stacked ? 17 : 0) + (delta == nil ? 0 : 17)
         let top = CGFloat(extra) + (cost ? 194 : 190) + (snapshot.showingCachedAfterFailure ? 28 : 0)
-        // The expanded notch spends another 16pt on chrome. Reclaim that
+        // The expanded notch spends another 34pt on chrome. Reclaim that
         // space from the centered field's surplus, preserving plot and insets.
-        let bottom = dailyHeight(chart, input: input) - (theme.isNotch ? 16 : 0)
+        let focusClearance: CGFloat = !cost && theme.isIncreasedContrast ? 6 : 0
+        let bottom = dailyHeight(chart, input: input) + focusClearance - (theme.isNotch ? 34 : 0)
         let height = top + 16 + bottom
         VStack(spacing: 0) {
             PilaTypeSelector(options: UsagePeriodScope.allCases, selection: snapshot.activeScope,
@@ -383,13 +388,20 @@ private struct PilaDailyPlot: View {
     let layout: PilaBarcodeLayout
     let focusedLayouts: [String: PilaBarcodeLayout]
     @State private var hover = PilaChartHoverChannel<String>()
+    @Environment(\.pilaHoverPreview) private var preview
     @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.telemetryPanelVisible) private var visible
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
     var body: some View {
-        let pin = snapshot.drillDownPhase.activeTarget?.dateString
+        let pin: String?
+        if isStatic, case .day(let key) = preview { pin = key }
+        else { pin = snapshot.drillDownPhase.activeTarget?.dateString }
+        return plot(pin: pin)
+    }
+
+    private func plot(pin: String?) -> some View {
         PilaModelFocusObserver(focus) { target in
             let plot = target.flatMap { focusedLayouts[$0.rowId] } ?? layout
             let sample = PilaEndpointSample(snapshot: snapshot, record: series.days[snapshot.todayKey], layout: plot, target: target)

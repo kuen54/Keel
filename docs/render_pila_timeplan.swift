@@ -18,6 +18,7 @@ extension PilaRenderHarness {
             precondition(primary == .antigravity)
             precondition(PilaPlanFocus(summaries.filter { $0.source == primary }, single: false).winner(at: evaluation) == early.first)
             captureLocalized("plan", multi)
+            capture("plan-hover", multi, hover: .plan(.codex))
             checkFaces("plan", ids: ["plan-primary-dials", "plan-primary-ledger", "plan-sources"],
                        orbFace: "plan-primary-dials")
             let single = fixture(.subscription)
@@ -104,6 +105,7 @@ extension PilaRenderHarness {
             let day = PilaTimeSelection(dayKey: "2026-12-11", hour: 14)
             precondition(week.activeTimeData(for: .week)?.days[day.dayKey]?.intervals.isEmpty == false)
             capture("time-week-default", week)
+            capture("time-week-hover", week, hover: .week(.init(col: 14, row: 4)))
             captureLocalized("time-week", week, day: day)
             checkFaces("time-week", ids: ["time-week-hero", "time-week-field", "time-day-tape"],
                        orbFace: "time-week-hero")
@@ -245,16 +247,6 @@ extension PilaRenderHarness {
         let renderer = ImageRenderer(content: deck)
         renderer.scale = 2
         return renderer.cgImage!.dataProvider!.data! as Data
-    }
-
-    private mutating func captureLocalized(_ suffix: String, _ store: UsageStore, day: PilaTimeSelection? = nil) {
-        capture(suffix, store, day: day)
-        for language in AppLanguage.allCases where language != loc.language {
-            var localized = PilaRenderHarness(dir: dir, dark: dark, notch: notch, loc: .init(language: language),
-                                              contentBudget: contentBudget)
-            localized.capture(suffix + "-" + language.rawValue, store, day: day)
-            precondition(!localized.overflow, "Height budget exceeded for \(suffix) \(language)")
-        }
     }
 
     private func checkFaces(_ suffix: String, ids: [String], orbFace: String) {

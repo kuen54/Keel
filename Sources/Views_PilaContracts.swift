@@ -49,7 +49,25 @@ private enum PilaGrantEnvironment: EnvironmentKey {
     static let defaultValue: Set<String> = []
 }
 
+// ImageRenderer has no pointer. Only the gallery supplies this explicit
+// inspection target. Ordinary static exports never read live hover state.
+enum PilaHoverPreview: Equatable {
+    case day(String)
+    case week(PilaGridCoord)
+    case livePreview
+    case plan(AgentSource)
+}
+
+private enum PilaHoverEnvironment: EnvironmentKey {
+    static let defaultValue: PilaHoverPreview? = nil
+}
+
 extension EnvironmentValues {
+    var pilaHoverPreview: PilaHoverPreview? {
+        get { self[PilaHoverEnvironment.self] }
+        set { self[PilaHoverEnvironment.self] = newValue }
+    }
+
     var pilaEscape: PilaEscapeStackBox? {
         get { self[PilaEscapeEnvironment.self] }
         set { self[PilaEscapeEnvironment.self] = newValue }

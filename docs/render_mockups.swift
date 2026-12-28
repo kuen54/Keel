@@ -1050,6 +1050,17 @@ struct PilaRenderHarness {
     // Pila exports must fit the menu bar cap even in the taller notch window.
     let budget = min(PanelHeightBudget.menuBarMaxPanelHeight, PanelHeightBudget.notchMaxWindowHeight)
     private(set) var overflow = false
+    private var palette: String { notch ? "notch" : dark ? "dark" : "light" }
+
+    func captureGlyphs() {
+        for increased in [false, true] {
+            let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch,
+                                 isIncreasedContrast: increased)
+            let name = (notch ? "notch-pila-" : "pila-") + "glyphs-and-state" + (increased ? "-contrast" : "")
+            let size = renderPilaPanel(name, PilaAuditCLI.shellSpecimen(theme), to: dir, palette: palette, budget: budget)
+            precondition(size.height <= budget)
+        }
+    }
 
     func fixture(_ tab: DisplayTab, _ range: TimeRange = .week, fiveWorkspaces: Bool = false) -> UsageStore {
         makeStore(tab: tab, range: range, notch: notch, preset: .google, visualMode: .pila,
@@ -1057,19 +1068,43 @@ struct PilaRenderHarness {
     }
 
     mutating func capture(_ suffix: String, _ store: UsageStore, earWidth: CGFloat = 112, detail: DelegationKey? = nil,
-                          focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil) {
-        let name = (notch ? "notch-pila-" : "pila-") + suffix
+                          focus: ModelFocusObservable? = nil, day: PilaTimeSelection? = nil,
+                          hover: PilaHoverPreview? = nil, localized: Bool = false) {
+        let variant = localized && store.language != .en ? suffix + "-" + store.language.rawValue : suffix
+        let original = store.pilaIncreasedContrast
+        defer { store.pilaIncreasedContrast = original }
+        for increased in [false, true] {
+            store.pilaIncreasedContrast = increased
+            let name = (notch ? "notch-pila-" : "pila-") + variant + (increased ? "-contrast" : "")
+            capturePanel(name, store, earWidth: earWidth, detail: detail, focus: focus, day: day, hover: hover)
+        }
+        if store.selectedTab == .session && store.sessionStore.deckMode == .live {
+            validateLive(name: variant, suffix: suffix, store: store, detail: detail)
+        }
+    }
+
+    mutating func captureLocalized(_ suffix: String, _ store: UsageStore, day: PilaTimeSelection? = nil,
+                                   detail: DelegationKey? = nil) {
+        let original = store.language
+        defer { store.language = original }
+        for language in AppLanguage.allCases {
+            store.language = language
+            capture(suffix, store, detail: detail, day: day, localized: true)
+        }
+    }
+
+    private mutating func capturePanel(_ name: String, _ store: UsageStore, earWidth: CGFloat, detail: DelegationKey?,
+                                       focus: ModelFocusObservable?, day: PilaTimeSelection?, hover: PilaHoverPreview?) {
         let size: CGSize
         let loc = Localizer(language: store.language)
         if notch {
             let panel = DemoNotch(store: store, loc: loc, earWidth: earWidth, expandedDetail: detail, staticFocus: focus, selectedDay: day).expandedPanel
-            size = renderPilaPanel(name, panel, to: dir, palette: notch ? "notch" : (dark ? "dark" : "light"), budget: budget)
+            size = renderPilaPanel(name, panel.environment(\.pilaHoverPreview, hover), to: dir,
+                                   palette: palette, budget: budget)
         } else {
             let panel = DemoPopover(store: store, loc: loc, dark: dark, expandedDetail: detail, staticFocus: focus, selectedDay: day)
-            size = renderPilaPanel(name, panel, to: dir, palette: notch ? "notch" : (dark ? "dark" : "light"), budget: budget)
-        }
-        if store.selectedTab == .session && store.sessionStore.deckMode == .live {
-            validateLive(name: name, suffix: suffix, store: store, detail: detail)
+            size = renderPilaPanel(name, panel.environment(\.pilaHoverPreview, hover), to: dir,
+                                   palette: palette, budget: budget)
         }
         precondition(size.width == AGYTheme.panelWidth + (notch ? 36 : 0), "Invalid width for \(name)")
         if size.height > budget { overflow = true }
@@ -1084,6 +1119,7 @@ private func renderPila(to dir: String, dark: Bool, notch: Bool, loc: Localizer)
 
     // Keep the gallery in the same capture order across all three modes.
     try harness.renderPilaShell()
+    harness.captureGlyphs()
     harness.renderPilaUsage(.cost)
     harness.renderPilaLive(.sessions)
     harness.renderPilaTimePlan(.plan)
@@ -1586,6 +1622,12 @@ private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, 
         }
     let size = render(name, capture, to: dir, scale: scale, maxHeightBudget: budget)
     precondition(Set(meta.orbs.map(\.id)) == grants && meta.orbs.count == grants.count, "Orb capture mismatch for \(name)")
+    precondition(meta.orbs.count <= min(limit, 2) && Set(meta.orbs.map(\.faceId)).count == meta.orbs.count,
+                 "Orb budget exceeded for \(name)")
+    if name.contains("-with-live-alert") {
+        let highlight = name.contains("-cost-") ? "cost.peak" : "tokens.hero"
+        precondition(grants == ["shell.live", highlight], "Off-tab alert displaced page highlight in \(name)")
+    }
     let out = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
     do { try writePilaJSON(meta, to: out) }
     catch { fatalError("Cannot save \(out.path): \(error)") }
@@ -2060,6 +2102,7 @@ private struct PilaFoundationSheet: View {
 
 private extension PilaAuditCLI {
     static func foundation(in dir: URL) throws {
+        try verifyDuplexPaper()
         let stack = PilaEscapeStackBox()
         var events: [String] = []
         stack.push(id: "focus") { events.append("focus") }
@@ -2070,12 +2113,24 @@ private extension PilaAuditCLI {
         precondition(stack.dismissTop() && stack.dismissTop() && stack.dismissTop() && !stack.dismissTop())
         precondition(events == ["detail", "reentrant", "focus"])
         let time = makeStore(tab: .time, visualMode: .pila)
+        time.enqueueScanWork = { DispatchWorkItem(block: $0) }
         precondition(time.pilaTimeRangeLabel(range: .month) == "2026.12")
         precondition(!time.pilaCanStepTime(range: .month, offset: 1))
         precondition(time.pilaTimeRangeLabel(range: .week) == "12.07–12.13")
         time.pilaStepTimeContext(range: .week, offset: -1)
         precondition(time.pilaTimeRangeLabel(range: .week) == "11.30–12.06")
-        precondition(!time.pilaCanStepTime(range: .week, offset: -1))
+        precondition(time.viewingYear == 2026 && time.viewingMonth == 11)
+        precondition(time.pilaCanStepTime(range: .week, offset: -1))
+        time.pilaStepTimeContext(range: .week, offset: -1)
+        precondition(time.pilaTimeRangeLabel(range: .week) == "11.23–11.29")
+        precondition(time.viewingYear == 2026 && time.viewingMonth == 11)
+        precondition(time.pilaCanStepTime(range: .week, offset: 3))
+        time.pilaStepTimeContext(range: .week, offset: 3)
+        precondition(time.viewingYear == 2026 && time.viewingMonth == 12)
+        precondition(time.pilaTimeRangeLabel(range: .week) == "12.14–12.20")
+        precondition(!time.pilaCanStepTime(range: .week, offset: 1))
+        time.pilaStepTimeContext(range: .week, offset: 1)
+        precondition(time.pilaTimeRangeLabel(range: .week) == "12.14–12.20")
         for language in AppLanguage.allCases {
             let loc = Localizer(language: language)
             let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
@@ -2087,14 +2142,43 @@ private extension PilaAuditCLI {
                 throw PilaAuditError("Preference capture failed for \(name), \(meta.orbs.count) orbs, \(meta.faces.count) faces")
             }
         }
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
         for scale in [1.0, 2.0] {
-            renderPilaPanel("pila-glyphs-\(Int(scale))x", glyphs, to: dir.path, palette: "light", scale: scale)
+            renderPilaPanel("pila-glyphs-\(Int(scale))x", glyphs(theme), to: dir.path, palette: "light", scale: scale)
         }
         renderPilaPanel("pila-session-empty", empty, to: dir.path, palette: "light")
+        print("Pila foundation: PASS")
     }
 
-    static var glyphs: some View {
+    // A centered primary fill can leave both face registrations intact. Sample
+    // the actual pixels at both ends of each unequal face and across the bridge.
+    static func verifyDuplexPaper() throws {
         let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        for stacked in [true, false] {
+            let ticket = PilaDuplexCard(axis: stacked ? .stacked : .sideBySide, splitFraction: 0.4,
+                                        tone: .warm, secondaryTone: .cool, primaryId: "a", secondaryId: "b") {
+                Color.clear
+            } secondary: {
+                Color.clear
+            }
+            .frame(width: 300, height: 300)
+            .environment(\.agyTheme, theme)
+            let renderer = ImageRenderer(content: ticket)
+            renderer.scale = 2
+            guard let image = renderer.cgImage else { throw PilaAuditError("Cannot render duplex probe") }
+            let pixels = try PilaPixels(image)
+            for d in [4, 108, 119, 121, 132, 296] {
+                let x = stacked ? 150 : d, y = stacked ? d : 150
+                let i = (2 * y * pixels.width + 2 * x) * 4
+                let rgb = Int(pixels.rgba[i]) << 16 | Int(pixels.rgba[i + 1]) << 8 | Int(pixels.rgba[i + 2])
+                guard rgb == (d < 120 ? 0xEEECE8 : 0xE9ECEF) else {
+                    throw PilaAuditError("Duplex paper mismatch at (\(x), \(y)): \(String(rgb, radix: 16))")
+                }
+            }
+        }
+    }
+
+    static func glyphs(_ theme: AGYTheme) -> some View {
         return PilaCard(tone: .cool, faceId: "glyphs") {
             VStack(spacing: 18) {
                 ForEach(0..<3, id: \.self) { row in
@@ -2124,11 +2208,10 @@ private extension PilaAuditCLI {
         .environment(\.agyTheme, theme)
     }
 
-    static var shellSpecimen: some View {
-        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+    static func shellSpecimen(_ theme: AGYTheme) -> some View {
         let loc = Localizer(language: .en)
         return VStack(spacing: 10) {
-            glyphs
+            glyphs(theme)
             PilaStateCard(state: .stale, title: "Keel", description: loc("cachedData"), action: {})
         }
         .frame(width: 396)
@@ -2175,6 +2258,7 @@ private extension PilaAuditCLI {
             let contentBudget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: false, notchClosedHeight: 32)
             var harness = PilaRenderHarness(dir: scratch.path, dark: false, notch: false, loc: .init(language: .en),
                                             contentBudget: contentBudget)
+            harness.captureGlyphs()
             harness.renderPilaUsage(.cost)
             harness.renderPilaLive(.sessions)
             harness.renderPilaLive(.detailAndScrub)
@@ -2184,24 +2268,28 @@ private extension PilaAuditCLI {
         }
 
         func crop(_ image: CGImage, _ rect: CGRect) throws -> CGImage {
-            guard let cropped = image.cropping(to: rect.integral) else { throw PilaAuditError("Empty comparison crop") }
+            guard CGRect(x: 0, y: 0, width: image.width, height: image.height).contains(rect.integral),
+                  let cropped = image.cropping(to: rect.integral) else {
+                throw PilaAuditError("Invalid comparison crop \(rect)")
+            }
             return cropped
         }
         func panel(_ name: String) -> URL { source.appendingPathComponent("pila-\(name).png") }
-        func card(_ name: String, _ indices: [Int]) throws -> CGImage {
+        func card(_ name: String, _ ids: String...) throws -> CGImage {
             let url = panel(name)
             let meta = try PilaMetadata.read(url)
-            guard meta.palette == "light", meta.scale == 2, indices.allSatisfy(meta.faces.indices.contains) else {
-                throw PilaAuditError("Missing Light 2× card faces for \(name) \(indices)")
+            let faces = meta.faces.filter { ids.contains($0.id) }
+            guard meta.palette == "light", meta.scale == 2, faces.count == ids.count,
+                  Set(faces.map(\.id)) == Set(ids) else {
+                throw PilaAuditError("Missing or duplicate Light 2× faces for \(name) \(ids)")
             }
-            let frame = indices.reduce(CGRect.null) { $0.union(meta.faces[$1].frame) }
+            let frame = faces.reduce(CGRect.null) { $0.union($1.frame) }
+            guard frame.width == 396 else { throw PilaAuditError("Incomplete card for \(name)") }
             return try crop(pilaImage(url), frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale)))
         }
-        func fallback(_ name: String, view: some View) throws -> CGImage {
-            if manager.fileExists(atPath: panel(name).path) { return try card(name, [0]) }
-            renderPilaPanel(name, view, to: scratch.path, palette: "light")
-            return try pilaImage(scratch.appendingPathComponent(name + ".png"))
-        }
+        // P5 is a specimen of the production glyph catalog and state card.
+        // Both faces belong in the crop, even when reading cached captures.
+        let shell = try card("glyphs-and-state", "glyphs", "state")
         let refs = PilaReference.all
         let originals = try refs.map { try pilaImage(URL(fileURLWithPath: "docs/pila-reference/" + $0.file)) }
         let referenceCards = try refs.indices.map { try crop(originals[$0], refs[$0].crop) }
@@ -2210,18 +2298,22 @@ private extension PilaAuditCLI {
             let rect = meta.faces[face].frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale))
             return try crop(originals[index], rect)
         }
-        let detail = try PilaMetadata.read(panel("session-detail-expanded"))
-        guard let expanded = detail.faces.indices.dropFirst(2).max(by: {
-            detail.faces[$0].frame.height < detail.faces[$1].frame.height
-        }) else { throw PilaAuditError("Missing delegation detail") }
         let keel = try [
-            card("cost", [0, 1]), card("session", [0, 1]), card("session-detail-expanded", [expanded]),
-            card("tokens", [0]), fallback("glyphs-and-state", view: shellSpecimen), fallback("session-empty", view: empty),
-            card("time-week", [0, 1]), card("tokens", [2]), card("plan", [0, 1])
+            card("cost", "cost.hero", "cost.daily"),
+            card("session", "live-halftone", "live-readout"),
+            card("session-detail-expanded", "live-workspace-0"),
+            card("tokens", "tokens.hero"),
+            shell,
+            card("session-empty", "live-empty"),
+            card("time-week", "time-week-hero", "time-week-field"),
+            card("tokens", "tokens.matrix"),
+            card("plan", "plan-primary-dials", "plan-primary-ledger")
         ]
+        // R2's nine-state register, excluding the crosshair field used in P6.
+        let sendingList = try crop(originals[1], CGRect(x: 500, y: 350, width: 257, height: 182))
         let r = referenceCards
         let pairs: [[CGImage]] = try [[r[5], r[4]], [r[2]], [half(1, 1), r[4]], [r[3]], [r[0]],
-                                      [half(1, 0)], [half(2, 0), r[4]], [r[0], half(1, 0)], [r[3], r[4]]]
+                                      [half(1, 0)], [half(2, 0), r[4]], [r[0], sendingList], [r[3], r[4]]]
         for (i, references) in pairs.enumerated() {
             try sheet([keel[i]] + references, columns: references.count + 1, width: 792,
                       to: dir.appendingPathComponent("P\(i + 1).png"))
@@ -2269,9 +2361,7 @@ private extension PilaRenderHarness {
         }
         store.language = .en
         store.lastUpdate = Date.now.addingTimeInterval(-120)
-        store.pilaIncreasedContrast = true
-        capture("shell-contrast", store)
-        store.pilaIncreasedContrast = false
+        capture("shell", store)
         store.setPreviewMultiSource(state: .init(enabledSources: [.antigravity]))
         store.hasOAuthToken = false
         precondition(!store.hasPlanTabSurface)
@@ -2322,15 +2412,18 @@ private extension PilaRenderHarness {
         isolated.setEnabledSources(store.dataSources.enabledSources)
         isolated.setActiveSources(store.dataSources.activeSources)
         func captureWing(_ name: String, _ source: SessionStore, _ semantic: PilaOrbSemantic?) throws {
-            let compact = CompactNotchView(store: store, sessionStore: source, vm: vm,
-                                           notchWidth: vm.closedNotchSize.width, notchHeight: vm.closedNotchSize.height)
-                .background(NotchShape().fill(.black))
-                .environment(\.colorScheme, .dark)
-            let file = "notch-pila-compact-" + name
-            let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1)
-            let meta = try PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(file + ".png"))
-            precondition(size.height == 32 && meta.orbs.map(\.semantic) == (semantic.map { [$0.rawValue] } ?? []))
-            precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" })
+            for increased in [false, true] {
+                store.pilaIncreasedContrast = increased
+                let compact = CompactNotchView(store: store, sessionStore: source, vm: vm,
+                                               notchWidth: vm.closedNotchSize.width, notchHeight: vm.closedNotchSize.height)
+                    .background(NotchShape().fill(.black))
+                    .environment(\.colorScheme, .dark)
+                let file = "notch-pila-compact-" + name + (increased ? "-contrast" : "")
+                let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1)
+                let meta = try PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(file + ".png"))
+                precondition(size.height == 32 && meta.orbs.map(\.semantic) == (semantic.map { [$0.rawValue] } ?? []))
+                precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" })
+            }
         }
         for reason in [NotchWingAlertReason.childInput, .childStalled] {
             vm.activePresentation = NotchWingPresentation(ownerSessionKey: owner, triggerSource: .codex,

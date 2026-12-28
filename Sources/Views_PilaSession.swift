@@ -338,11 +338,12 @@ private struct PilaLiveTap: ViewModifier {
     @Environment(\.telemetryStaticRender) private var isStaticRender
     @Environment(\.agyTheme) private var theme
     @State private var cursorToken = UUID().uuidString
+    @Environment(\.pilaHoverPreview) private var hoverPreview
     @State private var hovering = false
 
     func body(content: Content) -> some View {
         content.background {
-            if highlightsRow && hovering && !isStaticRender {
+            if highlightsRow && (isStaticRender ? hoverPreview == .livePreview : hovering) {
                 RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.pila.hoverWash)
             }
         }

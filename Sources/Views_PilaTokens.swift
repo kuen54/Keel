@@ -76,6 +76,12 @@ private func tokenShare(_ fraction: Double) -> String {
     String(format: "%.1f%%", fraction * 100)
 }
 
+private extension PilaMatrixMetrics {
+    // A wrapped heading already separates the matrix from the surrounding
+    // text. Keep the full 34pt heading and all data row heights.
+    var sectionSpacing: CGFloat { header > 17 ? 0 : 3 }
+}
+
 private struct PilaTokensMatrixCard: View {
     let layout: PilaTokenMatrixLayout
     let focus: PilaUsageFocus
@@ -93,9 +99,9 @@ private struct PilaTokensMatrixCard: View {
     var body: some View {
         let geometry = metrics
         PilaCard(tone: .cool, faceId: "tokens.matrix") {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: geometry.sectionSpacing) {
                 PilaUsageListHeader(title: loc("pilaUsageModels"), count: layout.rows.count,
-                                    hiddenCount: drilling ? layout.rows.count : 0, expanded: $expanded) {
+                                    hiddenCount: drilling ? layout.rows.count : 0, faceID: "tokens.matrix", expanded: $expanded) {
                     PilaUsageLabel(loc(drilling ? "pilaUsageSortCost" : "pilaUsageAbsolute"))
                         .help(drilling ? loc("drillDownLocalTopCostHint") : loc("pilaUsageAbsolute"))
                 }
@@ -144,7 +150,7 @@ private struct PilaMatrixControl: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
             if isStatic || !visible {
                 sheet.accessibilityHidden(true)
             } else {
@@ -195,8 +201,8 @@ private struct PilaMatrixControl: View {
     private func exit() {
         cursor = nil
         hover.clear()
+        // Layer one only releases keyboard focus. Model focus is owned by the page.
         focused = false
-        focus.router.onFocus(nil)
     }
 
     private func move(_ direction: MoveCommandDirection) {
