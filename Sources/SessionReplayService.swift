@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SQLite3
 
 /// On-demand Black Box mission indexer & multi-track timeline loader (0% idle overhead).
@@ -73,7 +74,7 @@ final class SessionReplayService {
     private var unindexedChildrenCache = BoundedLRUState<String, (mtime: Double, childIds: [String])>(maxEntries: usageCacheCapacity)
     private var drillDownResultCache = BoundedLRUState<String, CachedDrillDownResult>(maxEntries: 32)
     private var cachedRecordsStamp = "", cachedRecords: [String: ConversationRecord] = [:]
-    private var delegationManifestCache: [String: (size: Int64, mtime: Double, record: DelegationManifestRecord?)] = [:]
+    private var delegationManifestCache: [String: ManifestObservation] = [:]
 
     init(
         homeDir: String = NSHomeDirectory(),
@@ -493,7 +494,7 @@ final class SessionReplayService {
         records: [String: ConversationRecord],
         childrenByParent: [String: [ConversationRecord]],
         battleGroups: [String: [ConversationRecord]],
-        delegationManifests: [(record: DelegationManifestRecord, stat: AppFS.Stat)],
+        delegationManifests: [LoadedManifest],
         liveSessionKeys: Set<SessionKey>,
         claimed: inout Set<String>?
     ) -> ReplayMissionSummary? {
@@ -1371,7 +1372,7 @@ final class SessionReplayService {
             missionId: missionId, rootStat: rootStat, rootDBStamp: rootDBLoc?.stamp,
             membersStat: membersStat, boardStat: boardStat,
             childStats: selected.map { ($0.child.conversationId, $0.txStat, $0.dbStamp) },
-            delegationStats: linkedDelegations.map { ("\($0.record.childSource.rawValue):\($0.record.jobId)", $0.stat) },
+            delegationStats: linkedDelegations.map { ("\($0.record.childSource.rawValue):\($0.record.jobId)", $0.stamp) },
             rollouts: rollouts, pricingSignature: pricing.replaySignature,
             enabledSources: enabledSources
         )
@@ -1751,33 +1752,111 @@ final class SessionReplayService {
 
     // MARK: - 4. Cross-Harness Delegation Manifest & Codex Rollout Loader
 
-    private func loadDelegationManifests() -> [(record: DelegationManifestRecord, stat: AppFS.Stat)] {
-        let dir = AGYLocator.delegationsDir(
+    private static let manifestByteLimit = 512 * 1024
+
+    private struct ManifestStamp: Equatable {
+        let device: dev_t
+        let inode: UInt64
+        let mtimeSec, mtimeNsec, size: Int64
+
+        init?(_ fd: Int32) {
+            var st = stat()
+            guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return nil }
+            device = st.st_dev
+            inode = st.st_ino
+            mtimeSec = Int64(st.st_mtimespec.tv_sec)
+            mtimeNsec = Int64(st.st_mtimespec.tv_nsec)
+            size = st.st_size
+        }
+    }
+
+    private enum ManifestObservation {
+        case valid(ManifestStamp, DelegationManifestRecord)
+        case oversized(ManifestStamp)
+        case parseFailed(ManifestStamp)
+
+        var stamp: ManifestStamp {
+            switch self {
+            case .valid(let stamp, _), .oversized(let stamp), .parseFailed(let stamp): return stamp
+            }
+        }
+    }
+
+    private typealias LoadedManifest = (record: DelegationManifestRecord, stamp: ManifestStamp)
+    private typealias LinkedManifest = (record: DelegationManifestRecord, stamp: ManifestStamp, parentTrackId: String)
+
+    private static func manifestNames(in dirFd: Int32) -> [String]? {
+        let copy = Darwin.dup(dirFd)
+        guard copy >= 0 else { return nil }
+        guard let directory = Darwin.fdopendir(copy) else {
+            Darwin.close(copy)
+            return nil
+        }
+        defer { Darwin.closedir(directory) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = Darwin.readdir(directory) else { return errno == 0 ? names.sorted() : nil }
+            let count = Int(entry.pointee.d_namlen)
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(bytes: UnsafeRawBufferPointer(start: $0, count: count), encoding: .utf8)
+            }
+            if let name, !name.hasPrefix("."), name.hasSuffix(".json") { names.append(name) }
+        }
+    }
+
+    private static func observeManifest(
+        in dirFd: Int32, name: String, cached: ManifestObservation?
+    ) -> ManifestObservation? {
+        let fd = Darwin.openat(dirFd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        guard let stamp = ManifestStamp(fd) else { return nil }
+        if let cached, cached.stamp == stamp { return cached }
+        guard stamp.size <= manifestByteLimit else { return .oversized(stamp) }
+
+        // Probe one byte beyond the inclusive limit, even at the initial fstat size.
+        var data = Data()
+        data.reserveCapacity(Int(stamp.size))
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let capacity = min(buffer.count, manifestByteLimit + 1 - data.count)
+            let count = Darwin.read(fd, &buffer, capacity)
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { return nil }
+            if count == 0 { break }
+            guard data.count + count <= manifestByteLimit else { return .oversized(ManifestStamp(fd) ?? stamp) }
+            data.append(buffer, count: count)
+        }
+        // An in-place edit violates the atomic writer contract. Retry on the next scan.
+        guard let final = ManifestStamp(fd) else { return nil }
+        guard final.size <= manifestByteLimit else { return .oversized(final) }
+        guard final == stamp, data.count == stamp.size else { return nil }
+        guard let record = SessionLogic.parseDelegationManifestJSON(data, expectedFilename: name) else {
+            return .parseFailed(stamp)
+        }
+        return .valid(stamp, record)
+    }
+
+    private func loadDelegationManifests() -> [LoadedManifest] {
+        var dir = AGYLocator.delegationsDir(
             home: homeDir,
             envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
         )
-        guard AppFS.isDir(dir), let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
-            if !delegationManifestCache.isEmpty { delegationManifestCache.removeAll(keepingCapacity: false) }
-            return []
-        }
-        var seenPaths = Set<String>()
-        var out: [(record: DelegationManifestRecord, stat: AppFS.Stat)] = []
-        for name in entries.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
-            let fullPath = (dir as NSString).appendingPathComponent(name)
-            guard let st = AppFS.stat(fullPath), !st.isDir, st.size > 0, st.size <= 256 * 1024 else { continue }
-            seenPaths.insert(fullPath)
-            if let hit = delegationManifestCache[fullPath], hit.size == st.size, hit.mtime == st.mtime {
-                if let rec = hit.record { out.append((rec, st)) }
-                continue
-            }
-            let parsed = (try? Data(contentsOf: URL(fileURLWithPath: fullPath))).flatMap {
-                SessionLogic.parseDelegationManifestJSON($0, expectedFilename: name)
-            }
-            delegationManifestCache[fullPath] = (st.size, st.mtime, parsed)
-            if let rec = parsed { out.append((rec, st)) }
-        }
-        if delegationManifestCache.count != seenPaths.count {
-            delegationManifestCache = delegationManifestCache.filter { seenPaths.contains($0.key) }
+        // A trailing separator would make the final component intermediate for O_NOFOLLOW.
+        while dir.hasSuffix("/") && dir != "/" { dir.removeLast() }
+        var next: [String: ManifestObservation] = [:]
+        defer { delegationManifestCache = next }
+        let dirFd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFd >= 0 else { return [] }
+        defer { Darwin.close(dirFd) }
+        guard let names = Self.manifestNames(in: dirFd) else { return [] }
+        var out: [LoadedManifest] = []
+        for name in names {
+            let path = (dir as NSString).appendingPathComponent(name)
+            guard let entry = Self.observeManifest(in: dirFd, name: name, cached: delegationManifestCache[path]) else { continue }
+            next[path] = entry
+            if case .valid(let stamp, let record) = entry { out.append((record, stamp)) }
         }
         return out
     }
@@ -1785,13 +1864,13 @@ final class SessionReplayService {
     private func matchingDelegations(
         for rootId: String,
         knownTrackIds: Set<String>,
-        all: [(record: DelegationManifestRecord, stat: AppFS.Stat)]
-    ) -> [(record: DelegationManifestRecord, stat: AppFS.Stat, parentTrackId: String)] {
+        all: [LoadedManifest]
+    ) -> [LinkedManifest] {
         struct DelegJobKey: Hashable {
             let childSource: AgentSource
             let jobId: String
         }
-        var byJob: [DelegJobKey: (record: DelegationManifestRecord, stat: AppFS.Stat, parentTrackId: String)] = [:]
+        var byJob: [DelegJobKey: LinkedManifest] = [:]
         for item in all {
             let m = item.record
             guard m.parentSource == .antigravity else { continue }
@@ -1809,10 +1888,10 @@ final class SessionReplayService {
                 let mTs = m.lastEventAtEpoch ?? m.startedAtEpoch ?? 0
                 let exTs = ex.record.lastEventAtEpoch ?? ex.record.startedAtEpoch ?? 0
                 if m.round > ex.record.round || (m.round == ex.record.round && mTs >= exTs) {
-                    byJob[jk] = (m, item.stat, parentTrackId)
+                    byJob[jk] = (m, item.stamp, parentTrackId)
                 }
             } else {
-                byJob[jk] = (m, item.stat, parentTrackId)
+                byJob[jk] = (m, item.stamp, parentTrackId)
             }
         }
         return byJob.values.sorted { a, b in
@@ -1829,7 +1908,7 @@ final class SessionReplayService {
         missionId: String, rootStat: AppFS.Stat?, rootDBStamp: AppFS.DBWalStamp?,
         membersStat: AppFS.Stat?, boardStat: AppFS.Stat?,
         childStats: [(String, AppFS.Stat?, AppFS.DBWalStamp?)],
-        delegationStats: [(String, AppFS.Stat)] = [],
+        delegationStats: [(String, ManifestStamp)] = [],
         rollouts: [ExternalParsedFileEntry], pricingSignature: Int,
         enabledSources: Set<AgentSource> = [.antigravity]
     ) -> String {
@@ -1844,7 +1923,7 @@ final class SessionReplayService {
         }
         parts.append("prices:\(pricingSignature)")
         for (jobId, mst) in delegationStats {
-            parts.append("dj:\(jobId):\(ms(mst.mtime)):\(mst.size)")
+            parts.append("dj:\(jobId):\(mst.device):\(mst.inode):\(mst.mtimeSec):\(mst.mtimeNsec):\(mst.size)")
         }
         for file in rollouts {
             parts.append("dr:\(file.path):\(file.inode):\(file.mtimeNs):\(file.size)")

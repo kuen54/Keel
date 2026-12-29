@@ -1980,3 +1980,289 @@ struct ReplayTests {
         #expect(agg.dominantToolName == "run_command") // 5s beats 2s read_file
     }
 }
+
+// MARK: - Cross-harness replay attribution
+
+extension ReplayTests {
+    private func instant(_ offset: Double) -> Date { Date(timeIntervalSince1970: 1_700_000_000 + offset) }
+
+    private func rollout(_ offsets: [Double]) -> [ReplayRawStep] {
+        offsets.enumerated().map { index, offset in
+            ReplayRawStep(stepIndex: index, timestamp: instant(offset).timeIntervalSince1970,
+                          type: "PLANNER_RESPONSE", status: "DONE", model: "gpt-5", outputTokens: 1 << index)
+        }
+    }
+
+    private func parentTimeline(_ offsets: [Double] = []) -> ReplayTimeline {
+        ReplayLogic.buildTimeline(
+            meta: ReplayMissionMeta(conversationId: "root", title: "Parent", workspaceLabel: ""),
+            rootSteps: rollout(offsets), children: [], boardEvents: [])
+    }
+
+    private func withDescendant(_ manifest: DelegationManifestRecord, offsets: [Double]) -> ReplayDelegatedTrackInput {
+        let steps = rollout(offsets)
+        let child = ReplayChildInput(conversationId: "cdx:nested", name: "Nested", roleLabel: "Worker",
+                                     kind: .subagent, parentId: "cdx:main", depth: 2, steps: steps, source: .codex)
+        return ReplayDelegatedTrackInput(manifest: manifest, childOriginTimestamp: steps.first?.timestamp,
+                                         childRawSteps: steps, descendants: [child])
+    }
+
+    @Test("Takeover, handback and v2 jobs include start minus two seconds through end on both tracks")
+    func singleDelegationWindow() throws {
+        let start = instant(100), end = instant(120)
+        let manifests = [
+            DelegationManifestRecord(jobId: "held", childThreadId: "main", state: .humanTakeover, startedAt: start, endedAt: end),
+            DelegationManifestRecord(jobId: "back", childThreadId: "main", state: .cancelled, startedAt: start,
+                                     endedAt: end, handedBackAt: instant(180)),
+            DelegationManifestRecord(jobId: "v2", childThreadId: "main", state: .done, startedAt: start,
+                                     endedAt: end, hasV2HarnessContract: true)
+        ]
+        for manifest in manifests {
+            let input = withDescendant(manifest, offsets: [97.99, 98, 110, 120, 120.01, 170])
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+            for id in ["cdx:main", "cdx:nested"] {
+                let track = try #require(merged.tracks.first { $0.id == id })
+                #expect(track.totalStepCount == 3)
+                #expect(track.totalTokens == 2 + 4 + 8)
+                #expect(track.segments.first?.startSec == 0)
+            }
+            #expect(merged.totalTokens == 28)
+            #expect(merged.beams.first { $0.id == "deleg-dispatch-\(manifest.jobId)" }?.timestampSec == 2)
+        }
+    }
+
+    @Test("Active forks discard unkeyed history on both tracks and keep an open upper bound")
+    func activeForkWindow() throws {
+        let fork = DelegationManifestRecord(jobId: "fork", childThreadId: "main", state: .running,
+                                            startedAt: instant(100), lineage: .init(kind: .fork, sourceJobId: "old"))
+        let input = withDescendant(fork, offsets: [-90_000, 97, 98, 110, 8_000])
+        #expect(input.childRawSteps.allSatisfy { $0.responseKey == nil })
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+        for id in ["cdx:main", "cdx:nested"] {
+            let track = try #require(merged.tracks.first { $0.id == id })
+            #expect(track.totalTokens == 4 + 8 + 16)
+            #expect(track.totalStepCount == 3)
+            #expect(track.segments.first?.startSec == 0)
+            #expect(track.segments.last?.startSec == 72)
+        }
+        #expect(merged.dateLabel == AppDate.dayKey(instant(98)))
+        #expect(merged.beams.first { $0.id == "deleg-dispatch-fork" }?.timestampSec == 2)
+        #expect(!merged.beams.contains { $0.kind == .subagentMessage })
+    }
+
+    @Test("Only valid bounds clip a single job, v1 stays uncut and shared jobs have no tolerance")
+    func legacyAndPartialWindows() throws {
+        let invalid = Date(timeIntervalSince1970: .infinity)
+        let legacy = DelegationManifestRecord(jobId: "one", childThreadId: "main", startedAt: instant(100), endedAt: instant(120))
+        let unbounded = DelegationManifestRecord(jobId: "none", childThreadId: "main", startedAt: invalid,
+                                                endedAt: Date(timeIntervalSince1970: 0), hasV2HarnessContract: true)
+        let endOnly = DelegationManifestRecord(jobId: "end", childThreadId: "main", state: .humanTakeover,
+                                              startedAt: invalid, endedAt: instant(120))
+        let second = DelegationManifestRecord(jobId: "two", childThreadId: "main", startedAt: instant(200),
+                                              endedAt: instant(210), hasV2HarnessContract: true)
+        let cases: [([DelegationManifestRecord], Int)] = [
+            ([legacy], 63), ([unbounded], 63), ([endOnly], 7), ([legacy, second], 2 + 4 + 16)
+        ]
+        for (manifests, expected) in cases {
+            let inputs = manifests.map { withDescendant($0, offsets: [99, 100, 120, 199, 200, 211]) }
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: inputs)
+            for id in ["cdx:main", "cdx:nested"] {
+                let track = try #require(merged.tracks.first { $0.id == id })
+                #expect(track.totalTokens == expected)
+            }
+        }
+    }
+
+    @Test("Return labels follow protection priority and active jobs have no return")
+    func protectionReturnLabels() {
+        let cases: [(DelegationManifestRecord, String?)] = [
+            (.init(jobId: "q", state: .cancelled, stopPending: true, quarantined: true), "Quarantined"),
+            (.init(jobId: "stop", state: .cancelled, stopPending: true), "Stop Unconfirmed"),
+            (.init(jobId: "remote", state: .failed, isRemoteUnixAppServer: true, remoteTurnConfirmedTerminal: false), "Stop Unconfirmed"),
+            (.init(jobId: "pending", state: .cancelled, takeoverPending: true), "Takeover Pending"),
+            (.init(jobId: "back", state: .cancelled, handedBackAt: instant(10)), "Handed Back"),
+            (.init(jobId: "lease", state: .cancelled, takeoverKind: .exec), "Takeover"),
+            (.init(jobId: "held", state: .humanTakeover), "Takeover"),
+            (.init(jobId: "ok", state: .done), "Done"),
+            (.init(jobId: "ask", state: .needParentInput), "Input Needed"),
+            (.init(jobId: "blocked", state: .blocked), "Blocked"),
+            (.init(jobId: "bad", state: .failed, hasMalformedProtectionFields: true), "Failed"),
+            (.init(jobId: "cancel", state: .cancelled, runId: "new", stopPending: true, stopPendingRunId: "old"), "Cancelled"),
+            (.init(jobId: "ended", state: .unknown, endedAt: instant(10)), "Returned"),
+            (.init(jobId: "running", state: .running, stopPending: true), nil),
+            (.init(jobId: "starting", state: .starting, takeoverPending: true), nil)
+        ]
+        for (manifest, label) in cases {
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [.init(manifest: manifest)])
+            let returns = merged.beams.filter { $0.kind == .subagentMessage }
+            #expect(returns.map(\.summary) == (label.map { ["CDX → AGY · \($0)"] } ?? []))
+        }
+    }
+
+    @Test("R2+ seeks only to explicit or verified app-server round dispatch evidence")
+    func verifiedRoundDispatch() throws {
+        let cases: [(String, Double?, Double?, Double?)] = [
+            (" APP-SERVER ", 55, nil, 55), ("app-server", 10, nil, 10),
+            ("app-server", nil, nil, nil), ("app-server", 9, nil, nil),
+            ("exec", 55, nil, nil), ("exec", nil, 35, 35), ("app-server", 55, 35, 35),
+            ("app-server", .infinity, nil, nil)
+        ]
+        let target = ReplayDelegationTarget(delegationKey: .init(childSource: .codex, jobId: "job", round: 3),
+                                            primaryMissionId: "root")
+        for (backend, turn, explicit, expected) in cases {
+            let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: 3, state: .done,
+                startedAt: instant(10), endedAt: instant(80), backend: backend,
+                timings: .init(spawnedAt: instant(30), turnStartedAt: turn.map(instant)))
+            let input = ReplayDelegatedTrackInput(manifest: manifest, roundDispatchTimestamp: explicit.map { instant($0).timeIntervalSince1970 })
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline([0, 100]),
+                parentRawTimestamps: rollout([0, 100]).map(\.timestamp), delegatedTracks: [input])
+            let beam = try #require(merged.beams.first { $0.kind == .spawn })
+            #expect(beam.hasVerifiableRoundDispatch == (expected != nil))
+            let focus = ReplayLogic.resolveDelegationFocus(in: merged, target: target)
+            if let expected {
+                let resolved = try #require(focus)
+                #expect(abs(resolved.timestampSec - expected) < 1e-6)
+            } else {
+                #expect(focus == nil)
+            }
+            var store = ReplayStoreState()
+            _ = ReplayStoreMachine.reduce(&store, event: .openForDelegation(target: target, force: true, now: instant(100)))
+            let generation = store.timelineGeneration
+            _ = ReplayStoreMachine.reduce(&store, event: .timelineLoaded(generation: generation, missionId: "root", timeline: merged))
+            #expect(store.resolvedDelegationFocus == focus)
+            if expected == nil {
+                #expect(store.targetNotice == .targetUnavailable(delegationKey: target.delegationKey))
+                #expect(store.targetNotice?.localizationKey == "replayTargetUnavailable")
+            } else {
+                #expect(store.targetNotice == nil)
+            }
+        }
+    }
+
+    @Test("Only resumed turns can use a valid app-server turn time without a job start")
+    func dispatchWithoutJobStart() throws {
+        let cases: [(Int, Date?, Date, Bool)] = [
+            (1, nil, instant(20), false),
+            (2, nil, instant(20), true),
+            (2, Date(timeIntervalSince1970: .nan), instant(20), true),
+            (2, nil, Date(timeIntervalSince1970: 0), false)
+        ]
+        for (round, start, turn, verified) in cases {
+            let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: round,
+                state: .running, startedAt: start, backend: "app-server", timings: .init(turnStartedAt: turn))
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline([0]),
+                parentRawTimestamps: [instant(0).timeIntervalSince1970],
+                delegatedTracks: [.init(manifest: manifest, roundDispatchTimestamp: .infinity)])
+            let beam = try #require(merged.beams.first { $0.kind == .spawn })
+            #expect(beam.hasVerifiableRoundDispatch == verified)
+            if verified { #expect(beam.timestampSec == 20) }
+        }
+    }
+
+    @Test("Dispatch anchors preserve the parent's compressed mapping and order long post-parent turns")
+    func delegatedWarpAnchors() throws {
+        let offsets: [Double] = [0, 10, 3_010]
+        let parent = parentTimeline(offsets)
+        let turns: [Double] = [0, 10, 1_140, 3_010, 5_000, 7_000, 9_000]
+        let inputs = turns.enumerated().map { index, turn in
+            let job = DelegationManifestRecord(jobId: "job-\(turns.count - index)", childThreadId: "thread-\(Int(turn))",
+                round: 2, state: .running, startedAt: instant(0), backend: "app-server",
+                timings: .init(turnStartedAt: instant(turn)), hasV2HarnessContract: true)
+            return ReplayDelegatedTrackInput(manifest: job)
+        }
+        // The only raw step is manual, outside its job. Its origin would split the first long gap.
+        let ended = DelegationManifestRecord(jobId: "taken", childThreadId: "held", state: .humanTakeover,
+                                            startedAt: instant(10), endedAt: instant(3_010))
+        let manual = ReplayDelegatedTrackInput(manifest: ended, childOriginTimestamp: instant(4_000).timeIntervalSince1970,
+                                              childRawSteps: rollout([4_000]))
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parent, parentRawTimestamps: rollout(offsets).map(\.timestamp),
+                                                      delegatedTracks: inputs.reversed() + [manual])
+        #expect(merged.tracks.first == parent.tracks.first)
+        #expect(merged.tracks.first { $0.id == "cdx:held" }?.totalStepCount == 0)
+        let sortedIDs = merged.tracks.map(\.id).filter { $0.hasPrefix("cdx:thread-") }
+        #expect(sortedIDs == turns.map { "cdx:thread-\(Int($0))" })
+        let dispatches = try inputs.map { input in
+            try #require(merged.beams.first { $0.delegationJobId == input.manifest.jobId }).timestampSec
+        }
+        let parentMapping: [Double] = [0, 10, 10 + (1_130.0 / 3_000.0) * 60, 70]
+        #expect(dispatches.prefix(4).map(\.bitPattern) == parentMapping.map(\.bitPattern))
+        #expect(Array(dispatches.suffix(3)) == [130, 190, 250])
+        #expect(zip(dispatches, dispatches.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    @Test("Only authorized same-source jobs annotate raw, timeline and synthetic tracks without reparenting")
+    func delegationLineage() throws {
+        let source = DelegationManifestRecord(jobId: "test-origin", childThreadId: "origin", startedAt: instant(0))
+        let parent = parentTimeline([0, 100])
+        let steps = rollout([11, 12])
+        let childTimeline = ReplayLogic.buildTimeline(
+            meta: .init(conversationId: "cdx:main", title: "Worker", workspaceLabel: ""),
+            rootSteps: steps, children: [], boardEvents: [], source: .codex)
+        for kind in [DelegationLineage.Kind.handoff, .fork] {
+            let lineage = DelegationLineage(kind: kind, sourceJobId: source.jobId, sourceRound: 2)
+            let job = DelegationManifestRecord(jobId: "new", parentConversationId: "root", childThreadId: "main",
+                                               title: "Implement", startedAt: instant(10), lineage: lineage)
+            let note = kind == .fork ? "Fork from test-origin" : "Handoff from test-origin"
+            let inputs = [
+                ReplayDelegatedTrackInput(manifest: job, childRawSteps: steps),
+                ReplayDelegatedTrackInput(manifest: job, childTimeline: childTimeline),
+                ReplayDelegatedTrackInput(manifest: job)
+            ]
+            for input in inputs {
+                let merged = ReplayLogic.mergeDelegatedTracks(into: parent, parentRawTimestamps: rollout([0, 100]).map(\.timestamp),
+                                                              delegatedTracks: [input, .init(manifest: source)])
+                let track = try #require(merged.tracks.first { $0.id == "cdx:main" })
+                let beam = try #require(merged.beams.first { $0.id == "deleg-dispatch-new" })
+                #expect(beam.delegationLineage == lineage)
+                #expect(track.delegationLineage == lineage)
+                #expect(beam.summary.contains(" · R1 · \(note) · Implement"))
+                #expect(track.roleLabel.contains(note))
+                #expect(track.segments.first?.kind == .work)
+                #expect(track.parentTrackId == "root")
+                #expect(beam.fromTrackId == "root")
+                #expect(beam.toTrackId == track.id)
+            }
+        }
+    }
+
+    @Test("Missing, empty, cross-source and self references never disclose lineage")
+    func unauthorizedLineage() throws {
+        let other = DelegationManifestRecord(jobId: "cross", childSource: .claudeCode)
+        for id in ["missing", " ", "cross", "self"] {
+            let job = DelegationManifestRecord(jobId: "self", childThreadId: "main", startedAt: instant(10),
+                                               lineage: .init(kind: .handoff, sourceJobId: id))
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(),
+                delegatedTracks: [.init(manifest: job, childRawSteps: rollout([11])), .init(manifest: other)])
+            let track = try #require(merged.tracks.first { $0.id == "cdx:main" })
+            let beam = try #require(merged.beams.first { $0.id == "deleg-dispatch-self" })
+            #expect(beam.delegationLineage == nil)
+            #expect(track.delegationLineage == nil)
+            #expect(!track.roleLabel.contains("Handoff"))
+            #expect(!beam.summary.contains("Handoff"))
+        }
+    }
+
+    @Test("Disabled Codex leaves manifest-only spans with no measured activity or cost")
+    func disabledCodexSyntheticSpans() {
+        let jobs: [DelegationManifestRecord] = [
+            .init(jobId: "v2", childThreadId: "first", state: .done, startedAt: instant(5), endedAt: instant(15),
+                  hasV2HarnessContract: true),
+            .init(jobId: "held", childThreadId: "second", state: .humanTakeover, startedAt: instant(20), endedAt: instant(25)),
+            .init(jobId: "fork", childThreadId: "third", state: .running, startedAt: instant(30),
+                  lineage: .init(kind: .fork, sourceJobId: "v2"))
+        ]
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: jobs.map { .init(manifest: $0) })
+        let tracks = merged.tracks.filter { $0.source == .codex }
+        #expect(tracks.count == jobs.count)
+        for track in tracks {
+            #expect(track.isSyntheticManifestOnly)
+            #expect(track.segments.count == 1)
+            #expect(track.segments.first?.isSyntheticManifestOnly == true)
+            #expect(track.totalStepCount == 0)
+            #expect(track.totalTokens == 0)
+            #expect(track.estimatedCostUSD == 0)
+        }
+        #expect(merged.totalCostUSD == 0)
+        #expect(merged.totalTokens == 0)
+    }
+}
