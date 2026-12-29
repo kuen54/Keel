@@ -470,7 +470,7 @@ private struct PilaPlanSection {
     private func header() -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                PilaBrandGlyphView(source: source, size: 20)
+                PilaBrandGlyphView(source: source, size: 16)
                 PilaType.title.planText(source.displayName, loc, literal: true)
                     .foregroundStyle(theme.pila.ink).fixedSize()
                 PlanTierKey(tier: summary.planTier)
@@ -515,7 +515,7 @@ private struct PilaPlanSection {
 
     @ViewBuilder
     private var refresh: some View {
-        let icon = PilaDotGlyph(kind: .refresh, size: 18).frame(width: 24, height: 24).contentShape(Rectangle())
+        let icon = PilaDotGlyph(kind: .refresh, size: 13).frame(width: 24, height: 24).contentShape(Rectangle())
         if exporting { icon }
         else {
             Button { router.actions.onRetry() } label: { icon }
@@ -537,7 +537,7 @@ private struct PilaPlanSection {
 
     func gauge(diameter: CGFloat, highlighted: Bool, selected: Bool) -> some View {
         let name = HStack(spacing: 4) {
-            PilaBrandGlyphView(source: source, size: 14)
+            PilaBrandGlyphView(source: source, size: 12)
             (selected ? PilaType.emphasis : .value).planText(source.planShortName, loc)
                 .foregroundStyle(highlighted || selected ? theme.pila.ink : theme.pila.inkQuiet)
                 .accessibilityLabel(source.displayName)
@@ -585,14 +585,14 @@ private struct PilaPlanSection {
             VStack(spacing: 0) {
                 if summary.status == .staleExpired || summary.status == .noAccount {
                     let expired = summary.status == .staleExpired
-                    PilaDotGlyph(kind: .flag, size: 24).padding(.bottom, 8)
+                    PilaDotGlyph(kind: .flag, size: 16).padding(.bottom, 8)
                     PilaAlertKey(text: loc(expired ? "pilaPlanExpired" : "pilaPlanSignIn"))
                     reason(expired ? "pilaPlanStale" : "pilaPlanNoAccount")
                 } else if let failure {
-                    PilaDotGlyph(kind: failure.glyph, size: 24).padding(.bottom, 8)
+                    PilaDotGlyph(kind: failure.glyph, size: 16).padding(.bottom, 8)
                     compactNotice(failure, includeReason: true)
                 } else {
-                    PilaDotGlyph(kind: .signal, size: 24).padding(.bottom, 8)
+                    PilaDotGlyph(kind: .signal, size: 16).padding(.bottom, 8)
                     PilaType.value.planText(loc("pilaPlanUnobserved"), loc)
                         .foregroundStyle(theme.pila.ink).frame(height: 17)
                     PilaType.label.planText(loc("pilaPlanAwaiting"), loc)
@@ -632,7 +632,7 @@ private struct PilaPlanSection {
     private func failureRow(_ failure: PilaPlanFailure) -> some View {
         PilaPlanClock(interval: failure.retryAt == nil ? nil : 15) { now in
             HStack(spacing: 8) {
-                PilaDotGlyph(kind: failure.glyph, size: 16)
+                PilaDotGlyph(kind: failure.glyph, size: 13)
                 PilaAlertKey(text: failure.label(loc, at: now))
                 Spacer(minLength: 0)
                 if snapshot.isSingleSource { action }

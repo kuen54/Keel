@@ -227,28 +227,25 @@ struct PilaNotchEars: Equatable, Sendable {
 }
 
 enum PilaBrandStyle {
-    static func usesVector(_ source: AgentSource) -> Bool { source == .claudeCode }
+    static func usesVector(_ source: AgentSource) -> Bool { false }
 
-    // S1 uses 16pt in the top bar and PLAN detail, 14pt in compact rows.
+    // Explicit vector comparisons only. Production S1 marks all use the matrix.
     static func vectorSize(for matrixSize: Double) -> Double {
-        matrixSize == 18 || matrixSize == 20 ? 16 : 14
+        matrixSize
     }
 }
 
 /// The two S1 rendering paths share the same selection and activity marks.
 struct PilaBrandButtonState: Equatable, Sendable {
-    enum Ink: Sendable { case ink, inkQuiet, inkFaint }
+    enum Ink: Sendable { case ink, inkMuted, inkFaint }
     static let target = 24.0
     static let busyX = 21.0, busyY = 3.0, busyDiameter = 4.0
-    static let underlineY = 22.5, underlineWidth = 10.0, underlineHeight = 1.0
 
     let ink: Ink
-    let underlined: Bool
     let busy: Bool
 
     init(enabled: Bool, selected: Bool, highlighted: Bool, busy: Bool) {
-        underlined = enabled && selected
-        ink = !enabled ? .inkFaint : (selected || highlighted ? .ink : .inkQuiet)
+        ink = !enabled ? .inkFaint : (selected || highlighted ? .ink : .inkMuted)
         self.busy = busy
     }
 }

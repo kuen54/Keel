@@ -250,7 +250,76 @@ private struct PilaStreamField: View {
     @ObservedObject var channel: PilaLiveTPSChannel
 
     var body: some View {
-        PilaHalftonePath(snapshot: channel.snapshot, bleed: true, candidate: channel.snapshot.pilaStreamCandidate)
+        PilaLiveHalftoneMistView(layout: .build(snapshot: channel.snapshot),
+                                 candidate: channel.snapshot.pilaStreamCandidate)
+    }
+}
+
+private struct PilaLiveHalftoneMistView: View {
+    let layout: PilaLiveHalftoneMistLayout
+    let candidate: PilaOrbCandidate?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.pilaOrbGrants) private var grants
+
+    private struct Key: Hashable {
+        let digest: UInt64
+        let theme: AGYTheme.CacheKey
+        let showOrb: Bool
+    }
+
+    var body: some View {
+        let showOrb = candidate.map { grants.contains($0.id) } ?? false
+        let key = Key(digest: layout.geometryDigest, theme: theme.cacheKey, showOrb: showOrb)
+        GeometryReader { proxy in
+            // Match the 2× backing image exactly, including fractional duplex widths.
+            let size = CGSize(width: (proxy.size.width * 2).rounded() / 2,
+                              height: (proxy.size.height * 2).rounded() / 2)
+            CachedCGTelemetryArtwork(key: key, width: size.width, height: size.height) { context, size in
+                draw(in: context, size: size, showOrb: showOrb)
+            }
+            // Register even before the budget grants the lamp. Only this layer breathes.
+            if let candidate, let terminal = layout.frontierBeads.last {
+                PilaOrb(candidate: candidate, role: .focalLamp).position(point(terminal, in: size))
+            }
+        }
+        .clipped()
+        .environment(\.layoutDirection, .leftToRight)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func point(_ bead: PilaLiveMistBead, in size: CGSize) -> CGPoint {
+        CGPoint(x: 4 + bead.xNorm * (size.width - 16), y: size.height * (0.91 - 0.77 * bead.valueNorm))
+    }
+
+    private func draw(in context: CGContext, size: CGSize, showOrb: Bool) {
+        let colors = theme.pila
+        func ink(_ color: Color) -> CGColor {
+            color.cgColor ?? resolveCGColor(color, isDark: theme.isDark)
+        }
+        func dot(_ x: CGFloat, _ y: CGFloat, _ diameter: CGFloat, _ color: CGColor) {
+            context.setFillColor(color)
+            context.fillEllipse(in: pilaCircle(x, y, diameter))
+        }
+
+        let mint = ink(colors.orbMint)
+        for d in layout.sampleGrid(width: size.width, height: size.height, pitch: 5.2) {
+            dot(d.x, d.y, d.diameter, ink(colors.mistTone(density: d.density)))
+            if d.chromaticOpacity > 0 {
+                let frontier = ink(colors.mistFrontier(mix: d.rampMix))
+                dot(d.x, d.y, d.diameter, cgColorWithAlphaScale(frontier, d.chromaticOpacity))
+            }
+            if d.mintSpillOpacity > 0 {
+                dot(d.x, d.y, d.diameter, cgColorWithAlphaScale(mint, d.mintSpillOpacity))
+            }
+        }
+        for bead in layout.frontierBeads {
+            let center = point(bead, in: size)
+            dot(center.x, center.y, bead.isLatest ? 8 : 6.3, ink(colors.canvas))
+            if !bead.isLatest || !showOrb {
+                dot(center.x, center.y, bead.isLatest ? 5 : 4, ink(colors.mistFrontier(mix: bead.rampMix)))
+            }
+        }
     }
 }
 
@@ -328,7 +397,7 @@ private struct PilaRowMarker: View {
         ZStack {
             if let candidate { PilaOrb(candidate: candidate, role: .inline) }
             if !grants.contains(candidate?.id ?? "") {
-                if let source { PilaBrandGlyphView(source: source, size: 14) }
+                if let source { PilaBrandGlyphView(source: source, size: 12) }
                 else { Circle().fill(theme.pila.inkFaint).frame(width: 3, height: 3) }
             }
         }
@@ -619,7 +688,7 @@ private struct PilaCopyLink: View {
         }
         if action == .compact || outcome != nil {
             HStack(spacing: 4) {
-                PilaDotGlyph(kind: outcome == .copied ? .check : .copy)
+                PilaDotGlyph(kind: outcome == .copied ? .check : .copy, size: 13)
                 if action != .compact || outcome != nil { PilaType.value.text(text, language: loc.language).fixedSize() }
             }
             .frame(minWidth: 24, minHeight: 24)

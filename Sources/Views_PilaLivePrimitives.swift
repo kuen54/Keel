@@ -282,7 +282,7 @@ private struct PilaReplayButton: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        PilaDotGlyph(kind: kind, size: 18, tint: enabled ? theme.pila.ink : theme.pila.inkMuted)
+        PilaDotGlyph(kind: kind, size: 14, tint: enabled ? theme.pila.ink : theme.pila.inkMuted)
             .frame(width: 24, height: 24)
             .modifier(TelemetryStaticSafeActionModifier(isStaticRender: isStatic, cursorToken: nil, enabled: enabled,
                       helpText: label, a11yLabel: label, isSelected: false, onHoverChanged: nil, onActivate: action))

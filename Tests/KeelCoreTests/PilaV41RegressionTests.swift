@@ -4,9 +4,9 @@ import Testing
 
 @Suite("Pila v4.1 · brand, LIVE and PLAN")
 struct PilaV41RegressionTests {
-    @Test func claudeAloneUsesTheS1VectorSizes() {
-        #expect(AgentSource.allCases.filter(PilaBrandStyle.usesVector) == [.claudeCode])
-        #expect([18, 20, 14].map(PilaBrandStyle.vectorSize) == [16, 16, 14])
+    @Test func allS1BrandsUseMatricesByDefault() {
+        #expect(AgentSource.allCases.filter(PilaBrandStyle.usesVector).isEmpty)
+        #expect([12, 15, 16].map(PilaBrandStyle.vectorSize) == [12, 15, 16])
     }
 
     @Test func attentionIsOnePrefixAndPagesFollowVisibleKeyboardOrder() throws {

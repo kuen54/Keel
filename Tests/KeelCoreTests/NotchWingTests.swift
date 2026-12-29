@@ -126,17 +126,15 @@ extension LiveTelemetryTests {
         for center in [Mark.busyX, Mark.busyY] {
             #expect(center - radius > 0 && center + radius < Mark.target)
         }
-        #expect(Mark.underlineWidth == 10)
-        #expect(Mark.underlineY - Mark.underlineHeight / 2 == 22)
-        #expect(Mark.underlineY + Mark.underlineHeight / 2 == 23)
         for busy in [true, false] {
             for highlighted in [true, false] {
                 let selected = Mark(enabled: true, selected: true, highlighted: highlighted, busy: busy)
                 let available = Mark(enabled: true, selected: false, highlighted: highlighted, busy: busy)
                 let disabled = Mark(enabled: false, selected: false, highlighted: highlighted, busy: busy)
-                #expect(selected.underlined && selected.ink == .ink)
-                #expect(!available.underlined && available.ink == (highlighted ? .ink : .inkQuiet))
-                #expect(!disabled.underlined && disabled.ink == .inkFaint)
+                #expect(selected.ink == .ink)
+                #expect(available.ink == (highlighted ? .ink : .inkMuted))
+                #expect(disabled.ink == .inkFaint)
+                #expect(Mark(enabled: false, selected: true, highlighted: highlighted, busy: busy) == disabled)
                 #expect([selected, available, disabled].allSatisfy { $0.busy == busy })
             }
         }

@@ -45,6 +45,19 @@ extension PilaRenderHarness {
             live.sessionStore.liveTPS = .init(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [0, 0],
                                                isWorking: false)
             capture("session-idle", live)
+            live.sessionStore.liveTPS = .init(currentTPS: 56, peakTPS: 72, perSessionTPS: [:], sparkline: [72, 56],
+                                               isWorking: true, shouldShowInNotch: true, isStale: true)
+            capture("session-stale", live)
+            let channel = PilaLiveTPSChannel()
+            var idleUpdates = 0
+            let observer = channel.objectWillChange.sink { idleUpdates += 1 }
+            for _ in 0..<20 {
+                channel.update(live.sessionStore.liveTPS)
+                channel.update(.idle)
+            }
+            observer.cancel()
+            precondition(idleUpdates == 0 && channel.snapshot == .idle)
+            print("LIVE stale / idle: 40 samples, 0 channel updates")
             let pinned = relayFixture(count: 1, pinned: true)
             validateLive(name: "session-done-pinned", suffix: "session-done-pinned", store: pinned, detail: nil)
             let compact = fixture(.session)

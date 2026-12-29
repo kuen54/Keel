@@ -240,7 +240,7 @@ extension PilaFoundationTests {
     }
 }
 
-@Suite("Pila v4 · monochrome LIVE and replay")
+@Suite("Pila v4 · LIVE and replay")
 struct PilaV4LiveTests {
     private func snapshot(_ samples: [Double], current: Double = 95, working: Bool = true,
                           thinking: Bool = false) -> LiveTPSSnapshot {
@@ -282,6 +282,9 @@ struct PilaV4LiveTests {
     @Test func quietGuard() {
         let rates = [50.0, 100, 60]
         let flat = field(.idle)
+        let idleMist = PilaLiveHalftoneMistLayout.build(snapshot: .idle)
+        let neutral = idleMist.sampleGrid(width: 190, height: 136)
+        #expect(!neutral.isEmpty && neutral.allSatisfy { $0.chromaticOpacity == 0 && $0.mintSpillOpacity == 0 })
         let stale = LiveTPSSnapshot(currentTPS: 60, peakTPS: 100, perSessionTPS: [:], sparkline: rates,
                                     isWorking: true, shouldShowInNotch: true, isStale: true)
         for input in [snapshot(rates, working: false), snapshot(rates, thinking: true), stale,
@@ -289,6 +292,10 @@ struct PilaV4LiveTests {
                       snapshot([]), snapshot([0, 0]), snapshot([.nan, -4, .infinity])] {
             let path = field(input)
             #expect(input.pilaStreamCandidate == nil)
+            let mist = PilaLiveHalftoneMistLayout.build(snapshot: input)
+            #expect(mist.isFlat && mist.frontierBeads.isEmpty)
+            #expect(mist.geometryDigest == idleMist.geometryDigest)
+            #expect(mist.sampleGrid(width: 190, height: 136) == neutral)
             #expect(!path.isActive && path.nodes.isEmpty)
             #expect(path.geometryDigest == flat.geometryDigest)
             #expect(path.sampleCount == min(20, input.pilaPresentation.sparkline.count))
@@ -320,7 +327,7 @@ struct PilaV4LiveTests {
     @Test func stableStreamAndMostSpecificAlert() throws {
         let stream = try #require(snapshot([1]).pilaStreamCandidate)
         #expect(stream == snapshot([56, 3, 99], current: 99).pilaStreamCandidate)
-        #expect(stream.priority == .p2 && stream.semantic == .blue)
+        #expect(stream.priority == .p2 && stream.semantic == .mint)
         #expect(stream.role == .focalLamp && stream.faceId == "live.deck.field" && stream.cardId == "live.deck")
         #expect(snapshot([42.6], current: 42.6).pilaFlowValue == "42.6 T/S")
         #expect(snapshot([0.09], current: 0.09).pilaFlowValue == "<0.1 T/S")
@@ -328,7 +335,13 @@ struct PilaV4LiveTests {
         #expect(thinking.pilaFlowValue == "—" && thinking.pilaDeckLamp.semantic == .blue)
         let idle = snapshot([2], working: false)
         #expect(idle.pilaFlowValue == "0 T/S" && idle.pilaDeckLamp.semantic == .mint)
-        let old = snapshot([45] + Array(repeating: 0, count: 8))
+        let oldestVisible = snapshot([45] + Array(repeating: 0, count: 19))
+        let mist = PilaLiveHalftoneMistLayout.build(snapshot: oldestVisible)
+        #expect(mist.isActive && oldestVisible.pilaStreamCandidate == stream)
+        #expect(mist.frontierBeads.map(\.sampleIndex) == [16, 17, 18, 19])
+        #expect(mist.frontierBeads.first?.rampMix == 0 && mist.frontierBeads.last?.rampMix == 1)
+        let old = snapshot([45] + Array(repeating: 0, count: 20))
+        #expect(PilaLiveHalftoneMistLayout.build(snapshot: old).isFlat)
         #expect(!field(old).isActive && old.pilaStreamCandidate == nil)
         #expect(LiveTPSSnapshot.idle.pilaFlowValue == "—")
         for input in [thinking, idle, .idle, old] {

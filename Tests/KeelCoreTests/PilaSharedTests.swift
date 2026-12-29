@@ -57,11 +57,28 @@ struct PilaPrimitivesTests {
             let n = brand ? 11 : 9
             #expect(PilaDotGlyphCatalog.gridSize(for: kind) == n)
             #expect(grid.count == n && grid.allSatisfy { $0.count == n })
-            #expect(grid.joined().filter { $0 }.count >= (brand ? 31 : 21), "\(kind)")
+            let dots = grid.joined().filter { $0 }.count
+            #expect(dots >= (brand ? 31 : 21), "\(kind)")
             let rows = PilaDotGlyphCatalog.rows(for: kind)
             #expect(rows.allSatisfy { $0 < 1 << n })
             for (mask, row) in zip(rows, grid) {
                 #expect(row.reduce(UInt16(0)) { ($0 << 1) | ($1 ? 1 : 0) } == mask)
+            }
+            if kind == .brandClaude {
+                // Starburst spokes may be one dot wide. Count separate rays on
+                // the perimeter of the inner 7×7 square, including its diagonals.
+                #expect((34...48).contains(dots))
+                #expect(grid != PilaDotGlyphCatalog.grid(for: .sparkle))
+                #expect(grid[5][5] && grid[4...6].flatMap { $0[4...6] }.filter { $0 }.count == 1)
+                #expect(grid[3...7].flatMap { $0[3...7] }.filter { $0 }.count <= 13)
+                for i in [2, 8] {
+                    let horizontal = Array(grid[i][2...8])
+                    let vertical = grid[2...8].map { $0[i] }
+                    for edge in [horizontal, vertical] {
+                        #expect(edge == [true, false, true, false, true, false, true])
+                    }
+                }
+                continue
             }
             // Any three consecutive isolated pixels form a thin main stroke.
             // Diagonals and tapered tips have fewer than three in a row.
@@ -77,9 +94,6 @@ struct PilaPrimitivesTests {
                         #expect(run < 3, "\(kind) vertical=\(vertical) \(i),\(j)")
                     }
                 }
-            }
-            if kind == .brandClaude {
-                #expect(grid[4...6].allSatisfy { $0[4...6].allSatisfy { $0 } })
             }
         }
         for ch in "0123456789%ABCDEFGHIJKLMNOPQRSTUVWXYZ-.:/+" {

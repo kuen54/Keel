@@ -51,6 +51,28 @@ struct PilaSurfaceTokens: Equatable {
     static let matte = Self(isDark: true, isNotch: false)
     static let notch = Self(isDark: true, isNotch: true)
 
+    func mistTone(density: Double) -> Color {
+        if isIncreasedContrast {
+            // The densest light dot differs from cool paper by at most 108 levels.
+            return mistRamp(isDark ? 0x474D58 : 0xA8AEB6, isDark ? 0x8A919C : 0x7D848D, density)
+        }
+        return mistRamp(isDark ? 0x2B303A : 0xCFD4DA, isDark ? 0x687080 : 0x9DA4AE, density)
+    }
+
+    func mistFrontier(mix: Double) -> Color {
+        mistRamp(isDark ? 0x8A8EF5 : 0x4549A3, isDark ? 0x5E92FF : 0x285CE4, mix)
+    }
+
+    private func mistRamp(_ start: UInt32, _ end: UInt32, _ fraction: Double) -> Color {
+        let t = min(1, max(0, fraction))
+        func channel(_ shift: Int) -> Double {
+            let a = Double((start >> shift) & 255)
+            let b = Double((end >> shift) & 255)
+            return (a + (b - a) * t) / 255
+        }
+        return Color(.sRGB, red: channel(16), green: channel(8), blue: channel(0))
+    }
+
     init(isDark: Bool, isNotch: Bool, isIncreasedContrast: Bool = false) {
         let dark = isDark || isNotch
         self.isDark = dark

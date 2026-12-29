@@ -148,7 +148,7 @@ struct PilaMarkedGlyph: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        PilaDotGlyph(kind: kind, size: 16)
+        PilaDotGlyph(kind: kind, size: 14)
             .frame(width: 24, height: 24)
             .overlay {
                 if busy {
@@ -170,21 +170,16 @@ struct PilaSourceMark: View {
     private var tint: Color {
         switch state.ink {
         case .ink: theme.pila.ink
-        case .inkQuiet: theme.pila.inkQuiet
+        case .inkMuted: theme.pila.inkMuted
         case .inkFaint: theme.pila.inkFaint
         }
     }
 
     var body: some View {
-        PilaBrandGlyphView(source: source, size: 18,
+        PilaBrandGlyphView(source: source, size: 15,
                            tint: tint, useMonochromeFallback: useMonochromeFallback)
             .frame(width: Metrics.target, height: Metrics.target)
             .overlay {
-                if state.underlined {
-                    Rectangle().fill(theme.pila.ink)
-                        .frame(width: Metrics.underlineWidth, height: Metrics.underlineHeight)
-                        .position(x: Metrics.target / 2, y: Metrics.underlineY)
-                }
                 if state.busy {
                     Circle().fill(theme.pila.ink)
                         .frame(width: Metrics.busyDiameter, height: Metrics.busyDiameter)
@@ -315,7 +310,7 @@ struct PilaShellHeader: View {
 
     static func tierWidth(_ badge: String, language: AppLanguage) -> CGFloat {
         let text = PilaType.uppercase(badge, language: language)
-        return 14 + 4 + 8 + PilaType.micro.measuredWidth(text, language: language)
+        return 12 + 4 + 8 + PilaType.micro.measuredWidth(text, language: language)
     }
 
     private var contextWidth: CGFloat {
@@ -391,7 +386,7 @@ struct PilaShellHeader: View {
             if let tier = planTier {
                 let description = "\(tier.source.displayName) \(tier.full)"
                 HStack(spacing: 4) {
-                    PilaBrandGlyphView(source: tier.source, size: 14)
+                    PilaBrandGlyphView(source: tier.source, size: 12)
                     // Keep unknown provider names clear of the centered wordmark too.
                     PilaBadgeKey(text: tier.badge, textLimit: ears == nil ? 142 : 222)
                 }
@@ -553,11 +548,11 @@ struct PilaShellFooter: View {
                 if isStatic {
                     PilaType.value.text(loc.language.pilaCode, language: loc.language)
                         .foregroundStyle(theme.pila.ink).frame(width: 24, height: 24)
-                    PilaDotGlyph(kind: .menu, size: 18).frame(width: 24, height: 24)
+                    PilaDotGlyph(kind: .menu, size: 13).frame(width: 24, height: 24)
                 } else {
                     LanguageSwitcher(store: store)
                     OptionsMenu(store: store, loc: loc, onClose: onClose)
-                        .overlay { PilaDotGlyph(kind: .menu, size: 18).allowsHitTesting(false) }
+                        .overlay { PilaDotGlyph(kind: .menu, size: 13).allowsHitTesting(false) }
                 }
                 icon(.refresh, help: loc(store.dataSources.hasMultipleSources ? "refreshAllSources" : "refresh") + " (⌘R)") {
                     store.refresh(force: true)
@@ -570,7 +565,7 @@ struct PilaShellFooter: View {
 
     private func icon(_ kind: PilaDotGlyphKind, help: String, action: @escaping () -> Void) -> some View {
         PilaChromeButton(help: help, action: action) { _ in
-            PilaDotGlyph(kind: kind, size: 18).frame(width: 24, height: 24)
+            PilaDotGlyph(kind: kind, size: 13).frame(width: 24, height: 24)
         }
     }
 }
@@ -589,7 +584,7 @@ struct PilaUpdateBanner: View {
                 Spacer(minLength: 0)
                 PilaLink(title: loc("updateBannerView")) { service.openReleasePage() }
                 PilaChromeButton(help: loc("updateBannerSkip"), action: service.dismissAvailableUpdate) { _ in
-                    PilaDotGlyph(kind: .close, size: 18).frame(width: 24, height: 24)
+                    PilaDotGlyph(kind: .close, size: 13).frame(width: 24, height: 24)
                 }
             case .checking: note(loc("updateChecking"))
             case .upToDate(let v): note(String(format: loc("updateUpToDateFmt"), v.displayTag))

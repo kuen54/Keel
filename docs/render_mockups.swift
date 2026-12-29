@@ -1729,7 +1729,7 @@ private struct PilaPixels {
 
     /// Horizontal center-to-center span of the four-connected component.
     /// S > 0.12 is exact in integer arithmetic, including near-neutral halftone.
-    func visibleDiameter(center: CGPoint) -> Double {
+    func visibleDiameter(center: CGPoint, mintOnly: Bool = false) -> Double {
         let cx = Int(center.x), cy = Int(center.y)
         guard (0..<width).contains(cx), (0..<height).contains(cy) else { return 0 }
         var stack = [cy * width + cx]
@@ -1741,6 +1741,9 @@ private struct PilaPixels {
             let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
             let high = max(r, g, b)
             guard (high - min(r, g, b)) * 100 > high * 12 else { continue }
+            // The active LIVE lamp touches blue beads. Follow only its green-dominant
+            // component, retaining the same saturation cutoff and full diameter range.
+            if mintOnly && (g <= r || g <= b) { continue }
             let x = index % width, y = index / width
             left = min(left, x)
             right = max(right, x)
@@ -1752,7 +1755,7 @@ private struct PilaPixels {
         return Double(right - left)
     }
 
-    func coloredPixels(outside glows: [CGRect], accents: [CGRect]) -> Int {
+    func coloredPixels(outside glows: [CGRect], allowedInk: [CGRect]) -> Int {
         var count = 0
         for index in 0..<(width * height) {
             let i = index * 4
@@ -1762,7 +1765,7 @@ private struct PilaPixels {
             guard high > 102, (high - min(r, g, b)) * 4 > high else { continue }
             let x = Double(index % width) + 0.5, y = Double(index / width) + 0.5
             if !glows.contains(where: { hypot(x - $0.midX, y - $0.midY) <= $0.width / 2 }),
-               !accents.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
+               !allowedInk.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
                 count += 1
             }
         }
@@ -1860,6 +1863,7 @@ private struct PilaMeasurement: Codable {
         }
         let circles = meta.orbs.map { $0.outerFrame.applying(toPixels) }
         let accents = meta.accents.map { $0.rect.applying(toPixels) }
+        var allowedInk = accents.map { $0.insetBy(dx: -scale, dy: -scale) }
         for rect in accents where !bounds.contains(rect) || rect.isEmpty {
             failures.append("Invalid accent rect \(rect)")
         }
@@ -1869,7 +1873,21 @@ private struct PilaMeasurement: Codable {
                 continue
             }
             let center = CGPoint(x: circle.midX, y: circle.midY)
-            let diameter = pixels.visibleDiameter(center: center) / scale
+            let stream = orb.id == "live-stream-frontier"
+            if stream {
+                guard orb.faceId == "live.deck.field", orb.role == .focalLamp, orb.semantic == "mint",
+                      let field = meta.faces.first(where: { $0.id == orb.faceId && $0.kind == .field }),
+                      field.frame.height == 136, field.frame.width == 190,
+                      field.frame.applying(toPixels).contains(center),
+                      abs(field.frame.maxX - orb.outerFrame.midX - 12) <= 0.5 else {
+                    failures.append("Invalid LIVE terminal lamp or field geometry")
+                    continue
+                }
+                // Only the active field admits colored mist. Its actual pixels still
+                // participate in the normal field whitespace measurement below.
+                allowedInk.append(field.frame.applying(toPixels))
+            }
+            let diameter = pixels.visibleDiameter(center: center, mintOnly: stream) / scale
             orbDiameters[orb.id] = diameter
             if strict {
                 if !orb.role.visibleDiameterRange.contains(diameter) {
@@ -1882,9 +1900,9 @@ private struct PilaMeasurement: Codable {
             }
         }
         let glows = circles.map { $0.insetBy(dx: -2 * scale, dy: -2 * scale) }
-        coloredPixels = pixels.coloredPixels(outside: glows, accents: accents.map { $0.insetBy(dx: -scale, dy: -scale) })
+        coloredPixels = pixels.coloredPixels(outside: glows, allowedInk: allowedInk)
         coloredRatio = Double(coloredPixels) / Double(image.width * image.height)
-        if coloredRatio > 0.0002 { failures.append("Colored pixels outside orbs and accents exceed 0.02%") }
+        if coloredRatio > 0.0002 { failures.append("Colored pixels outside permitted regions exceed 0.02%") }
         if meta.faces.isEmpty { failures.append("Missing face registrations") }
         for (i, face) in meta.faces.enumerated() {
             let id = "\(i + 1)-\(face.id)-\(face.kind.rawValue)"
@@ -1941,6 +1959,10 @@ private struct PilaAuditReport: Codable {
         for surface in ["light", "dark", "notch"] {
             for increased in [false, true] {
                 let p = PilaSurfaceTokens(isDark: surface != "light", isNotch: surface == "notch", isIncreasedContrast: increased)
+                let levels = [p.ink, p.inkMuted, p.inkFaint].map { abs(luminance($0) - luminance(p.canvas)) }
+                if !(levels[0] > levels[1] && levels[1] > levels[2]) {
+                    failures.append("Source mark brightness order: \(surface), increased=\(increased)")
+                }
                 for (paper, bg) in [("warm", p.paperWarm), ("cool", p.paperCool), ("canvas", p.canvas)] {
                     let wash = NSColor(p.hoverWash).usingColorSpace(.sRGB)!
                     let base = NSColor(bg).usingColorSpace(.sRGB)!
@@ -2304,9 +2326,13 @@ private extension PilaAuditCLI {
             // Independent, reproducible permutations. The PNGs contain no labels.
             let order: [AgentSource] = scale == 1 ? [.codex, .claudeCode, .antigravity]
                                                    : [.claudeCode, .antigravity, .codex]
-            let sheet = HStack(spacing: 40) {
-                ForEach(order, id: \.self) { source in
-                    PilaBrandGlyphView(source: source, size: 18).frame(width: 24, height: 24)
+            let sheet = VStack(spacing: 12) {
+                ForEach([12, 15, 16, 14, 18, 20], id: \.self) { size in
+                    HStack(spacing: 40) {
+                        ForEach(order, id: \.self) { source in
+                            PilaBrandGlyphView(source: source, size: CGFloat(size)).frame(width: 24, height: 24)
+                        }
+                    }
                 }
             }
             .padding(32)
@@ -2324,10 +2350,11 @@ private extension PilaAuditCLI {
         let orbs: PilaOrbRegistry.Value
         let image: CGImage
 
-        init(_ view: some View, loc: Localizer, notch: Bool = false) throws {
+        init(_ view: some View, loc: Localizer, notch: Bool = false, dark: Bool = false, increased: Bool = false) throws {
             var frames = PilaTabOriginRegistry.defaultValue
             var orbs = PilaOrbRegistry.defaultValue
-            let theme = AGYTheme(visualMode: .pila, colorScheme: notch ? .dark : .light, isNotch: notch)
+            let theme = AGYTheme(visualMode: .pila, colorScheme: dark || notch ? .dark : .light,
+                                 isNotch: notch, isIncreasedContrast: increased)
             let capture = view.background(theme.pila.canvas)
                 .environment(\.localizer, loc)
                 .environment(\.agyTheme, theme)
@@ -2513,8 +2540,8 @@ private extension PilaAuditCLI {
             }
             let pixels = try PilaPixels(image)
             let rects = meta.accents.map { $0.rect.applying(.init(scaleX: 2, y: 2)).insetBy(dx: -2, dy: -2) }
-            guard pixels.coloredPixels(outside: [], accents: rects) == 0,
-                  (pixels.coloredPixels(outside: [], accents: []) > 0) == (height > 0) else {
+            guard pixels.coloredPixels(outside: [], allowedInk: rects) == 0,
+                  (pixels.coloredPixels(outside: [], allowedInk: []) > 0) == (height > 0) else {
                 throw PilaAuditError("Invalid barcode accent ink at slot \(index)")
             }
         }
@@ -2640,17 +2667,21 @@ private extension PilaAuditCLI {
                 ForEach(0..<rows, id: \.self) { row in
                     HStack(spacing: 0) {
                         ForEach(ui.dropFirst(row * columns).prefix(columns), id: \.self) { kind in
-                            PilaDotGlyph(kind: kind, size: 18)
+                            PilaDotGlyph(kind: kind, size: 13)
                                 .frame(width: 352 / CGFloat(columns), height: 24)
                         }
                     }
                 }
-                HStack(spacing: 32) {
-                    PilaDotGlyph(kind: .keel, size: 18)
-                    ForEach(AgentSource.allCases, id: \.self) { source in
-                        PilaBrandGlyphView(source: source, size: 18)
-                    }
-                }.frame(height: 24)
+                ForEach([12, 15, 16], id: \.self) { size in
+                    HStack(spacing: 24) {
+                        PilaDotGlyph(kind: .menu, size: CGFloat(size))
+                        PilaDotGlyph(kind: .refresh, size: CGFloat(size))
+                        PilaDotGlyph(kind: .keel, size: 14)
+                        ForEach(AgentSource.allCases, id: \.self) { source in
+                            PilaBrandGlyphView(source: source, size: CGFloat(size))
+                        }
+                    }.frame(height: 24)
+                }
             }
         }
         .frame(width: 396)
@@ -2954,38 +2985,42 @@ private extension PilaRenderHarness {
     }
 
     func verifySourceMarks() throws {
+        for increased in [false, true] {
+            try verifySourceMarks(increased: increased)
+        }
+    }
+
+    private func verifySourceMarks(increased: Bool) throws {
         let loc = Localizer(language: .en)
+        let p = PilaSurfaceTokens(isDark: dark, isNotch: notch, isIncreasedContrast: increased)
+        func capture(_ view: some View) throws -> PilaPixels {
+            try PilaPixels(PilaAuditCLI.ChromeCapture(view, loc: loc, notch: notch, dark: dark, increased: increased).image)
+        }
+        let canvas = try capture(Color.clear.frame(width: 24, height: 24))
         for source in AgentSource.allCases {
             precondition(PilaDotGlyphCatalog.gridSize(for: source.pilaShellGlyph) == 11)
             for override: Bool? in [false, true, nil] {
-                let fallback = override ?? (source == .claudeCode)
                 for (enabled, selected, highlighted) in [(true, true, false), (true, false, false),
                                                          (true, false, true), (false, false, false)] {
+                    let tint = !enabled ? p.inkFaint : (selected || highlighted ? p.ink : p.inkMuted)
                     for busy in [true, false] {
                         let state = PilaBrandButtonState(enabled: enabled, selected: selected, highlighted: highlighted, busy: busy)
-                        let mark = PilaSourceMark(source: source, state: state, useMonochromeFallback: override)
-                        let pixels = try PilaPixels(PilaAuditCLI.ChromeCapture(mark, loc: loc).image)
+                        let pixels = try capture(PilaSourceMark(source: source, state: state, useMonochromeFallback: override))
                         guard pixels.width == 48, pixels.height == 48 else { throw PilaAuditError("Brand hit target") }
-                        // Verify the same ink tier for the matrix and vector paths against
-                        // the production tokens whose canvas contrast is audited in palettes().
-                        let p = PilaSurfaceTokens.paper
-                        let tint = !enabled ? p.inkFaint : (selected || highlighted ? p.ink : p.inkQuiet)
-                        let reference = PilaBrandGlyphView(source: source, size: 18,
-                                                           tint: tint, useMonochromeFallback: fallback)
+                        let bottom = (43 * 48 * 4)..<(48 * 48 * 4)
+                        guard pixels.rgba[bottom] == canvas.rgba[bottom] else {
+                            throw PilaAuditError("Unexpected brand underline \(source) in rows 43...47")
+                        }
+                        // Compare every pixel against an independently sized and tinted glyph,
+                        // including the entire busy disc and its antialiased perimeter.
+                        let reference = PilaBrandGlyphView(source: source, size: 15, tint: tint,
+                                                           useMonochromeFallback: override ?? false)
                             .frame(width: 24, height: 24)
-                        let sample = try PilaPixels(PilaAuditCLI.ChromeCapture(reference, loc: loc).image)
-                        let rows = (11 * 48 * 4)..<(42 * 48 * 4)
-                        guard pixels.rgba[rows] == sample.rgba[rows] else {
-                            throw PilaAuditError("Brand tint mismatch: \(source), \(state)")
-                        }
-                        func dark(_ x: Int, _ y: Int) -> Bool { pixels.rgba[(y * pixels.width + x) * 4] < 150 }
-                        for y in 43...47 {
-                            for x in 0..<48 where dark(x, y) != (selected && (14..<34).contains(x) && (44..<46).contains(y)) {
-                                throw PilaAuditError("Brand underline \(source) at \(x),\(y)")
+                            .overlay {
+                                if busy { Circle().fill(p.ink).frame(width: 4, height: 4).position(x: 21, y: 3) }
                             }
-                        }
-                        guard dark(42, 6) == busy, !dark(46, 6), !dark(42, 1) else {
-                            throw PilaAuditError("Brand busy dot \(source), fallback \(fallback)")
+                        guard pixels.rgba == (try capture(reference)).rgba else {
+                            throw PilaAuditError("Brand tint or busy dot mismatch: \(source), \(state)")
                         }
                     }
                 }

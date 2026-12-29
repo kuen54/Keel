@@ -402,7 +402,7 @@ private struct PilaSessionDetailRow: View {
         let summary = "\(session.source.displayName) · \(session.title) · \(formatNumber(session.totalTokens)) TOK"
         HStack(spacing: 5) {
             PilaUsageLabel(String(format: "%02d", index + 1)).frame(width: 17, alignment: .leading)
-            PilaBrandGlyphView(source: session.source, size: 14)
+            PilaBrandGlyphView(source: session.source, size: 12)
             PilaBadgeKey(text: session.topology.badgeCode)
             PilaType.value.text(session.title, language: loc.language)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)

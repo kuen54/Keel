@@ -597,8 +597,8 @@ extension LiveTPSSnapshot {
     var pilaStreamCandidate: PilaOrbCandidate? {
         let live = pilaPresentation
         guard live.isWorking, !live.isPrefillThinking, live.currentTPS.isFinite, live.currentTPS > 0,
-              live.sparkline.suffix(8).contains(where: { $0.isFinite && $0 > 0 }) else { return nil }
-        return .init(id: "live-stream-frontier", role: .focalLamp, priority: .p2, semantic: .blue,
+              live.sparkline.suffix(20).contains(where: { $0.isFinite && $0 > 0 }) else { return nil }
+        return .init(id: "live-stream-frontier", role: .focalLamp, priority: .p2, semantic: .mint,
                      faceId: "live.deck.field", cardId: "live.deck")
     }
 

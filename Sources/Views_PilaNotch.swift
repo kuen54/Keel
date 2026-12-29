@@ -113,7 +113,7 @@ struct PilaCompactNotch: View {
         let content = HStack(spacing: 4) {
             PilaOrb(candidate: orb, role: .micro)
             if !p.isDone || p.triggerSource != .antigravity || store.dataSources.hasMultipleSources {
-                PilaBrandGlyphView(source: p.triggerSource, size: 14)
+                PilaBrandGlyphView(source: p.triggerSource, size: 12)
             }
             PilaType.emphasis.text(PilaType.uppercase(label, language: loc.language), language: loc.language)
             PilaArrowGlyph("↗")

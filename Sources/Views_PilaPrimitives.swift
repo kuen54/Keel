@@ -892,7 +892,7 @@ private func pilaRGBA(_ color: CGColor) -> [Int] {
 
 struct PilaBrandGlyphView: View {
     let source: AgentSource
-    var size: CGFloat = 18
+    var size: CGFloat = 15
     var tint: Color? = nil
     var useMonochromeFallback: Bool? = nil
     @Environment(\.agyTheme) private var theme
@@ -929,8 +929,9 @@ struct PilaDotGlyph: View {
             let base = resolveCGColor(theme.pila.inkWhisper, isDark: theme.isDark)
             for (row, line) in PilaDotGlyphCatalog.grid(for: kind).enumerated() {
                 for (col, active) in line.enumerated() {
-                    let x = ((CGFloat(col) + 0.5) * pitch * 2).rounded() / 2
-                    let y = ((CGFloat(row) + 0.5) * pitch * 2).rounded() / 2
+                    // At 12pt, snapping 11 columns independently alternates 1pt and 1.5pt gaps.
+                    let x = (CGFloat(col) + 0.5) * pitch
+                    let y = (CGFloat(row) + 0.5) * pitch
                     context.setFillColor(active ? ink : base)
                     context.fillEllipse(in: pilaCircle(x, y, pitch * (active ? 0.78 : 0.24)))
                 }
@@ -1469,7 +1470,7 @@ struct PilaStateCard: View {
     var body: some View {
         PilaCard(tone: .cool, faceId: faceId) {
             HStack(alignment: .top, spacing: 12) {
-                PilaDotGlyph(kind: state.glyph, size: 24)
+                PilaDotGlyph(kind: state.glyph, size: 18)
                 VStack(alignment: .leading, spacing: 6) {
                     if case .unobserved = state {
                         PilaType.value.text(loc("pilaAwaitingTurn"), language: loc.language)
