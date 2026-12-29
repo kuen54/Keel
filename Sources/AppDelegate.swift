@@ -629,12 +629,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let liveSnap = store.sessionStore.liveSnapshot
-        let waiting = liveSnap.topLevelSessions.filter(\.needsAttention)
+        let waiting = WaitingMenuEntry.entries(
+            from: liveSnap.resolution, titlesByKey: liveSnap.titlesByKey,
+            labels: liveSnap.labels, sourceAuthEpoch: liveSnap.sourceAuthEpoch
+        )
         if !waiting.isEmpty {
-            for s in waiting {
-                let title = liveSnap.titlesByKey[s.sessionKey] ?? liveSnap.labels[s.cwd] ?? SessionLogic.basename(s.cwd)
-                addItem("▲ \(String(format: loc("jumpWaitingPrefix"), title))") { [weak self] in
-                    self?.store.sessionStore.jump(sessionKey: s.sessionKey)
+            for entry in waiting {
+                addItem("▲ \(String(format: loc("jumpWaitingPrefix"), entry.title))") { [weak self] in
+                    if let fingerprint = entry.orphanFingerprint {
+                        self?.store.sessionStore.focusInteractiveChild(for: fingerprint, intent: .primaryRootJump)
+                    } else {
+                        self?.store.sessionStore.jump(sessionKey: entry.sessionKey)
+                    }
                 }
             }
             menu.addItem(.separator())

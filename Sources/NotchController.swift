@@ -608,6 +608,9 @@ final class NotchController: NSObject {
         case .jumpOwner(let ownerKey):
             store.sessionStore.jump(sessionKey: ownerKey)
             applyWingEvent(.dismissedExactPresentation(presentation))
+        case .jumpOrphan(let fingerprint):
+            store.sessionStore.focusInteractiveChild(for: fingerprint, intent: .primaryRootJump)
+            applyWingEvent(.dismissedExactPresentation(presentation))
         case .revealDelegation(let ownerKey, let delegationKey):
             // P0-08: Dismiss ONLY if this exact presentation is still active; only switch/reveal if ownership & round still match!
             applyWingEvent(.dismissedExactPresentation(presentation))

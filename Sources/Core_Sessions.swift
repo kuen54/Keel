@@ -3499,6 +3499,11 @@ public enum SessionLogic {
         sessionId.hasPrefix(syntheticSessionIdPrefix)
     }
 
+    /// A thread key alone never authorizes focus on the current orphan execution.
+    public static func canFocusWithoutFingerprint(_ key: SessionKey, in resolution: DelegationResolution) -> Bool {
+        resolution.orphanBySessionKey[key] == nil
+    }
+
     /// Pure interactive focus/jump eligibility (R2 P1-1 / R3 P0-2):
     /// Judges by source, object kind, delegation resolution & real TTY/GUI target — rejecting
     /// synthetic manifest placeholders (even when reusing `childThreadId`!) while keeping

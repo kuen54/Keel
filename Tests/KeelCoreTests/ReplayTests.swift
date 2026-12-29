@@ -2060,6 +2060,45 @@ extension ReplayTests {
         #expect(merged.beams.contains { $0.kind == .spawn && $0.fromTrackId == middle.id && $0.toTrackId == leaf.id })
     }
 
+    @Test("A synthetic direct job cannot restore a clipped nested chain in either arrival order")
+    func clippedNestedDirectJob() throws {
+        let owner = DelegationManifestRecord(jobId: "owner", childThreadId: "A",
+            startedAt: instant(100), endedAt: instant(120), hasV2HarnessContract: true)
+        let direct = DelegationManifestRecord(jobId: "direct", childThreadId: "C",
+            startedAt: instant(200), endedAt: instant(220), hasV2HarnessContract: true)
+        let middle = ReplayChildInput(conversationId: "cdx:B", name: "B", roleLabel: "Worker",
+            kind: .subagent, parentId: "cdx:A", depth: 2, steps: rollout([150]), source: .codex)
+        let leaf = ReplayChildInput(conversationId: "cdx:C", name: "C", roleLabel: "Worker",
+            kind: .subagent, parentId: "cdx:B", depth: 3, steps: rollout([151]), source: .codex)
+        let a = ReplayDelegatedTrackInput(manifest: owner, childRawSteps: rollout([110]), descendants: [middle, leaf])
+        let c = ReplayDelegatedTrackInput(manifest: direct)
+        for inputs in [[a, c], [c, a]] {
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: inputs)
+            #expect(!merged.tracks.contains { $0.id == "cdx:B" })
+            let tracks = merged.tracks.filter { $0.id == "cdx:C" }
+            #expect(tracks.count == 1)
+            let track = try #require(tracks.first)
+            #expect(track.parentTrackId == "root" && track.isSyntheticManifestOnly && track.totalStepCount == 0)
+            let spawns = merged.beams.filter { $0.kind == .spawn }
+            #expect(spawns.count == 2)
+            #expect(spawns.allSatisfy { $0.fromTrackId == "root" })
+            #expect(spawns.contains { $0.toTrackId == "cdx:A" && $0.delegationJobId == "owner" })
+            #expect(spawns.contains { $0.toTrackId == "cdx:C" && $0.delegationJobId == "direct" && $0.hasVerifiableRoundDispatch })
+        }
+    }
+
+    @Test("A surviving nested child with an unresolved parent is never attached to the owner")
+    func missingNestedParent() {
+        let owner = DelegationManifestRecord(jobId: "owner", childThreadId: "A",
+            startedAt: instant(100), endedAt: instant(120), hasV2HarnessContract: true)
+        let leaf = ReplayChildInput(conversationId: "cdx:C", name: "C", roleLabel: "Worker",
+            kind: .subagent, parentId: "cdx:B", depth: 3, steps: rollout([110]), source: .codex)
+        let input = ReplayDelegatedTrackInput(manifest: owner, descendants: [leaf])
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+        #expect(!merged.tracks.contains { $0.id == "cdx:C" })
+        #expect(!merged.beams.contains { $0.toTrackId == "cdx:C" })
+    }
+
     @Test("A fully clipped primary uses a synthetic span and never restores its uncut timeline")
     func clippedPrimarySpan() throws {
         let job = DelegationManifestRecord(jobId: "held", childThreadId: "main", state: .humanTakeover,
@@ -2159,35 +2198,39 @@ extension ReplayTests {
             ("exec", 55, nil, nil), ("exec", nil, 35, 35), ("app-server", 55, 35, 35),
             ("app-server", .infinity, nil, nil)
         ]
-        let target = ReplayDelegationTarget(delegationKey: .init(childSource: .codex, jobId: "job", round: 3),
-                                            primaryMissionId: "root")
         for (backend, turn, explicit, expected) in cases {
             let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: 3, state: .done,
                 startedAt: instant(10), endedAt: instant(80), backend: backend,
                 timings: .init(spawnedAt: instant(30), turnStartedAt: turn.map(instant)))
             let input = ReplayDelegatedTrackInput(manifest: manifest, roundDispatchTimestamp: explicit.map { instant($0).timeIntervalSince1970 })
-            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline([0, 100]),
-                parentRawTimestamps: rollout([0, 100]).map(\.timestamp), delegatedTracks: [input])
-            let beam = try #require(merged.beams.first { $0.kind == .spawn })
-            #expect(beam.hasVerifiableRoundDispatch == (expected != nil))
-            let focus = ReplayLogic.resolveDelegationFocus(in: merged, target: target)
-            if let expected {
-                let resolved = try #require(focus)
-                #expect(abs(resolved.timestampSec - expected) < 1e-6)
-            } else {
-                #expect(focus == nil)
-            }
-            var store = ReplayStoreState()
-            _ = ReplayStoreMachine.reduce(&store, event: .openForDelegation(target: target, force: true, now: instant(100)))
-            let generation = store.timelineGeneration
-            _ = ReplayStoreMachine.reduce(&store, event: .timelineLoaded(generation: generation, missionId: "root", timeline: merged))
-            #expect(store.resolvedDelegationFocus == focus)
-            if expected == nil {
-                #expect(store.targetNotice == .targetUnavailable(delegationKey: target.delegationKey))
-                #expect(store.targetNotice?.localizationKey == "replayTargetUnavailable")
-            } else {
-                #expect(store.targetNotice == nil)
-            }
+            try checkRoundDispatch(input, expected: expected)
+        }
+    }
+
+    private func checkRoundDispatch(_ input: ReplayDelegatedTrackInput, expected: Double?) throws {
+        let target = ReplayDelegationTarget(delegationKey: .init(childSource: .codex, jobId: "job", round: input.manifest.round),
+                                            primaryMissionId: "root")
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline([0, 100]),
+            parentRawTimestamps: rollout([0, 100]).map(\.timestamp), delegatedTracks: [input])
+        let beam = try #require(merged.beams.first { $0.kind == .spawn })
+        #expect(beam.hasVerifiableRoundDispatch == (expected != nil))
+        let focus = ReplayLogic.resolveDelegationFocus(in: merged, target: target)
+        if let expected {
+            let resolved = try #require(focus)
+            #expect(abs(resolved.timestampSec - expected) < 1e-6)
+        } else {
+            #expect(focus == nil)
+        }
+        var store = ReplayStoreState()
+        _ = ReplayStoreMachine.reduce(&store, event: .openForDelegation(target: target, force: true, now: instant(100)))
+        let generation = store.timelineGeneration
+        _ = ReplayStoreMachine.reduce(&store, event: .timelineLoaded(generation: generation, missionId: "root", timeline: merged))
+        #expect(store.resolvedDelegationFocus == focus)
+        if expected == nil {
+            #expect(store.targetNotice == .targetUnavailable(delegationKey: target.delegationKey))
+            #expect(store.targetNotice?.localizationKey == "replayTargetUnavailable")
+        } else {
+            #expect(store.targetNotice == nil)
         }
     }
 
@@ -2196,19 +2239,45 @@ extension ReplayTests {
         let cases: [(Int, Date?, Date, Bool)] = [
             (1, nil, instant(20), false),
             (2, nil, instant(20), true),
-            (2, Date(timeIntervalSince1970: .nan), instant(20), true),
+            (2, Date(timeIntervalSince1970: .nan), instant(20), false),
             (2, nil, Date(timeIntervalSince1970: 0), false)
         ]
         for (round, start, turn, verified) in cases {
             let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: round,
                 state: .running, startedAt: start, backend: "app-server", timings: .init(turnStartedAt: turn))
-            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline([0]),
-                parentRawTimestamps: [instant(0).timeIntervalSince1970],
-                delegatedTracks: [.init(manifest: manifest, roundDispatchTimestamp: .infinity)])
-            let beam = try #require(merged.beams.first { $0.kind == .spawn })
-            #expect(beam.hasVerifiableRoundDispatch == verified)
-            if verified { #expect(beam.timestampSec == 20) }
+            try checkRoundDispatch(.init(manifest: manifest, roundDispatchTimestamp: nil), expected: verified ? 20 : nil)
         }
+    }
+
+    @Test("Every present dispatch boundary must be finite, positive and ordered")
+    func invalidRoundDispatchBoundaries() throws {
+        func input(round: Int = 3, start: Double? = 100, spawn: Double? = 105,
+                   end: Double? = 120, explicit: Double? = nil) -> ReplayDelegatedTrackInput {
+            let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: round, state: .done,
+                startedAt: start.map { Date(timeIntervalSince1970: $0) }, endedAt: end.map { Date(timeIntervalSince1970: $0) },
+                backend: "app-server", timings: .init(spawnedAt: spawn.map { Date(timeIntervalSince1970: $0) },
+                                                     turnStartedAt: Date(timeIntervalSince1970: 110)))
+            return ReplayDelegatedTrackInput(manifest: manifest, roundDispatchTimestamp: explicit)
+        }
+        for invalid in [Double.infinity, .nan, 0, -1] {
+            let explicit = input(explicit: invalid)
+            #expect(explicit != input())
+            #expect(explicit == input(explicit: invalid))
+            for malformed in [explicit, input(start: invalid), input(spawn: invalid), input(end: invalid),
+                              input(start: invalid, explicit: 110), input(spawn: invalid, explicit: 110),
+                              input(end: invalid, explicit: 110)] {
+                try checkRoundDispatch(malformed, expected: nil)
+            }
+        }
+        for malformed in [input(spawn: 90), input(spawn: 90, explicit: 110),
+                          input(explicit: 130), input(spawn: nil, explicit: 99), input(explicit: 104),
+                          input(round: 1, spawn: 90), input(round: 1, spawn: nil, end: 90),
+                          input(round: 1, spawn: 121), input(round: 1, explicit: 104)] {
+            try checkRoundDispatch(malformed, expected: nil)
+        }
+        let first = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: 1,
+            startedAt: instant(10), endedAt: instant(30), timings: .init(spawnedAt: instant(20)))
+        try checkRoundDispatch(.init(manifest: first), expected: 10)
     }
 
     @Test("Dispatch anchors preserve the parent's compressed mapping and order long post-parent turns")

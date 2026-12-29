@@ -109,7 +109,8 @@ final class SessionStore: ObservableObject {
     var replayMissions: [ReplayMissionSummary] { replayState.missions }
     var alertSnapshotsForNotch: [NotchWingSessionSnapshot] {
         NotchLiveWingMachine.alertSnapshots(from: liveSnapshot.resolution, labels: liveSnapshot.labels,
-                                            doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources)
+                                            doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources,
+                                            sourceAuthEpoch: liveSnapshot.sourceAuthEpoch)
     }
     var selectedReplayMissionId: String? { replayState.selectedMissionId }
     var activeReplay: ReplayTimeline? { replayState.activeReplay }
@@ -810,7 +811,11 @@ final class SessionStore: ObservableObject {
             hasInteractiveTarget: fingerprint.childSessionKey.flatMap(liveSnapshot.interactiveTarget) != nil
         ) {
         case .verifiedFocusChild(let ck):
-            return focusSession(sessionKey: ck, intent: intent)
+            guard let child = liveSnapshot.sessions.first(where: { $0.sessionKey == ck }) else {
+                setJumpHint("taskUpdated")
+                return false
+            }
+            return performFocus(child, intent: intent)
         case .stale(let reason):
             setJumpHint(reason)
             return false
@@ -838,35 +843,28 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    func jump(sessionKey: SessionKey) {
-        _ = focusSession(sessionKey: sessionKey, intent: .primaryRootJump)
+    @discardableResult
+    func jump(sessionKey: SessionKey) -> Bool {
+        focusSession(sessionKey: sessionKey, intent: .primaryRootJump)
     }
 
     /// Transition-period legacy raw-ID jump: refuses to jump if multiple sources share `sessionId`!
-    func jump(legacySessionId sessionId: String) {
+    @discardableResult
+    func jump(legacySessionId sessionId: String) -> Bool {
         let matches = liveSnapshot.sessions.filter { $0.sessionId == sessionId }
-        guard matches.count == 1, let only = matches.first else { return }
-        _ = focusSession(only, intent: .primaryRootJump)
+        guard matches.count == 1, let only = matches.first else { return false }
+        return jump(sessionKey: only.sessionKey)
     }
 
-    func jump(_ session: SessionInfo) {
-        _ = focusSession(session, intent: .primaryRootJump)
+    @discardableResult
+    func jump(_ session: SessionInfo) -> Bool {
+        jump(sessionKey: session.sessionKey)
     }
 
     @discardableResult
     func focusSession(sessionKey: SessionKey, intent: SessionFocusIntent) -> Bool {
-        guard let match = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
+        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
             ?? sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
-        return focusSession(match, intent: intent)
-    }
-
-    @discardableResult
-    private func focusSession(_ session: SessionInfo, intent: SessionFocusIntent) -> Bool {
-        // R2 P1-1: Never allow an earlier secondary focus exemption to leak across a primary jump.
-        if intent == .primaryRootJump {
-            cancelInFlightSecondaryFocusIfNeeded()
-        }
-
         let effective: SessionInfo = {
             guard session.isDelegatedChild, let pk = session.parentSessionKey,
                   let parent = liveSnapshot.sessions.first(where: { $0.sessionKey == pk })
@@ -874,6 +872,19 @@ final class SessionStore: ObservableObject {
             let isHeadless = !hasInteractiveTarget(for: session.sessionKey)
             return isHeadless ? parent : session
         }()
+        guard SessionLogic.canFocusWithoutFingerprint(sessionKey, in: liveSnapshot.resolution),
+              SessionLogic.canFocusWithoutFingerprint(effective.sessionKey, in: liveSnapshot.resolution) else {
+            setJumpHint("taskUpdated")
+            return false
+        }
+        return performFocus(effective, intent: intent)
+    }
+
+    private func performFocus(_ effective: SessionInfo, intent: SessionFocusIntent) -> Bool {
+        // R2 P1-1: Never allow an earlier secondary focus exemption to leak across a primary jump.
+        if intent == .primaryRootJump {
+            cancelInFlightSecondaryFocusIfNeeded()
+        }
 
         // R2 P1-1: Judge interactive jumpability by source, object kind, delegation resolution & real target
         // (never rejecting ordinary lockless `proc-`/`codex-proc-`/`cc-proc-` roots merely by prefix).

@@ -3701,6 +3701,103 @@ extension DelegationCollaborationTests {
         #expect(fingerprint.matches(refreshed) && fingerprint == refreshed.actionFingerprint)
     }
 
+    @Test("Waiting menu and Notch taps retain orphan execution identity across rebinds and authorization changes")
+    func orphanAlertActivation() throws {
+        let key = SessionKey(source: .codex, rawId: "thread")
+        let now = Date(timeIntervalSince1970: Self.baseEpoch)
+        func resolve(_ run: String, reason: NotchWingAlertReason) -> DelegationResolution {
+            let heartbeat = Self.baseEpoch - (reason == .parentStalled ? 300 : 1)
+            let child = Self.makeSession(id: key.rawId, status: reason == .parentInput ? .waiting : .busy,
+                source: key.source, updatedAtSec: heartbeat, hasError: reason == .parentError)
+            let manifest = DelegationManifestRecord(jobId: "job", childThreadId: child.sessionId, childPid: child.pid,
+                state: .running, lastEventAt: Date(timeIntervalSince1970: heartbeat), runId: run)
+            return SessionLogic.reconcileDelegationsDetailed(sessions: [child], manifests: [manifest],
+                alivePids: [child.pid], authorizedOrphanSources: [.codex], now: Self.baseEpoch)
+        }
+        func verify(_ fingerprint: DelegationActionFingerprint, _ current: DelegationResolution,
+                    _ epoch: UInt64) -> DelegationActionVerificationResult {
+            SessionLogic.verifyDelegationFocusChild(fingerprint: fingerprint, currentResolution: current,
+                enabledSources: [.codex], currentSourceAuthEpoch: epoch, hasInteractiveTarget: true)
+        }
+        for reason in [NotchWingAlertReason.parentInput, .parentStalled, .parentError, .done] {
+            let original = resolve("A", reason: reason)
+            let item = try #require(original.orphanBySessionKey[key])
+            let expected = DelegationActionFingerprint(item: item, sourceAuthEpoch: 7)
+            #expect(expected.runId == "A")
+            #expect(!SessionLogic.canFocusWithoutFingerprint(key, in: original))
+            let menu = WaitingMenuEntry.entries(from: original, titlesByKey: [key: "Title"], labels: [:], sourceAuthEpoch: 7)
+            var actions: [DelegationActionFingerprint] = []
+            if reason == .done {
+                #expect(menu.isEmpty)
+            } else {
+                let entry = try #require(menu.first)
+                #expect(entry.sessionKey == key && entry.title == "Title")
+                actions.append(try #require(entry.orphanFingerprint))
+            }
+            func update(_ wing: inout NotchLiveWingState, _ resolution: DelegationResolution,
+                        _ epoch: UInt64) throws -> NotchWingPresentation {
+                let snaps = NotchLiveWingMachine.alertSnapshots(from: resolution, labels: [:],
+                    doneUnseenKeys: reason == .done ? [key] : [], enabledSources: [.codex], sourceAuthEpoch: epoch)
+                let snap = try #require(snaps.first)
+                let fingerprint = try #require(snap.orphanFingerprint)
+                #expect(fingerprint.sourceAuthEpoch == epoch)
+                #expect(snap.alertCandidates.allSatisfy { $0.orphanFingerprint == fingerprint && $0.delegationKey == nil })
+                NotchLiveWingMachine.reduce(&wing, event: .sessionsUpdated(snaps, now: now))
+                let presentation = try #require(wing.activePresentation)
+                #expect(presentation.reason == reason && presentation.isDone == (reason == .done))
+                #expect(presentation.delegationKey == nil && !presentation.isDelegatedReveal)
+                #expect(NotchLiveWingMachine.tapRoute(for: presentation) == .jumpOrphan(fingerprint))
+                return presentation
+            }
+            var wing = NotchLiveWingState()
+            let rendered = try update(&wing, original, 7)
+            actions.append(try #require(rendered.orphanFingerprint))
+            for action in actions {
+                #expect(action == expected)
+                let result = verify(action, original, 7)
+                if reason == .parentError {
+                    #expect(result == .stale(reason: "taskUpdated"))
+                } else {
+                    #expect(result == .verifiedFocusChild(childSessionKey: key))
+                }
+            }
+            for (current, epoch) in [(resolve("B", reason: reason), UInt64(7)), (original, 8)] {
+                #expect(!SessionLogic.canFocusWithoutFingerprint(key, in: current))
+                for action in actions {
+                    #expect(verify(action, current, epoch) == .stale(reason: "taskUpdated"))
+                }
+                var changed = wing
+                let newer = try update(&changed, current, epoch)
+                #expect(newer != rendered)
+                NotchLiveWingMachine.reduce(&changed, event: .dismissedExactPresentation(rendered))
+                #expect(changed.activePresentation == newer)
+                if !rendered.isDone {
+                    var dismissed = wing
+                    NotchLiveWingMachine.reduce(&dismissed, event: .dismissedExactPresentation(rendered))
+                    #expect(dismissed.activePresentation == nil)
+                    let refreshed = try update(&dismissed, current, epoch)
+                    #expect(refreshed == newer)
+                }
+            }
+        }
+    }
+
+    @Test("Ordinary waiting roots keep the bare menu and Notch jump")
+    func plainWaitingRootActivation() throws {
+        let root = Self.makeSession(id: "thread", status: .waiting, source: .codex)
+        let resolution = DelegationResolution(sessions: [root])
+        let menu = WaitingMenuEntry.entries(from: resolution, titlesByKey: [:], labels: [:], sourceAuthEpoch: 7)
+        let entry = try #require(menu.first)
+        #expect(entry.sessionKey == root.sessionKey && entry.orphanFingerprint == nil)
+        #expect(SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: resolution))
+        var wing = NotchLiveWingState()
+        let snaps = NotchLiveWingMachine.alertSnapshots(from: resolution, labels: [:],
+            doneUnseenKeys: [], enabledSources: [.codex], sourceAuthEpoch: 7)
+        NotchLiveWingMachine.reduce(&wing, event: .sessionsUpdated(snaps, now: Date(timeIntervalSince1970: Self.baseEpoch)))
+        let presentation = try #require(wing.activePresentation)
+        #expect(NotchLiveWingMachine.tapRoute(for: presentation) == .jumpOwner(root.sessionKey))
+    }
+
     @Test("Source authorization epoch gates copy, jump, focus and replay")
     func currentAuthorizationEpoch() throws {
         let child = Self.makeSession(id: "thread-123", source: .codex)

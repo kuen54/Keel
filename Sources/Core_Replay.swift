@@ -678,7 +678,8 @@ public struct ReplayDelegatedTrackInput: Equatable, Sendable {
         self.parentTrackId = parentTrackId.flatMap(CoreKit.nonEmpty)
         self.childRawSteps = childRawSteps
         self.descendants = descendants
-        self.roundDispatchTimestamp = roundDispatchTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        // Keep invalid evidence distinct from absence. Zero is an invalid epoch that compares equal to itself.
+        self.roundDispatchTimestamp = roundDispatchTimestamp.map { $0.isNaN ? 0 : $0 }
     }
 }
 
@@ -2823,17 +2824,17 @@ public enum ReplayLogic {
     }
 
     private static func verifiableRoundDispatchEpoch(for input: ReplayDelegatedTrackInput) -> Double? {
-        if let explicit = validEpoch(input.roundDispatchTimestamp) { return explicit }
         let m = input.manifest
-        let start = validEpoch(m.startedAtEpoch)
-        if m.round == 1 { return start }
-        // The cumulative job start is not evidence of a resumed turn.
-        guard m.round > 1, CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server",
-              let turn = validEpoch(m.timings?.turnStartedAt?.timeIntervalSince1970),
-              turn >= (start ?? 0),
-              turn >= (validEpoch(m.timings?.spawnedAt?.timeIntervalSince1970) ?? 0),
-              turn <= (validEpoch(m.endedAtEpoch) ?? .greatestFiniteMagnitude) else { return nil }
-        return turn
+        let resumed = m.round > 1 && CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server"
+        let dispatch = input.roundDispatchTimestamp ?? (resumed ? m.timings?.turnStartedAt?.timeIntervalSince1970 : nil)
+        let spawn = m.timings?.spawnedAt?.timeIntervalSince1970
+        var previous = 0.0
+        for case let timestamp? in [m.startedAtEpoch, spawn, dispatch, m.endedAtEpoch] {
+            guard validEpoch(timestamp) != nil, timestamp >= previous else { return nil }
+            previous = timestamp
+        }
+        // Only R1 can anchor at the job start, before spawn, without separate dispatch evidence.
+        return dispatch ?? (m.round == 1 ? m.startedAtEpoch : nil)
     }
 
     private static func lineageNote(_ lineage: DelegationLineage?) -> String {
@@ -3308,17 +3309,14 @@ public enum ReplayLogic {
                     pending.append(spec.parentGroup)
                 }
             }
-            // Direct jobs already own a track even if only their manifest span remains.
-            let orderedNested = nestedSpecs.filter {
-                retained.contains($0.childGroup) || jobs[$0.childGroup] != nil
-            }.sorted { a, b in
+            // A direct manifest can retain a track in Pass 1, but cannot establish a nested edge.
+            let orderedNested = nestedSpecs.filter { retained.contains($0.childGroup) }.sorted { a, b in
                 if a.descriptor.depth != b.descriptor.depth { return a.descriptor.depth < b.descriptor.depth }
                 return a.childGroup.preferredTrackId < b.childGroup.preferredTrackId
             }
             var emittedNestedEdges = Set<String>()
             for spec in orderedNested {
-                guard let ownerTrackId = trackIdsByGroup[spec.ownerGroup] else { continue }
-                let parentTrackId = trackIdsByGroup[spec.parentGroup] ?? ownerTrackId
+                guard let parentTrackId = trackIdsByGroup[spec.parentGroup] else { continue }
                 let child = spec.descriptor
                 let targetTrackId: String
                 if let existingId = trackIdsByGroup[spec.childGroup] {
@@ -3326,7 +3324,7 @@ public enum ReplayLogic {
                 } else {
                     let preferredNestedId = spec.childGroup.preferredTrackId
                     guard usedTrackIds.insert(preferredNestedId).inserted else { continue }
-                    let parentDepth = trackDepthById[parentTrackId] ?? (trackDepthById[ownerTrackId] ?? 1)
+                    let parentDepth = trackDepthById[parentTrackId] ?? 1
                     let steps = sortSteps(rawByGroup[spec.childGroup] ?? [])
                     let nested = buildTrack(
                         id: preferredNestedId,
