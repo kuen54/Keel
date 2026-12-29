@@ -546,3 +546,81 @@ struct PilaV12RulerTests {
         #expect(tie.digest != build(0, 0, 1, 1)?.digest)
     }
 }
+
+extension PilaPrimitivesTests {
+    @Test("Shared drawer metadata masks startup, keeps a safe origin and uses finite context readings")
+    func compactDelegationDetails() {
+        func job(_ telemetry: DelegationContextTelemetry? = nil, state: DelegationState = .running,
+                 phase: String? = nil, origin: String = "cdx-20261228-094652-799fad",
+                 kind: DelegationLineage.Kind = .handoff) -> DelegationItem {
+            .init(key: .init(childSource: .codex, jobId: "test", round: 123), childSource: .codex,
+                  round: 123, state: state, kind: .syntheticActive, urgency: .none, phase: phase,
+                  mode: " ReadOnly\n", contextTelemetry: telemetry, lineage: .init(kind: kind, sourceJobId: origin))
+        }
+        let labels = ["delegationReadOnly": "READ-ONLY", "delegationContextFmt": "CTX %.0f%%",
+                      "delegationCompactFmt": "COMPACT %lld×"]
+        let telemetry = DelegationContextTelemetry(contextWindowFillPct: 77.6, lastInputFillPct: 90,
+                                                   compactionCount: 1, handoffRecommended: true)
+        let parts = job(telemetry).compactMetadata { labels[$0]! }
+        #expect(parts.text == "READ-ONLY · CTX 78% · COMPACT 1×")
+        #expect(parts.handoffRecommended)
+        #expect(job(telemetry, state: .starting).compactMetadata { labels[$0]! }.text == "READ-ONLY")
+        #expect(job(.init(compactionCount: 0)).effectiveDisplayTelemetry == nil)
+        for invalid in [Double.nan, .infinity, -1] {
+            let fallback = job(.init(contextWindowFillPct: invalid, lastInputFillPct: 0, compactionCount: -1))
+            #expect(fallback.compactMetadata { labels[$0]! }.text == "READ-ONLY · CTX 0%")
+        }
+        #expect(job(phase: "calling_mcp").phaseCue == "MCP")
+        #expect(job(phase: "searching_web").phaseCue == "WEB")
+        #expect(job(state: .starting, phase: "searching_web").phaseCue == nil)
+        #expect(job().compactLineage?.prefixKey == "delegationHandoffFrom")
+        #expect(job().compactLineage?.shortJobId == "cdx-…799fad")
+        #expect(job(origin: "task-2", kind: .fork).compactLineage?.prefixKey == "delegationForkedFrom")
+        for unsafe in ["", "  ", "/Users/private", "../job", "sk-sensitive", "password", "a;b", "x\ny"] {
+            #expect(job(origin: unsafe).compactLineage == nil)
+        }
+    }
+
+    @Test("Protection and readonly action policy is shared by Pila and Instrument")
+    func protectedDelegationDetails() {
+        let takeover = DelegationActionCapability.copyTakeover(command: "takeover")
+        let manual = DelegationActionCapability.copyHandoffOnly(command: "manual")
+        func job(_ capability: DelegationActionCapability, protection: DelegationProtectionState = .normal,
+                 mode: String? = nil, harness: String? = "agy2codex", state: DelegationState = .running) -> DelegationItem {
+            .init(key: .init(childSource: .codex, jobId: "test", round: 100),
+                  parentSessionKey: .init(source: .antigravity, rawId: "parent"),
+                  manifestThreadId: "thread-123", childSource: .codex, round: 100, state: state,
+                  kind: .syntheticActive, urgency: .none, harness: harness, actionCapability: capability,
+                  handoffOnlyCommand: "manual", backend: "exec", activeTurnId: "turn", mode: mode,
+                  protectionState: protection)
+        }
+        #expect(job(takeover).codexLinkTooltipKey() == "delegationCodexRisk")
+        #expect(job(takeover).codexLinkTooltipKey(harnessAllowsTakeover: false) == "delegationCodexViewOnly")
+        #expect(job(.copyResume(command: "resume"), harness: "unknown").codexLinkTooltipKey() == "delegationCodexViewOnly")
+        #expect(job(takeover, state: .done).codexLinkTooltipKey() == "delegationCodexHelp")
+        #expect(job(takeover).protectionBadgeKey == nil && job(takeover).protectionNoteKey == nil)
+        let states: [DelegationProtectionState] = [.quarantined, .takeoverPending, .stopUnconfirmed,
+            .humanHeld(kind: .manual, epoch: "a"), .malformed, .handedBack]
+        #expect(Set(states.compactMap { job(takeover, protection: $0).protectionBadgeKey }).count == 6)
+        #expect(Set(states.compactMap { job(takeover, protection: $0).protectionNoteKey }).count == 6)
+        for protection in states where protection.blocksMutatingCommands {
+            for capability in [takeover, manual, .copyResume(command: "resume"), .awaitingThread] {
+                let item = job(capability, protection: protection)
+                #expect(item.pilaCopyActions == [.watch])
+                #expect(item.drawerCommand(preview: .takeover) == item.watchCommand)
+                #expect(item.rowAction(codexAvailable: false) == .copy(.watch))
+                #expect(item.rowAction(codexAvailable: true) == .codex)
+                #expect(item.codexLinkTooltipKey() == "delegationCodexViewOnly")
+                let noWatch = job(capability, protection: protection, harness: nil)
+                #expect(noWatch.pilaCopyActions.isEmpty && noWatch.rowAction(codexAvailable: false) == .parent)
+            }
+        }
+        for capability in [takeover, manual] {
+            let item = job(capability, mode: "readonly")
+            #expect(item.rowAction(codexAvailable: false) == .copy(.watch))
+            #expect(item.rowAction(codexAvailable: true) == .codex)
+            #expect(item.pilaCopyActions.count == 2 && item.readOnlyTakeoverNoteKey != nil)
+            #expect(job(capability, mode: "readonly", state: .failed).rowAction(codexAvailable: false) == .none)
+        }
+    }
+}

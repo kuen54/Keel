@@ -1124,11 +1124,10 @@ final class SessionMonitor {
             }
             // The entry may have been replaced since fstatat. Only cache the opened file's stamp.
             switch AppFS.readBoundedRegularFile(inDirFd: dirFd, name: name, maxBytes: Int(Cache.maxManifestBytes)) {
-            case .ok(let data, let device, let inode, let size, let mtime):
-                let actual = Cache.Stamp(device: device, inode: inode, size: size, mtime: mtime)
-                observations[name] = .observed(name: name, dirPath: dir, stamp: actual, data: data)
-            case .oversized(let device, let inode, let size, let mtime):
-                observations[name] = .oversized(Cache.Stamp(device: device, inode: inode, size: size, mtime: mtime))
+            case .ok(let data, let actual):
+                observations[name] = .observed(name: name, dirPath: dir, stamp: stamp(actual), data: data)
+            case .oversized(let actual):
+                observations[name] = .oversized(stamp(actual))
             case .rejected, .missing, .transientError:
                 observations[name] = .unreadableTransient
             }

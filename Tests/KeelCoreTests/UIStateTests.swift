@@ -1265,3 +1265,61 @@ extension UIStateTests {
         #expect(child(.starting).watchCommand == nil)
     }
 }
+
+extension UIStateTests {
+    @Test("Live action effects bind the rendered epoch, including keyboard and replay paths")
+    func delegationEpochEffects() throws {
+        let parent = SessionInfo(pid: 1, sessionId: "p", cwd: "/repo", status: .busy)
+        let key = DelegationKey(childSource: .codex, jobId: "job", round: 105)
+        for mode in [TelemetryVisualMode.classic, .instrument, .pila] {
+            for capability in [DelegationActionCapability.copyTakeover(command: "take"),
+                               .copyResume(command: "resume"), .copyHandoffOnly(command: "manual"), .jumpParent] {
+                let item = DelegationItem(key: key, parentSessionKey: parent.sessionKey, childSource: .codex,
+                    round: key.round, state: .running, kind: .syntheticActive, urgency: .none,
+                    actionCapability: capability, handoffOnlyCommand: "manual", runId: "run")
+                let resolution = DelegationResolution(sessions: [parent],
+                    delegationsByParent: [parent.sessionKey: [item]], itemByKey: [key: item])
+                let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                    filter: .all, visualMode: mode, sourceAuthEpoch: 42)
+                #expect(projection.sourceAuthEpoch == 42)
+                var deck = SessionDeckState()
+                let requests: [SessionDeckEvent] = [.requestDelegationAction(key, projection: projection),
+                    .requestDelegationHandoffOnly(key, projection: projection), .requestDelegationReplay(key, projection: projection)]
+                for request in requests {
+                    let effects = SessionDeckMachine.reduce(&deck, event: request)
+                    let effect = try #require(effects.first)
+                    switch effect {
+                    case .copyDelegationCommand(let fp, let action):
+                        #expect(fp.sourceAuthEpoch == 42)
+                        #expect(fp.expectedCommand == SessionLogic.resolvedCopyCommand(for: item, action: action))
+                        for epoch: UInt64 in [42, 43] {
+                            let result = SessionLogic.verifyDelegationCopyAction(fingerprint: fp, action: action,
+                                currentResolution: resolution, enabledSources: [.codex], currentSourceAuthEpoch: epoch)
+                            #expect(result.isStale == (epoch != 42))
+                        }
+                    case .openBlackBoxForDelegation(let fp), .focusDelegationParent(let fp):
+                        #expect(fp.sourceAuthEpoch == 42 && fp.matches(item))
+                    default: Issue.record("Unexpected delegation effect")
+                    }
+                }
+                let activation = PilaRowActivation(row: .delegation(key), projection: projection, epoch: 42,
+                    visibility: LiveSourceVisibility(active: [.antigravity, .codex]))
+                #expect(activation.fingerprint?.sourceAuthEpoch == 42)
+            }
+        }
+    }
+
+    @Test("Delegation preview maps steer markers to fixed phrases without reflecting payloads")
+    func localizedSteerMarkers() {
+        let markers = ["delivered", "not_observed", "unverifiable", "pending", "failed", "private"]
+        let lines = markers.map { marker in
+            #"{"type":"steer.\#(marker)","message":"private","error":"private","prompt":"private"}"#
+        }
+        let entries = SessionLogic.parseDelegationStreamTail(data: Data(lines.joined(separator: "\n").utf8), maxEntries: 6)
+        #expect(entries.compactMap(\.localizedSummaryKey) == ["delegationSteerDelivered", "delegationSteerNotObserved",
+            "delegationSteerUnverifiable", "delegationSteerPending", "delegationSteerFailed", "delegationSteerUpdate"])
+        #expect(entries.allSatisfy { !$0.summary.contains("private") })
+        let command = DelegationStreamPreviewEntry(id: 1, kind: .command, summary: "steer.delivered", timestamp: nil)
+        #expect(command.localizedSummaryKey == nil)
+    }
+}

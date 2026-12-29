@@ -475,11 +475,18 @@ public struct DelegationItem: Equatable, Hashable, Sendable {
     }
 
     public var effectiveDisplayTelemetry: DelegationContextTelemetry? {
-        guard state != .starting, let metrics = contextTelemetry, metrics.hasDisplayableMetrics else { return nil }
-        return metrics
+        // A new round has no trusted display metrics until startup completes.
+        guard state != .starting, let metrics = contextTelemetry else { return nil }
+        let display = DelegationContextTelemetry(
+            contextWindowFillPct: metrics.contextWindowFillPct ?? metrics.lastInputFillPct,
+            lastInputFillPct: metrics.lastInputFillPct,
+            compactionCount: metrics.compactionCount.flatMap { $0 > 0 ? $0 : nil },
+            handoffRecommended: metrics.handoffRecommended
+        )
+        return display.hasDisplayableMetrics ? display : nil
     }
 
-    public var isReadOnlyMode: Bool { mode?.lowercased() == "readonly" }
+    public var isReadOnlyMode: Bool { mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "readonly" }
 
     public var watchCommand: String? {
         guard state == .running else { return nil }

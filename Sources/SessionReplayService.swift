@@ -1752,23 +1752,7 @@ final class SessionReplayService {
 
     // MARK: - 4. Cross-Harness Delegation Manifest & Codex Rollout Loader
 
-    private static let manifestByteLimit = 512 * 1024
-
-    private struct ManifestStamp: Equatable {
-        let device: dev_t
-        let inode: UInt64
-        let mtimeSec, mtimeNsec, size: Int64
-
-        init?(_ fd: Int32) {
-            var st = stat()
-            guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else { return nil }
-            device = st.st_dev
-            inode = st.st_ino
-            mtimeSec = Int64(st.st_mtimespec.tv_sec)
-            mtimeNsec = Int64(st.st_mtimespec.tv_nsec)
-            size = st.st_size
-        }
-    }
+    private typealias ManifestStamp = AppFS.PinnedFileStamp
 
     private enum ManifestObservation {
         case valid(ManifestStamp, DelegationManifestRecord)
@@ -1785,57 +1769,22 @@ final class SessionReplayService {
     private typealias LoadedManifest = (record: DelegationManifestRecord, stamp: ManifestStamp)
     private typealias LinkedManifest = (record: DelegationManifestRecord, stamp: ManifestStamp, parentTrackId: String)
 
-    private static func manifestNames(in dirFd: Int32) -> [String]? {
-        let copy = Darwin.dup(dirFd)
-        guard copy >= 0 else { return nil }
-        guard let directory = Darwin.fdopendir(copy) else {
-            Darwin.close(copy)
-            return nil
-        }
-        defer { Darwin.closedir(directory) }
-        var names: [String] = []
-        while true {
-            errno = 0
-            guard let entry = Darwin.readdir(directory) else { return errno == 0 ? names.sorted() : nil }
-            let count = Int(entry.pointee.d_namlen)
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                String(bytes: UnsafeRawBufferPointer(start: $0, count: count), encoding: .utf8)
-            }
-            if let name, !name.hasPrefix("."), name.hasSuffix(".json") { names.append(name) }
-        }
-    }
-
     private static func observeManifest(
         in dirFd: Int32, name: String, cached: ManifestObservation?
     ) -> ManifestObservation? {
-        let fd = Darwin.openat(dirFd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        guard let stamp = ManifestStamp(fd) else { return nil }
-        if let cached, cached.stamp == stamp { return cached }
-        guard stamp.size <= manifestByteLimit else { return .oversized(stamp) }
-
-        // Probe one byte beyond the inclusive limit, even at the initial fstat size.
-        var data = Data()
-        data.reserveCapacity(Int(stamp.size))
-        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-        while true {
-            let capacity = min(buffer.count, manifestByteLimit + 1 - data.count)
-            let count = Darwin.read(fd, &buffer, capacity)
-            if count < 0 && errno == EINTR { continue }
-            guard count >= 0 else { return nil }
-            if count == 0 { break }
-            guard data.count + count <= manifestByteLimit else { return .oversized(ManifestStamp(fd) ?? stamp) }
-            data.append(buffer, count: count)
+        guard let initial = AppFS.statRegularFileNoFollow(inDirFd: dirFd, name: name) else { return nil }
+        if let cached, cached.stamp == initial { return cached }
+        switch AppFS.readBoundedRegularFile(
+            inDirFd: dirFd, name: name, maxBytes: Int(DelegationDirectoryCache.maxManifestBytes)
+        ) {
+        case .ok(let data, let stamp):
+            guard let record = SessionLogic.parseDelegationManifestJSON(data, expectedFilename: name) else {
+                return .parseFailed(stamp)
+            }
+            return .valid(stamp, record)
+        case .oversized(let stamp): return .oversized(stamp)
+        case .missing, .rejected, .transientError: return nil
         }
-        // An in-place edit violates the atomic writer contract. Retry on the next scan.
-        guard let final = ManifestStamp(fd) else { return nil }
-        guard final.size <= manifestByteLimit else { return .oversized(final) }
-        guard final == stamp, data.count == stamp.size else { return nil }
-        guard let record = SessionLogic.parseDelegationManifestJSON(data, expectedFilename: name) else {
-            return .parseFailed(stamp)
-        }
-        return .valid(stamp, record)
     }
 
     private func loadDelegationManifests() -> [LoadedManifest] {
@@ -1847,12 +1796,11 @@ final class SessionReplayService {
         while dir.hasSuffix("/") && dir != "/" { dir.removeLast() }
         var next: [String: ManifestObservation] = [:]
         defer { delegationManifestCache = next }
-        let dirFd = Darwin.open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFd >= 0 else { return [] }
+        guard let (dirFd, _) = AppFS.openPinnedDirectory(at: dir) else { return [] }
         defer { Darwin.close(dirFd) }
-        guard let names = Self.manifestNames(in: dirFd) else { return [] }
+        guard let listing = AppFS.listDirectoryInodes(dirFd: dirFd) else { return [] }
         var out: [LoadedManifest] = []
-        for name in names {
+        for name in listing.keys.sorted() where !name.hasPrefix(".") && name.hasSuffix(".json") {
             let path = (dir as NSString).appendingPathComponent(name)
             guard let entry = Self.observeManifest(in: dirFd, name: name, cached: delegationManifestCache[path]) else { continue }
             next[path] = entry

@@ -221,7 +221,8 @@ struct SessionTabView: View {
             availableListHeightPt: availableListHeightPt,
             activeSources: sessionStore.activeSources,
             visualMode: visualMode,
-            contextKeys: visualMode == .pila ? Set(initialSnap.contextSnapshotsByKey.keys) : []
+            contextKeys: visualMode == .pila ? Set(initialSnap.contextSnapshotsByKey.keys) : [],
+            sourceAuthEpoch: initialSnap.sourceAuthEpoch
         )
         _snapshot = State(initialValue: initialSnap)
         _deckMode = State(initialValue: sessionStore.deckMode)
@@ -261,7 +262,8 @@ struct SessionTabView: View {
             visualMode: visualMode,
             contextKeys: visualMode == .pila ? Set(snap.contextSnapshotsByKey.keys) : [],
             codexAvailable: codexHandlerAvailable && snap.enabledSources.contains(.codex),
-            registerFocused: registerFocused && !isStaticRender
+            registerFocused: registerFocused && !isStaticRender,
+            sourceAuthEpoch: snap.sourceAuthEpoch
         )
     }
 
@@ -828,7 +830,8 @@ struct SessionTabView: View {
         let _ = standaloneReplayProbeRev
         for item in snapshot.resolution.itemByKey.values {
             guard case .verifiedOpenReplay(let target, _) = SessionLogic.verifyDelegationReplayTarget(
-                expected: item, currentResolution: snapshot.resolution, enabledSources: snapshot.enabledSources
+                expected: item, currentResolution: snapshot.resolution, enabledSources: snapshot.enabledSources,
+                currentSourceAuthEpoch: snapshot.sourceAuthEpoch
             ) else { continue }
             if target.primaryMissionId != nil || (target.standaloneChildMissionId != nil &&
                 !isStaticRender && sessionStore.canOpenStandaloneDelegationReplay(for: item)) {
@@ -888,10 +891,10 @@ struct SessionTabView: View {
             guard !proj.orderedRowKeys.isEmpty else { return false }
             if visualMode == .pila {
                 let row = deck.selectedRowKey ?? (deck.selectionStatus == .initialUnselected ? proj.orderedRowKeys.first : nil)
-                guard let row else { return true }
+                guard let row, let epoch = proj.sourceAuthEpoch else { return true }
                 registerFocused = true
-                activatePilaRow(.init(row: row, projection: proj, epoch: activeSnapshot.sourceAuthEpoch,
-                                      visibility: LiveVisibilityMonitor.shared.snapshot(enabled: activeSnapshot.enabledSources)))
+                activatePilaRow(.init(row: row, projection: proj, epoch: epoch,
+                                      visibility: LiveVisibilityMonitor.shared.snapshot(enabled: snapshot.enabledSources)))
             } else {
                 dispatchDeck(.activateSelectedRow(projection: proj))
             }
@@ -1064,9 +1067,10 @@ struct SessionTabView: View {
         codexHandlerAvailable = NSWorkspace.shared.urlForApplication(toOpen: probe) != nil
     }
 
-    private func copyAction(_ action: LiveCopyAction, item: DelegationItem, row: LiveRowKey) {
+    private func copyAction(_ action: LiveCopyAction, item: DelegationItem, row: LiveRowKey, epoch: UInt64) {
         let command = SessionLogic.resolvedCopyCommand(for: item, action: action)
-        performVerifiedDelegationCopy(fingerprint: item.actionFingerprint(expectedCommand: command), rowKey: row, action: action)
+        let fingerprint = DelegationActionFingerprint(item: item, expectedCommand: command, sourceAuthEpoch: epoch)
+        performVerifiedDelegationCopy(fingerprint: fingerprint, rowKey: row, action: action)
     }
 
     private func detailDrawer(
@@ -1083,7 +1087,7 @@ struct SessionTabView: View {
             observeStream: authorized && isActiveTab && isPanelVisible && deckMode == .live && previewSnapshot == nil,
             canOpenCodex: authorized && codexHandlerAvailable && item.codexThreadURL != nil,
             onCodex: { sessionStore.openDelegationInCodexApp(key: item.key, fingerprint: fp) },
-            onCopy: { copyAction($0, item: item, row: row) },
+            onCopy: { copyAction($0, item: item, row: row, epoch: snapshot.sourceAuthEpoch) },
             onJumpParent: { _ = sessionStore.jumpToVerifiedDelegationParent(for: fp) },
             onFocusTerminal: { _ = sessionStore.focusInteractiveChild(for: fp) },
             onReplayCombined: { openVerifiedDelegationReplay(fingerprint: fp) },
@@ -1116,7 +1120,7 @@ struct SessionTabView: View {
                 let canFocusRoot = canFocusRootSession(sk, in: snapshot)
 
                 ParentSessionRow(
-                    group: group,
+                    group: group, sourceAuthEpoch: snapshot.sourceAuthEpoch,
                     rowIndex: idx + 1,
                     workspacePrefix: showWorkspace ? group.workspaceLabel : nil,
                     titleText: resolvedTitle(for: group.session, snapshot: snapshot),
@@ -1134,14 +1138,15 @@ struct SessionTabView: View {
                     onCollapseMore: { dispatchDeck(.collapseMore(parentKey: sk, projection: projection)) },
                     onOpenReplay: {
                         if let orphan = group.orphanDelegation {
+                            let fp = DelegationActionFingerprint(item: orphan, sourceAuthEpoch: snapshot.sourceAuthEpoch)
                             if orphan.rootSessionKey != nil || orphan.parentSessionKey != nil {
-                                openVerifiedDelegationReplay(fingerprint: orphan.actionFingerprint)
+                                openVerifiedDelegationReplay(fingerprint: fp)
                             } else if orphan.verifiedThreadId != nil,
                                       !SessionLogic.isSyntheticTemporarySessionId(orphan.verifiedThreadId!),
                                       snapshot.enabledSources.contains(orphan.childSource) {
-                                openVerifiedStandaloneReplay(fingerprint: orphan.actionFingerprint)
+                                openVerifiedStandaloneReplay(fingerprint: fp)
                             } else {
-                                openVerifiedDelegationReplay(fingerprint: orphan.actionFingerprint)
+                                openVerifiedDelegationReplay(fingerprint: fp)
                             }
                         } else {
                             openSessionReplay(group.session)
@@ -1240,7 +1245,7 @@ struct SessionTabView: View {
                 switch primary {
                 case .parent: _ = sessionStore.jumpToVerifiedDelegationParent(for: childBaseFp)
                 case .codex: sessionStore.openDelegationInCodexApp(key: child.key, fingerprint: childBaseFp)
-                case .copy(let action): copyAction(action, item: child, row: cRowKey)
+                case .copy(let action): copyAction(action, item: child, row: cRowKey, epoch: snapshot.sourceAuthEpoch)
                 case .starting, .none: break
                 }
             },
@@ -1393,6 +1398,7 @@ private struct LiveTabLifecycleModifier: ViewModifier {
 
 private struct ParentSessionRow: View {
     let group: LiveRootGroupProjection
+    let sourceAuthEpoch: UInt64
     let rowIndex: Int
     let workspacePrefix: String?
     let titleText: String
@@ -1613,9 +1619,10 @@ private struct ParentSessionRow: View {
         .overlay(alignment: .leading) { if isSelected { Rectangle().fill(focusTint).frame(width: 1.5) } }
 
         let visibleCopyable: [(child: DelegationItem, fp: DelegationActionFingerprint, action: LiveCopyAction)] = group.visibleChildren.compactMap { child in
-            guard let cmd = child.actionCapability.copyableCommand,
+            guard !child.protectionState.blocksMutatingCommands,
+                  let cmd = child.actionCapability.copyableCommand,
                   let act = liveCopyAction(for: child.actionCapability) else { return nil }
-            return (child, child.actionFingerprint(expectedCommand: cmd), act)
+            return (child, DelegationActionFingerprint(item: child, expectedCommand: cmd, sourceAuthEpoch: sourceAuthEpoch), act)
         }
         let showNewDesktopMenu = (session.source == .antigravity && surfaceBadge == .desktop)
         let hasAnyContextMenu = canCopyCompact || !visibleCopyable.isEmpty || showNewDesktopMenu
@@ -1834,12 +1841,6 @@ private struct ParentSessionRow: View {
     }
 }
 
-private func codexLinkHelp(_ item: DelegationItem, _ loc: Localizer) -> String {
-    guard item.state == .running else { return loc("delegationCodexHelp") }
-    if case .copyTakeover = item.actionCapability { return loc("delegationCodexRisk") }
-    return loc("delegationCodexViewOnly")
-}
-
 // MARK: - Tree-Nested Delegation Child Row (382pt Net Width, 32pt Compact Height)
 
 private struct DelegationChildRow: View {
@@ -2021,7 +2022,7 @@ private struct DelegationChildRow: View {
 
             Spacer().frame(width: 6)
 
-            // Sibling 2: Always-visible Primary Action Button (64×24pt hit target, NEVER hover-only!)
+            // Manual takeover needs extra width for its English label.
             primaryActionControl(feedback: primaryFeedback)
 
             Spacer().frame(width: 4)
@@ -2067,7 +2068,7 @@ private struct DelegationChildRow: View {
                     .lineLimit(1).minimumScaleFactor(0.84)
             }
             .padding(.horizontal, 4)
-            .frame(width: 64, height: 24)
+            .frame(width: action == .handoffOnly && loc.language == .en ? 96 : 64, height: 24)
             .background(
                 feedback?.outcome == .copied
                     ? theme.signalGreen.opacity(theme.isDark ? 0.18 : 0.12)
@@ -2103,7 +2104,7 @@ private struct DelegationChildRow: View {
         case .parent, .codex:
             let tint = primary == .parent ? theme.signalAmber : theme.accent
             let help = primary == .parent ? loc("delegationDetailJumpParent")
-                : codexLinkHelp(item, loc)
+                : loc(item.codexLinkTooltipKey())
             let btn = monoText(loc(primary == .parent ? "delegationActionJumpParent" : "delegationCodex"), 7.6, weight: .semibold, color: hovered ? theme.invertedInk : tint, tracking: 0.2)
                 .lineLimit(1).minimumScaleFactor(0.84)
                 .padding(.horizontal, 4)
@@ -2171,6 +2172,24 @@ private struct DelegationChildRow: View {
 
 // MARK: - Single Inline Delegation Detail Drawer (Fixed-Rhythm, ImageRenderer-Safe)
 
+/// Shared by both drawer styles. Recommendations never add a visible row.
+struct DelegationMetadataHint: ViewModifier {
+    let text: String
+    let recommended: Bool
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var isStatic
+
+    func body(content: Content) -> some View {
+        let hint = loc("delegationHandoffRecommended")
+        let label = recommended ? text + " · " + hint : text
+        if recommended && !isStatic {
+            content.accessibilityLabel(label).help(hint)
+        } else {
+            content.accessibilityLabel(label)
+        }
+    }
+}
+
 private struct DelegationDetailDrawer: View {
     let item: DelegationItem
     let continueVerticalRail: Bool
@@ -2221,11 +2240,13 @@ private struct DelegationDetailDrawer: View {
 
     // Preserve the chip position when hovering between commands with different risks.
     private var hideCommandRisk: Bool {
-        !canOpenCodex && (previewAction == .watch || previewAction == .steer)
+        !item.isReadOnlyMode && !canOpenCodex && (previewAction == .watch || previewAction == .steer)
     }
 
     private var riskNoteText: String? {
-        if canOpenCodex && item.state == .running { return codexLinkHelp(item, loc) }
+        if let key = item.readOnlyTakeoverNoteKey { return loc(key) }
+        if item.protectionState.blocksMutatingCommands { return nil }
+        if canOpenCodex && item.state == .running { return loc(item.codexLinkTooltipKey()) }
         switch item.actionCapability {
         case .copyTakeover:    return loc("delegationRiskTakeover")
         case .copyHandoffOnly: return loc("delegationRiskHandoffOnly")
@@ -2239,8 +2260,37 @@ private struct DelegationDetailDrawer: View {
     }
 
     private var primaryCommandPreview: String? {
-        previewAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) }
-            ?? item.actionCapability.copyableCommand ?? item.handoffOnlyCommand ?? item.watchCommand
+        item.drawerCommand(preview: previewAction)
+    }
+
+    private var protectionColor: Color {
+        switch item.protectionState {
+        case .quarantined, .malformed: return theme.signalRed
+        case .stopUnconfirmed, .takeoverPending, .humanHeld: return theme.signalAmber
+        case .handedBack, .normal: return theme.inkMuted
+        }
+    }
+
+    @ViewBuilder private var delegationDetails: some View {
+        if let badge = item.protectionBadgeKey, let note = item.protectionNoteKey {
+            HStack(spacing: 6) {
+                DiamondTagBadge(text: loc(badge), color: protectionColor, fontSize: 7, showDiamond: false)
+                    .fixedSize()
+                Text(loc(note)).font(.system(size: 8.2)).foregroundColor(theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(minHeight: 24)
+        }
+        let metadata = item.compactMetadata(localize: loc.callAsFunction)
+        if !metadata.text.isEmpty {
+            monoText(metadata.text, 8, weight: .medium, color: theme.accentSecondary)
+                .lineLimit(1).truncationMode(.tail).frame(height: 12)
+                .modifier(DelegationMetadataHint(text: metadata.text, recommended: metadata.handoffRecommended))
+        }
+        if let lineage = item.compactLineage {
+            monoText(loc(lineage.prefixKey) + " " + lineage.shortJobId, 8, color: theme.inkMuted)
+                .lineLimit(1).truncationMode(.middle).frame(height: 12)
+        }
     }
 
     var body: some View {
@@ -2262,6 +2312,7 @@ private struct DelegationDetailDrawer: View {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     DiamondTagBadge(text: stateBadgeText, color: accentColor, fontSize: 6.8, showDiamond: false, tracking: 0.35)
                         .fixedSize()
+                        .modifier(DelegationMetadataHint(text: stateBadgeText, recommended: item.handoffHintWithoutStrip))
                     monoText("R\(item.round)", 7.8, weight: .semibold, color: theme.inkSecondary, tabular: true)
                         .fixedSize()
                     Text(item.title ?? item.childSource.displayName)
@@ -2278,6 +2329,8 @@ private struct DelegationDetailDrawer: View {
                             .frame(maxWidth: 110, alignment: .trailing)
                     }
                 }
+
+                delegationDetails
 
                 // Redacted activity or error summary
                 if let err = item.errorSummary, !err.isEmpty {
@@ -2317,7 +2370,7 @@ private struct DelegationDetailDrawer: View {
                 if observeStream && !isStaticRender && item.manifestDir != nil {
                     DelegationStreamBox(store: sessionStore, key: item.key, epoch: epoch,
                                         showEmpty: item.backend == "app-server" && item.state == .running)
-                        .id(item.key).id(epoch)
+                        .id(item.key).id(epoch).id(item.runId).id(item.backend)
                 }
 
                 // Normalized command preview + explicit risk note
@@ -2342,16 +2395,10 @@ private struct DelegationDetailDrawer: View {
                 }
 
                 navigationRow
-                if item.watchCommand != nil || primaryCommandPreview != nil {
+                if !item.drawerCopyActions.isEmpty {
                     HStack(spacing: 5) {
-                        if item.watchCommand != nil { copyChip(.watch, "delegationCopyWatch") }
-                        if item.steerCommand != nil { copyChip(.steer, "delegationCopySteer") }
-                        switch item.actionCapability {
-                        case .copyTakeover: copyChip(.takeover, "delegationCopyTakeover")
-                        case .copyResume: copyChip(.resume, "delegationCopyResume")
-                        case .copyHandoffOnly, .awaitingThread:
-                            if item.handoffOnlyCommand != nil { copyChip(.handoffOnly, "delegationCopyHandoff") }
-                        default: EmptyView()
+                        ForEach(item.drawerCopyActions, id: \.self) { action in
+                            copyChip(action, action.delegationLabelKey)
                         }
                     }
                 }
@@ -2379,7 +2426,7 @@ private struct DelegationDetailDrawer: View {
     private var navigationRow: some View {
         HStack(spacing: 4) {
             if canOpenCodex {
-                navChip("delegationCodex", help: codexLinkHelp(item, loc),
+                navChip("delegationCodex", help: loc(item.codexLinkTooltipKey()),
                         tint: theme.accent, action: onCodex)
             }
             if item.parentSessionKey != nil {
@@ -2404,9 +2451,10 @@ private struct DelegationDetailDrawer: View {
     private func copyChip(_ action: LiveCopyAction, _ key: String) -> some View {
         let outcome = copyFeedback?.action == action ? copyFeedback?.outcome : nil
         let command = SessionLogic.resolvedCopyCommand(for: item, action: action) ?? ""
+        let help = action == .steer ? loc("delegationSteerTemplateHelp") : command
         return DrawerActionChip(
             token: "drawer-\(key)-\(item.key.jobId)-\(item.round)", icon: outcome == nil ? "doc.on.doc" : nil,
-            label: feedbackLabel(defaultLabel: loc(key), outcome: outcome), a11yLabel: loc(key) + " · " + command,
+            label: feedbackLabel(defaultLabel: loc(key), outcome: outcome), a11yLabel: loc(key) + " · " + help,
             tint: feedbackTint(defaultTint: theme.inkPrimary, outcome: outcome), emphasized: outcome == .copied,
             monitorState: monitorState, action: { onCopy(action) },
             onHoverAction: { active in
@@ -2462,7 +2510,7 @@ private struct DelegationStreamBox: View {
                         HStack(spacing: 5) {
                             monoText(entry.kind.rawValue, 7, weight: .semibold, color: theme.accent)
                                 .frame(width: 30, alignment: .leading)
-                            Text(verbatim: entry.summary).font(.mono(8)).foregroundColor(theme.inkSecondary)
+                            Text(verbatim: entry.localizedSummaryKey.map(loc.callAsFunction) ?? entry.summary).font(.mono(8)).foregroundColor(theme.inkSecondary)
                                 .lineLimit(1).truncationMode(.tail)
                         }
                     }

@@ -277,7 +277,7 @@ final class SessionStore: ObservableObject {
         assign(\.activeRelayEdges, status.activeRelayEdges)
         let projection = LiveProjection.build(
             resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
-            filter: .all, activeSources: activeSources
+            filter: .all, activeSources: activeSources, sourceAuthEpoch: snapshot.sourceAuthEpoch
         )
         assign(\.filteredLiveCount, projection.filteredLiveCount)
     }
@@ -507,24 +507,15 @@ final class SessionStore: ObservableObject {
         dispatchReplay(.refreshKeepingTarget(force: force, now: Date()))
     }
 
-    /// Legacy fingerprints omit the epoch. An explicit epoch must still authorize this action.
-    private func verifyDelegationEpoch(_ fingerprint: DelegationActionFingerprint) -> Bool {
-        guard fingerprint.sourceAuthEpoch == nil || fingerprint.sourceAuthEpoch == sourceAuthEpoch else {
-            setJumpHint("taskUpdated")
-            return false
-        }
-        return true
-    }
-
     /// Re-verifies the immutable delegation fingerprint against the latest live snapshot, opens AGY combined replay
     /// (root first, verified parent fallback), and seeks to the exact dispatch beam matching `(source, jobId, round)`.
     @discardableResult
     func openBlackBoxForDelegation(_ fingerprint: DelegationActionFingerprint) -> Bool {
-        guard verifyDelegationEpoch(fingerprint) else { return false }
         switch SessionLogic.verifyDelegationReplayTarget(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedOpenReplay(let target, _):
             invalidateReplayNavigation()
@@ -598,11 +589,11 @@ final class SessionStore: ObservableObject {
         for fingerprint: DelegationActionFingerprint,
         onVerifiedOpen: (() -> Void)? = nil
     ) -> Bool {
-        guard verifyDelegationEpoch(fingerprint) else { return false }
         switch SessionLogic.verifyDelegationReplayTarget(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedOpenReplay(let target, let current):
             guard let standalone = target.standaloneChildMissionId,
@@ -632,7 +623,8 @@ final class SessionStore: ObservableObject {
                       case .verifiedOpenReplay(let liveTarget, _) = SessionLogic.verifyDelegationReplayTarget(
                         fingerprint: fingerprint,
                         currentResolution: self.liveSnapshot.resolution,
-                        enabledSources: self.enabledSources
+                        enabledSources: self.enabledSources,
+                        currentSourceAuthEpoch: ticket.authEpoch
                       ),
                       let liveStandalone = liveTarget.standaloneChildMissionId,
                       liveStandalone == standalone else {
@@ -750,20 +742,14 @@ final class SessionStore: ObservableObject {
     ) async {
         let reader = DelegationTailReader()
         let box = replayGenBox
-        func manifestRunId() -> String? {
-            lastDelegationManifests.first {
-                $0.childSource == key.childSource && $0.jobId == key.jobId && $0.round == key.round
-            }?.runId
-        }
         while !Task.isCancelled, epoch == sourceAuthEpoch, enabledSources.contains(key.childSource),
               let item = liveSnapshot.resolution.itemByKey[key], let root = item.manifestDir {
-            let currentRunId = manifestRunId()
-            let entries = await reader.preview(root: root, key: key, backend: item.backend, runId: currentRunId) {
+            let entries = await reader.preview(root: root, key: key, backend: item.backend, runId: item.runId) {
                 box.matchesAuthEpoch(epoch)
             }
             guard !Task.isCancelled, epoch == sourceAuthEpoch, enabledSources.contains(key.childSource),
                   let latestItem = liveSnapshot.resolution.itemByKey[key], latestItem.manifestDir == root else { return }
-            guard latestItem.backend == item.backend, manifestRunId() == currentRunId else { continue }
+            guard latestItem.backend == item.backend, latestItem.runId == item.runId else { continue }
             update(entries)
             do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
         }
@@ -771,12 +757,12 @@ final class SessionStore: ObservableObject {
 
     /// Re-verifies full immutable `DelegationActionFingerprint` before copying.
     func verifiedCopyCommand(for fingerprint: DelegationActionFingerprint, action: LiveCopyAction) -> String? {
-        guard verifyDelegationEpoch(fingerprint) else { return nil }
         switch SessionLogic.verifyDelegationCopyAction(
             fingerprint: fingerprint,
             action: action,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedCopy(let cmd):
             return cmd
@@ -799,10 +785,10 @@ final class SessionStore: ObservableObject {
     /// Re-verifies full fingerprint and secondary-focuses parent AGY session (no markSeen, preserves panel open) (P0-04/P0-05).
     @discardableResult
     func jumpToVerifiedDelegationParent(for fingerprint: DelegationActionFingerprint) -> Bool {
-        guard verifyDelegationEpoch(fingerprint) else { return false }
         switch SessionLogic.verifyDelegationJumpParent(
             fingerprint: fingerprint,
-            currentResolution: liveSnapshot.resolution
+            currentResolution: liveSnapshot.resolution,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedJumpParent(let parentKey):
             return focusSession(sessionKey: parentKey, intent: .secondaryFocus)
@@ -847,11 +833,11 @@ final class SessionStore: ObservableObject {
     /// Secondary-focuses an interactive delegated child only after full fingerprint re-verification (P0-04/P0-05).
     @discardableResult
     func focusInteractiveChild(for fingerprint: DelegationActionFingerprint) -> Bool {
-        guard verifyDelegationEpoch(fingerprint) else { return false }
         switch SessionLogic.verifyDelegationFocusChild(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedFocusChild(let ck):
             guard hasInteractiveTarget(for: ck) else {
@@ -1120,10 +1106,12 @@ private final class DelegationTailReader: @unchecked Sendable {
                 return true
             }
             guard complete, authorized() else { return unavailable() }
-            if DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: candidate.kind, round: key.round) {
-                bytes = DelegationTailPolicy.filterJSONLForExplicitRound(bytes, expectedRound: key.round)
-            }
-            let entries = SessionLogic.parseDelegationStreamTail(data: bytes, maxEntries: 5, round: key.round)
+            let entries = SessionLogic.parseDelegationStreamTail(
+                data: bytes, maxEntries: 5, round: key.round,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(
+                    fileKind: candidate.kind, round: key.round
+                )
+            )
             cache = (stamp, entries)
             return entries
         }

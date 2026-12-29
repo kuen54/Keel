@@ -99,19 +99,21 @@ enum AppFS {
         let device: UInt64
         let inode: UInt64
         let size: Int64
-        let mtime: Double
+        let mtimeSec, mtimeNsec: Int64
+        var mtime: Double { Double(mtimeSec) + Double(mtimeNsec) / 1e9 }
 
         fileprivate init(_ st: Darwin.stat) {
             device = UInt64(UInt32(bitPattern: st.st_dev))
             inode = st.st_ino
             size = st.st_size
-            mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+            mtimeSec = Int64(st.st_mtimespec.tv_sec)
+            mtimeNsec = Int64(st.st_mtimespec.tv_nsec)
         }
     }
 
     enum BoundedFileReadResult: Equatable, Sendable {
-        case ok(data: Data, device: UInt64, inode: UInt64, size: Int64, mtime: Double)
-        case oversized(device: UInt64, inode: UInt64, size: Int64, mtime: Double)
+        case ok(data: Data, stamp: PinnedFileStamp)
+        case oversized(PinnedFileStamp)
         case rejected, missing, transientError
 
         fileprivate static func openFailure(_ error: Int32) -> Self {
@@ -209,7 +211,7 @@ enum AppFS {
         guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else { return .rejected }
         let stamp = PinnedFileStamp(st)
         if stamp.size > Int64(maxBytes) {
-            return .oversized(device: stamp.device, inode: stamp.inode, size: stamp.size, mtime: stamp.mtime)
+            return .oversized(stamp)
         }
 
         var data = Data(capacity: Int(stamp.size))
@@ -225,16 +227,17 @@ enum AppFS {
             }
             if count == 0 { break }
             if count > remaining {
-                // If it shrank again, keep the observed lower bound so the next stat forces a retry.
-                let latest = Darwin.fstat(fd, &st) == 0 ? PinnedFileStamp(st) : stamp
-                return .oversized(device: latest.device, inode: latest.inode,
-                                  size: max(latest.size, Int64(data.count) + Int64(count)), mtime: latest.mtime)
+                guard Darwin.fstat(fd, &st) == 0, st.st_size > maxBytes else { return .transientError }
+                return .oversized(PinnedFileStamp(st))
             }
             data.append(buffer, count: count)
         }
-        guard !data.isEmpty else { return .rejected }
-        guard Int64(data.count) == stamp.size else { return .transientError }
-        return .ok(data: data, device: stamp.device, inode: stamp.inode, size: stamp.size, mtime: stamp.mtime)
+        // An in-place edit violates the atomic writer contract, even at unchanged size.
+        guard Darwin.fstat(fd, &st) == 0 else { return .transientError }
+        let final = PinnedFileStamp(st)
+        if final.size > Int64(maxBytes) { return .oversized(final) }
+        guard final == stamp, Int64(data.count) == stamp.size else { return .transientError }
+        return .ok(data: data, stamp: stamp)
     }
 
     static func dbWalStamp(at path: String) -> DBWalStamp? {
