@@ -111,24 +111,21 @@ struct PilaV12TimeCostTokensTests {
 
 @Suite("Pila v4 · shared specimens")
 struct PilaSharedTests {
-    @Test func kpiGlyphs() throws {
-        let alphabet = "0123456789.,$%:−/"
-        let glyphs = alphabet.map { PilaDotStampFont.kpiLayout(for: String($0)) }
-        #expect(Set(glyphs.map(\.geometryDigest)).count == alphabet.count)
-        for glyph in glyphs {
-            #expect(glyph.pitch == 2.2 && glyph.dotDiameter == 1.6)
-            #expect(abs(glyph.height - 15.4) < 1e-10 && glyph.width == 11)
-            let bounds = try #require(glyph.inkBounds)
-            #expect(bounds.minX >= 0 && bounds.minY >= 0)
-            #expect(bounds.maxX <= glyph.width && bounds.maxY <= glyph.height)
-            #expect(glyph.points.map { $0.x - 0.8 }.min() == bounds.minX)
-            #expect(glyph.points.map { $0.y + 0.8 }.max() == bounds.maxY)
+    @Test func stampLayout() {
+        for text in ["OK", "SYNC", "429", "CACHED", "200 OK"] {
+            let stamp = PilaDotStampFont.glyphPoints(for: text)
+            #expect(stamp == PilaDotStampFont.glyphPoints(for: text.lowercased()))
+            #expect(stamp.width == text.count * 6 - 1 && stamp.height == 7)
+            #expect(Set(stamp.points).count == stamp.points.count)
+            for (index, character) in text.enumerated() {
+                let glyph = PilaDotStampFont.glyphPoints(for: String(character))
+                let offset = index * 6
+                let cell = stamp.points.filter { $0.col / 6 == index }
+                #expect(cell == glyph.points.map { PilaGridCoord(col: offset + $0.col, row: $0.row) })
+            }
         }
-        let kpi = PilaDotStampFont.kpiLayout(for: "$1,042.6")
-        #expect(kpi == PilaDotStampFont.kpiLayout(for: "$1,042.6"))
-        #expect(kpi.geometryDigest != PilaDotStampFont.kpiLayout(for: "$1,042.5").geometryDigest)
-        #expect(PilaDotStampFont.kpiLayout(for: "T/S").points == PilaDotStampFont.kpiLayout(for: " / ").points)
-        #expect(PilaDotStampFont.kpiLayout(for: "").inkBounds == nil)
+        #expect(PilaDotStampFont.glyphPoints(for: " ").points.isEmpty)
+        #expect(PilaDotStampFont.glyphPoints(for: "").points.isEmpty)
     }
 
     @Test func secondarySpecimens() throws {

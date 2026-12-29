@@ -5,7 +5,7 @@ import SwiftUI
 /// G2. The app uses ATSApplicationFontsPath. Only standalone renderers and tests
 /// need to register the two variable fonts explicitly, in their own process.
 enum PilaType: CaseIterable {
-    case title, heroValue, value, quiet, label, emphasis, micro, kpiUnit
+    case title, heroValue, value, quiet, label, emphasis, micro
 
     private static let faces = ["Geist-Medium", "GeistMono-Regular", "GeistMono-Medium"]
 
@@ -46,7 +46,7 @@ enum PilaType: CaseIterable {
     var lineHeight: CGFloat { isDisplay ? 24 : self == .micro ? 14 : 17 }
     var weight: NSFont.Weight {
         switch self {
-        case .title, .heroValue, .emphasis, .kpiUnit: return .medium
+        case .title, .heroValue, .emphasis: return .medium
         default: return .regular
         }
     }

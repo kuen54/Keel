@@ -1074,6 +1074,20 @@ struct PilaRenderHarness {
         }
     }
 
+    // The full panel accepts only ALL and RUN. Render DONE and filtered-empty
+    // directly, using the same contrast variants and metadata as all other pages.
+    func captureFilteredLive(_ suffix: String, deck: some View, expectedHeight: CGFloat) {
+        for increased in [false, true] {
+            let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch,
+                                 isIncreasedContrast: increased)
+            let page = deck.environment(\.agyTheme, theme).background(theme.pila.canvas)
+            let name = (notch ? "notch-pila-" : "pila-") + suffix + (increased ? "-contrast" : "")
+            let size = renderPilaPanel(name, page, to: dir, palette: palette, budget: budget, increased: increased)
+            precondition(size.width == AGYTheme.panelWidth && size.height <= budget &&
+                         abs(size.height - expectedHeight) <= 0.5, "Filtered LIVE geometry mismatch for \(name)")
+        }
+    }
+
     func captureGlyphs() {
         for increased in [false, true] {
             let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch,
@@ -1824,7 +1838,7 @@ private struct PilaMeasurement: Codable {
     var whitespace: [String: Double] = [:]
     var failures: [String] = []
 
-    mutating func audit(_ image: CGImage, _ meta: PilaMetadata, strict: Bool = false) throws {
+    mutating func audit(_ image: CGImage, _ meta: PilaMetadata, strict: Bool = true) throws {
         let pixels = try PilaPixels(image)
         let scale = meta.scale
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
@@ -1951,7 +1965,7 @@ private struct PilaAuditReport: Codable {
         }
     }
 
-    mutating func check(_ url: URL, reference: PilaMetadata? = nil, strict: Bool = false) {
+    mutating func check(_ url: URL, reference: PilaMetadata? = nil) {
         var measurement = PilaMeasurement(file: url.lastPathComponent)
         do {
             let meta = try reference ?? PilaMetadata.read(url)
@@ -1965,7 +1979,7 @@ private struct PilaAuditReport: Codable {
             if reference != nil && (image.width != 1080 || image.height != 1080) {
                 throw PilaAuditError("Calibration expects a 1080 × 1080 reference")
             }
-            try measurement.audit(image, meta, strict: strict && reference == nil)
+            try measurement.audit(image, meta, strict: reference == nil)
             if reference != nil {
                 // Part 0 reports pixel spans, not Keel point sizes. R3 also
                 // contains a smaller light on the map, separate from its header.
@@ -2051,11 +2065,34 @@ private enum PilaLint {
         ("system", #"\.\s*system\s*\("#), ("semibold", #"\.\s*semibold\b"#),
         ("bold", #"\.\s*bold\b"#), ("heavy", #"\.\s*heavy\b"#),
         ("systemImage", #"\bImage\s*\(\s*systemName\s*:"#),
-        ("sourceIcon", #"\bAgentSourceIcon\s*\("#), ("monoText", #"\bmonoText\s*\("#),
+        ("sourceIcon", #"\bAgentSourceIcon\s*(?:\.\s*init\s*)?\("#), ("monoText", #"\bmonoText\s*\("#),
+        ("kpiNumerals", #"\bPilaDotNumerals\s*(?:\.\s*init\s*)?\((?!\s*(?:layout|stamp)\s*:)"#),
+        ("kpiLayout", #"\bPilaDotStampFont\s*\.\s*kpiLayout\b"#),
+        ("kpiUnit", #"\bPilaType\s*\.\s*kpiUnit\b"#),
         ("shadow", #"\.\s*shadow\s*\("#), ("capsuleBackground", #"\bin\s*:\s*Capsule\s*\(\s*\)"#),
         ("capsuleFill", #"\bCapsule\s*\(\s*\)\s*\.\s*fill\b"#),
         ("legacy", #"\b(?:"# + legacy + #")\b"#)
     ]
+
+    // Work on masked UTF-16 so braces in comments and strings cannot change
+    // the scope, and offsets stay in the same units as NSRegularExpression.
+    private static func brandBody(in code: NSString) -> NSRange? {
+        let header = code.range(of: #"\bstruct\s+PilaBrandGlyphView\b\s*(?::[^{]+)?\{"#,
+                                options: .regularExpression)
+        guard header.location != NSNotFound else { return nil }
+        let start = NSMaxRange(header)
+        var depth = 1
+        for offset in start..<code.length {
+            switch code.character(at: offset) {
+            case 123: depth += 1 // {
+            case 125: // }
+                depth -= 1
+                if depth == 0 { return NSRange(location: start, length: offset - start) }
+            default: break
+            }
+        }
+        return nil
+    }
 
     static func scan(_ arguments: [String]) throws {
         let manager = FileManager.default
@@ -2077,32 +2114,28 @@ private enum PilaLint {
             let clean = NSMutableString(string: text)
             let range = NSRange(location: 0, length: source.length)
             let shared = URL(fileURLWithPath: file).resolvingSymlinksInPath() == whitelist
-            var allowed = [Int: Set<String>]()
+            var brandFallbackLines = Set<Int>()
             let lines = text.components(separatedBy: "\n")
             var origins = [0]
             for line in lines { origins.append(origins.last! + line.utf16.count + 1) }
             func lineIndex(_ offset: Int) -> Int { (origins.firstIndex { $0 > offset } ?? origins.count) - 1 }
             for match in ignored.matches(in: text, range: range) {
                 let part = source.substring(with: match.range)
-                let prefix = "// pila-lint: allow "
-                if shared, part.hasPrefix(prefix) {
+                if shared, part.trimmingCharacters(in: .whitespaces) == "// pila-lint: allow brandFallback" {
                     let line = lineIndex(match.range.location)
                     let code = source.substring(with: NSRange(location: origins[line], length: match.range.location - origins[line]))
                     let target = code.trimmingCharacters(in: .whitespaces).isEmpty ? line + 1 : line
-                    let rule = part.dropFirst(prefix.count).prefix(while: { !$0.isWhitespace })
-                    if rule == "brandFallback" {
-                        allowed[target, default: []].insert("sourceIcon")
-                    } else if rule != "sourceIcon" {
-                        allowed[target, default: []].insert(String(rule))
-                    }
+                    brandFallbackLines.insert(target)
                 }
                 clean.replaceCharacters(in: match.range, with: String(repeating: " ", count: match.range.length))
             }
+            let brand = shared ? brandBody(in: clean) : nil
             var hits: [(start: Int, message: String)] = []
             for (rule, regex) in rules {
                 for match in regex.matches(in: clean as String, range: range) {
                     let line = lineIndex(match.range.location)
-                    if allowed[line]?.contains(rule) == true { continue }
+                    if rule == "sourceIcon", brandFallbackLines.contains(line), let brand,
+                       NSLocationInRange(match.range.location, brand) { continue }
                     let column = match.range.location - origins[line] + 1
                     hits.append((match.range.location, "\(file):\(line + 1):\(column) [\(rule)] \(lines[line].trimmingCharacters(in: .whitespaces))"))
                 }
@@ -2118,7 +2151,7 @@ private enum PilaLint {
 @MainActor
 private enum PilaAuditCLI {
     static func run(_ arguments: [String]) throws -> Bool {
-        let strict = arguments.contains("--v41-strict")
+        // v4.1 checks are unconditional for Keel captures. Accept the old CLI alias.
         let args = arguments.filter { $0 != "--v41-strict" }
         guard let mode = args.first else { return false }
         if mode == "--pila-lint" {
@@ -2151,7 +2184,7 @@ private enum PilaAuditCLI {
             }
         } else {
             let names = try manager.contentsOfDirectory(atPath: dir.path).sorted()
-            for name in names where name.lowercased().hasSuffix(".png") { report.check(dir.appendingPathComponent(name), strict: strict) }
+            for name in names where name.lowercased().hasSuffix(".png") { report.check(dir.appendingPathComponent(name)) }
             if report.images.isEmpty { report.failures.append("No Light 2× captures") }
             for name in names where name.hasSuffix(".png.pila-meta.json") {
                 if !names.contains(String(name.dropLast(".pila-meta.json".count))) {
@@ -2702,24 +2735,15 @@ private extension PilaAuditCLI {
             return cropped
         }
         func panel(_ name: String) -> URL { source.appendingPathComponent("pila-\(name).png") }
-        func card(_ name: String, _ ids: String..., fallback: [String] = []) throws -> CGImage {
+        func card(_ name: String, _ ids: String..., requiring hero: String? = nil) throws -> CGImage {
             let url = panel(name)
             let meta = try PilaMetadata.read(url)
-            let available = Set(meta.faces.map(\.id))
-            let chosen = !fallback.isEmpty && available.isDisjoint(with: ids) ? fallback : ids
-            let faces = meta.faces.filter { chosen.contains($0.id) }
-            guard meta.palette == "light", meta.scale == 2, faces.count == chosen.count,
-                  Set(faces.map(\.id)) == Set(chosen) else {
-                throw PilaAuditError("Missing or duplicate Light 2× faces for \(name) \(chosen)")
+            let required = ids + (hero.map { [$0] } ?? [])
+            guard meta.palette == "light", meta.scale == 2,
+                  required.allSatisfy({ id in meta.faces.filter { $0.id == id }.count == 1 }) else {
+                throw PilaAuditError("Missing or duplicate Light 2× faces for \(name) \(required)")
             }
-            var frame = faces.reduce(CGRect.null) { $0.union($1.frame) }
-            // A side-by-side deck may register live.deck on just the lamp
-            // half. Include the other half with the same vertical extent.
-            if chosen == ["live.deck"], frame.width < 396 {
-                for face in meta.faces where face.frame.minY == frame.minY && face.frame.height == frame.height {
-                    frame = frame.union(face.frame)
-                }
-            }
+            let frame = meta.faces.filter { ids.contains($0.id) }.reduce(CGRect.null) { $0.union($1.frame) }
             guard abs(frame.width - 396) < 0.01 else { throw PilaAuditError("Incomplete card for \(name)") }
             return try crop(pilaImage(url), frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale)))
         }
@@ -2736,14 +2760,14 @@ private extension PilaAuditCLI {
         }
         let keel = try [
             card("cost", "cost.hero", "cost.daily"),
-            card("session", "live.deck", fallback: ["live-halftone", "live-readout"]),
-            card("session-detail-expanded", "live.sessions", fallback: ["live-workspace-0"]),
-            card("tokens", "tokens.cache", fallback: ["tokens.hero"]),
+            card("session", "live.deck.field", "live.deck"),
+            card("session-detail-expanded", "live-sessions"),
+            card("tokens", "tokens.cache", requiring: "tokens.hero"),
             shell,
-            card("session-empty", "live.empty", fallback: ["live-empty"]),
-            card("time-week", "time.hero", "time.field", fallback: ["time-week-hero", "time-week-field"]),
+            card("session-empty", "live-empty"),
+            card("time-week", "time.hero", "time-week-field"),
             card("tokens", "tokens.matrix"),
-            card("plan", "plan.quota", "plan.secondary", fallback: ["plan-primary-dials", "plan-primary-ledger"])
+            card("plan", "plan.quota", "plan.ledger")
         ]
         // R2's nine-state register, excluding the crosshair field used in P6.
         let sendingList = try crop(originals[1], CGRect(x: 500, y: 350, width: 257, height: 182))

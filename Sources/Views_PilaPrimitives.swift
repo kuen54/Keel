@@ -492,7 +492,6 @@ extension View {
 }
 
 struct PilaOrb: View {
-    enum Size { case card, inline, micro }
     let candidate: PilaOrbCandidate
     let cardWidth: CGFloat
 
@@ -506,10 +505,6 @@ struct PilaOrb: View {
             self.candidate = candidate
         }
         self.cardWidth = cardWidth
-    }
-
-    init(candidate: PilaOrbCandidate, size: Size) {
-        self.init(candidate: candidate, role: size == .card ? .lamp : size == .inline ? .inline : .micro)
     }
 
     @Environment(\.telemetryStaticRender) private var isStatic
@@ -1062,7 +1057,6 @@ struct PilaHalftonePath: View {
 
 struct PilaBarcode: View {
     let layout: PilaBarcodeLayout
-    var candidate: PilaOrbCandidate?
     var accentIndex: Int? = nil
     var accentColor: Color? = nil
     var accentFaceId: String? = nil
@@ -1223,15 +1217,12 @@ struct PilaBarcode: View {
             if isStatic, let accent {
                 GeometryReader { proxy in
                     let origin = proxy.frame(in: .global).origin
-                    let face = accentFaceId ?? candidate?.faceId ?? "barcode"
+                    let face = accentFaceId ?? "barcode"
                     Color.clear.preference(key: PilaAccentRegistry.self, value: [
                         .init(id: face + "." + accent.slot.dayKey, faceId: face, semantic: accentSemantic ?? "barcode",
                               rect: accent.rect.offsetBy(dx: origin.x, dy: origin.y))
                     ])
                 }
-            }
-            if let candidate, let peak = layout.peakSlot {
-                PilaOrb(candidate: candidate, size: .inline).position(x: peak.centerX, y: peak.topY)
             }
         }
         .frame(width: layout.availableWidth, height: band + (layout.labels.isEmpty ? 0 : 17), alignment: .topLeading)
@@ -1304,37 +1295,29 @@ struct PilaHatchTrack: View {
 }
 
 struct PilaDotNumerals: View {
-    private let text: String
-    private let unit: String?
-    private let dial: PilaDotNumeralLayout?
-    private let stamp: PilaDotStampFont.Layout?
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-
-    init(_ text: String, unit: String? = nil) {
-        self.text = text.replacingOccurrences(of: "-", with: "−")
-        self.unit = unit
-        dial = nil
-        stamp = nil
+    private enum Content {
+        case stamp(PilaDotStampFont.Layout)
+        case dial(PilaDotNumeralLayout)
     }
+
+    private let text: String
+    private let content: Content
+    @Environment(\.agyTheme) private var theme
 
     init(stamp: String) {
         text = stamp
-        unit = nil
-        dial = nil
-        self.stamp = PilaDotStampFont.glyphPoints(for: stamp)
+        content = .stamp(PilaDotStampFont.glyphPoints(for: stamp))
     }
 
     init(layout: PilaDotNumeralLayout) {
         text = String(layout.value) + (layout.percentDots.isEmpty ? "" : "%")
-        unit = nil
-        dial = layout
-        stamp = nil
+        content = .dial(layout)
     }
 
     var body: some View {
         Group {
-            if let dial {
+            switch content {
+            case .dial(let dial):
                 Canvas { context, _ in
                     for dot in dial.digitDots {
                         context.fill(Path(ellipseIn: pilaCircle(dot.x, dot.y, dot.diameter)), with: .color(theme.pila.ink))
@@ -1343,7 +1326,7 @@ struct PilaDotNumerals: View {
                         context.fill(Path(ellipseIn: pilaCircle(dot.x, dot.y, dot.diameter)), with: .color(theme.pila.inkFaint))
                     }
                 }.frame(width: dial.dialDiameter, height: dial.dialDiameter)
-            } else if let stamp {
+            case .stamp(let stamp):
                 Canvas { context, _ in
                     for point in stamp.points {
                         let x = (Double(point.col) + 0.5) * 1.6
@@ -1351,24 +1334,10 @@ struct PilaDotNumerals: View {
                         context.fill(Path(ellipseIn: pilaCircle(x, y, 1.1)), with: .color(theme.pila.inkFaint))
                     }
                 }.frame(width: Double(stamp.width) * 1.6, height: 11.2)
-            } else {
-                let layout = PilaDotStampFont.kpiLayout(for: text)
-                HStack(alignment: .bottom, spacing: 5) {
-                    Canvas { context, _ in
-                        for point in layout.points {
-                            context.fill(Path(ellipseIn: pilaCircle(point.x, point.y, layout.dotDiameter)),
-                                         with: .color(theme.pila.ink))
-                        }
-                    }.frame(width: layout.width, height: layout.height)
-                    if let unit {
-                        PilaType.kpiUnit.text(PilaType.uppercase(unit, language: loc.language), language: loc.language)
-                            .foregroundStyle(theme.pila.ink).fixedSize()
-                    }
-                }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: text + (unit.map { " " + $0 } ?? "")))
+        .accessibilityLabel(Text(verbatim: text))
     }
 }
 

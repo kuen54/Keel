@@ -149,13 +149,13 @@ extension PilaRenderHarness {
                                           budget: contentBudget, hasTopology: signature.hasPilaTopology),
                                       previewSnapshot: preview, initialFilter: status, initialExpandedDetailKey: detail)
                 .environment(\.localizer, loc)
-                .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
                 .environment(\.telemetryStaticRender, true)
                 .environment(\.displayScale, 2)
             if (status == .done || status == .waiting) && preview.titlesByKey == snapshot.titlesByKey {
-                captureFilteredLive(status == .done ? name : "session-filtered-empty", deck: deck)
+                captureFilteredLive(status == .done ? name : "session-filtered-empty", deck: deck, expectedHeight: expected)
             }
-            let renderer = ImageRenderer(content: deck)
+            let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch)
+            let renderer = ImageRenderer(content: deck.environment(\.agyTheme, theme))
             renderer.scale = 2
             let measured = renderer.nsImage!.size
             precondition(measured.width == AGYTheme.panelWidth, "Live width mismatch for \(name)")
@@ -281,48 +281,6 @@ extension PilaRenderHarness {
                             sourceAuthEpoch: sessions.liveSnapshot.sourceAuthEpoch))
         precondition(sessions.liveSnapshot.resolution == resolution)
         return store
-    }
-
-    private struct FilteredLiveMetadata: Encodable {
-        let palette: String
-        let scale = 2
-        var faces = [PilaFaceRegistry.Record]()
-        var orbs = [PilaOrbRegistry.Record]()
-        var accents = [PilaAccentRegistry.Record]()
-    }
-
-    // The shared panel fixture accepts only ALL and RUN. Capture the same
-    // SessionTabView directly for DONE and the filtered-empty reset card.
-    private func captureFilteredLive(_ suffix: String, deck: some View) {
-        let name = (notch ? "notch-pila-" : "pila-") + suffix
-        let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch)
-        let page = deck.background(theme.pila.canvas)
-        var candidates = [PilaOrbCandidate]()
-        let probe = ImageRenderer(content: page.overlayPreferenceValue(PilaOrbCandidatesKey.self) { values in
-            let _ = candidates = values
-            Color.clear
-        })
-        probe.scale = 2
-        precondition(probe.cgImage != nil)
-        let grants = PilaOrbBudget.grants(for: candidates)
-        var meta = FilteredLiveMetadata(palette: notch ? "notch" : dark ? "dark" : "light")
-        let capture = page.environment(\.pilaOrbGrants, grants)
-            .overlayPreferenceValue(PilaFaceRegistry.self) { values in
-                let _ = meta.faces = values
-                Color.clear
-            }
-            .overlayPreferenceValue(PilaOrbRegistry.self) { values in
-                let _ = meta.orbs = values
-                Color.clear
-            }
-            .overlayPreferenceValue(PilaAccentRegistry.self) { values in
-                let _ = meta.accents = values
-                Color.clear
-            }
-        let size = render(name, capture, to: dir, maxHeightBudget: budget)
-        precondition(size.height <= budget && Set(meta.orbs.map(\.id)) == grants)
-        let path = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
-        try! JSONEncoder().encode(meta).write(to: path, options: .atomic)
     }
 
     private func validateSelectors() {

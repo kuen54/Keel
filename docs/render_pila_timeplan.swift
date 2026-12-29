@@ -233,8 +233,12 @@ extension PilaRenderHarness {
         ])
         precondition(pair.planSourceSummaries(now: now).map(\.activeWindows.count) == [1, 2, 1])
         let collapsed = PanelHeightKey.make(store: pair)
+        precondition(collapsed.pilaPlanDetail == nil && collapsed.shouldPersistToMemory)
         pair.pilaPlanPrimarySource = .codex
-        precondition(PanelHeightKey.make(store: pair) == collapsed)
+        let expanded = PanelHeightKey.make(store: pair)
+        // The quota layout stays fixed while the detail uses a transient height key.
+        precondition(expanded.planBucket == collapsed.planBucket && expanded.pilaPlanDetail == .codex)
+        precondition(expanded != collapsed && !expanded.shouldPersistToMemory)
         capture("plan-expanded", pair)
         checkFaces("plan-expanded", ids: ["plan.quota", "plan.ledger", "plan-detail"], lamp: .mint)
         let redacted = staticPlanImage(pair, at: now)

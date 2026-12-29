@@ -245,47 +245,6 @@ public enum PilaDotStampFont {
         }
         return Layout(points: points, width: max(0, upper.count * 6 - 1), height: 7)
     }
-
-    public struct InkBounds: Hashable, Sendable {
-        public let minX, minY, maxX, maxY: Double
-    }
-
-    public struct KPILayout: Hashable, Sendable {
-        public let points: [PilaPoint2D]
-        public let width, height, pitch, dotDiameter: Double
-        public let inkBounds: InkBounds?
-        public let geometryDigest: UInt64
-    }
-
-    /// Unit text is laid out separately. Preserve the advance of a missing
-    /// glyph, so a partially supported readout cannot concatenate two numbers.
-    public static func kpiLayout(for text: String) -> KPILayout {
-        let pitch = 2.2, diameter = 1.6
-        let alphabet = "0123456789.,$%:−/-"
-        let grid = glyphPoints(for: String(text.map { alphabet.contains($0) ? $0 : " " }))
-        var digest = PilaGeometryDigest()
-        digest.combine(grid.width)
-        digest.combine(pitch)
-        digest.combine(diameter)
-        let points = grid.points.map { dot in
-            digest.combine(dot.col)
-            digest.combine(dot.row)
-            return PilaPoint2D(x: (Double(dot.col) + 0.5) * pitch, y: (Double(dot.row) + 0.5) * pitch)
-        }
-        let bounds = points.first.map { first -> InkBounds in
-            var left = first.x, top = first.y, right = first.x, bottom = first.y
-            for dot in points.dropFirst() {
-                left = min(left, dot.x)
-                top = min(top, dot.y)
-                right = max(right, dot.x)
-                bottom = max(bottom, dot.y)
-            }
-            return .init(minX: left - diameter / 2, minY: top - diameter / 2,
-                         maxX: right + diameter / 2, maxY: bottom + diameter / 2)
-        }
-        return KPILayout(points: points, width: Double(grid.width) * pitch, height: Double(grid.height) * pitch,
-                         pitch: pitch, dotDiameter: diameter, inkBounds: bounds, geometryDigest: digest.value)
-    }
 }
 
 // MARK: - Stable artwork identities
