@@ -395,12 +395,21 @@ private struct PilaPlanSection {
     }
 
     var detailHeight: CGFloat {
-        let account: CGFloat = source == .codex
-            ? (showsLogin ? 24 : summary.updatedAt == nil ? 0 : 17) + (expandedLogin ? 17 : 0)
-            : (summary.isOfflineCached || CoreKit.nonEmpty(quota?.accountEmail) != nil ? 17 : 0)
-        let body: CGFloat = windows.primary.isEmpty
-            ? 16 + 128 + (column.action(at: deck.now) == nil ? 0 : 24)
-            : (windows.primary.count > 2 ? 2 : 1) * (16 + 17 + 128 + 34)
+        let account: CGFloat
+        if source == .codex {
+            let base: CGFloat = showsLogin ? 24 : (summary.updatedAt == nil ? 0 : 17)
+            account = base + (expandedLogin ? 17 : 0)
+        } else {
+            account = (summary.isOfflineCached || CoreKit.nonEmpty(quota?.accountEmail) != nil) ? 17 : 0
+        }
+        let body: CGFloat
+        if windows.primary.isEmpty {
+            let actionHeight: CGFloat = column.action(at: deck.now) == nil ? 0 : 24
+            body = 144 + actionHeight
+        } else {
+            let rows: CGFloat = windows.primary.count > 2 ? 2 : 1
+            body = rows * 195
+        }
         return 24 + account + body
     }
 

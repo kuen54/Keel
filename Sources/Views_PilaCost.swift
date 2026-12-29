@@ -85,45 +85,82 @@ private struct PilaCostModelRow: View {
         return AgentSource.allCases.filter(sources.contains).map(\.displayName)
     }
 
-    var body: some View {
+    private struct RowMetrics {
+        let selected: Bool
+        let quiet: Bool
+        let highlighted: Bool
+        let level: PilaType
+        let indexLevel: PilaType
+        let indexText: String
+        let indexColor: Color
+        let rowColor: Color
+        let name: String
+        let share: Double
+        let percent: String
+        let amount: String
+        let badge: String
+        let costWidth: CGFloat
+        let scale: CGFloat
+        let hint: String
+        let summary: String
+    }
+
+    private func makeMetrics() -> RowMetrics {
         let selected = target?.rowId == entry.id
         let quiet = target != nil && !selected
         let highlighted = hovered && visible && !isStatic
-        let level: PilaType = selected ? .emphasis : quiet ? .quiet : .value
+        let level: PilaType = selected ? .emphasis : (quiet ? .quiet : .value)
+        let indexLevel: PilaType = selected ? .emphasis : (quiet ? .quiet : .label)
+        let indexText = String(format: "%02d", index + 1)
+        let indexColor: Color = (selected || highlighted) ? theme.pila.ink : (quiet ? theme.pila.inkQuiet : theme.pila.inkMuted)
+        let rowColor: Color = (quiet && !highlighted) ? theme.pila.inkQuiet : theme.pila.ink
         let name = entry.focusTarget.isAggregated ? loc("pilaUsageOther") : entry.usage.name
         let share = total > 0 ? CoreKit.clamp01(entry.usage.cost / total) : 0
         let percent = String(format: "%.1f%%", share * 100)
         let amount = formatCostTabular(entry.usage.cost)
         let badge = entry.focusTarget.shortCode
-        let badgeWidth = PilaType.micro.measuredWidth(badge, language: loc.language) + 8
-        let nameWidth = max(96, level.measuredWidth(name, language: loc.language))
-        let costWidth = max(62, level.measuredWidth(amount, language: loc.language))
-        let scale: CGFloat = 22 + badgeWidth + 8 + nameWidth + 72 + 40 + costWidth > 352 ? 56 : 72
+        let badgeWidth: CGFloat = PilaType.micro.measuredWidth(badge, language: loc.language) + 8
+        let nameWidth: CGFloat = max(96, level.measuredWidth(name, language: loc.language))
+        let costWidth: CGFloat = max(62, level.measuredWidth(amount, language: loc.language))
+        let totalRowWidth: CGFloat = 142 + badgeWidth + nameWidth + costWidth
+        let scale: CGFloat = totalRowWidth > 352 ? 56 : 72
         let hint = loc(selected ? "pilaUsageUnpin" : "pilaUsagePin")
-        let summary = ([String(format: "%02d", index + 1), badge, name, percent, amount] + sourceNames).joined(separator: " · ")
+        let summaryParts: [String] = [indexText, badge, name, percent, amount] + sourceNames
+        let summary = summaryParts.joined(separator: " · ")
+        return RowMetrics(
+            selected: selected, quiet: quiet, highlighted: highlighted,
+            level: level, indexLevel: indexLevel, indexText: indexText,
+            indexColor: indexColor, rowColor: rowColor, name: name,
+            share: share, percent: percent, amount: amount, badge: badge,
+            costWidth: costWidth, scale: scale, hint: hint, summary: summary
+        )
+    }
+
+    var body: some View {
+        let m = makeMetrics()
         HStack(spacing: 0) {
-            (selected ? PilaType.emphasis : quiet ? .quiet : .label).text(String(format: "%02d", index + 1))
-                .foregroundStyle(selected || highlighted ? theme.pila.ink : quiet ? theme.pila.inkQuiet : theme.pila.inkMuted)
+            m.indexLevel.text(m.indexText)
+                .foregroundStyle(m.indexColor)
                 .frame(width: 22, alignment: .leading)
-            PilaBadgeKey(text: badge)
-            level.text(name, language: loc.language)
+            PilaBadgeKey(text: m.badge)
+            m.level.text(m.name, language: loc.language)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(minWidth: 96, maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 4)
-            PilaDotScale(fraction: share).frame(width: scale).opacity(quiet ? 0.35 : 1)
-            level.text(percent).fixedSize().frame(width: 40, alignment: .trailing)
-            level.text(amount).fixedSize().frame(width: costWidth, alignment: .trailing)
+            PilaDotScale(fraction: m.share).frame(width: m.scale).opacity(m.quiet ? 0.35 : 1)
+            m.level.text(m.percent).fixedSize().frame(width: 40, alignment: .trailing)
+            m.level.text(m.amount).fixedSize().frame(width: m.costWidth, alignment: .trailing)
         }
-        .foregroundStyle(quiet && !highlighted ? theme.pila.inkQuiet : theme.pila.ink)
-        .modifier(PilaUsageRow(selected: selected, hovered: highlighted))
+        .foregroundStyle(m.rowColor)
+        .modifier(PilaUsageRow(selected: m.selected, hovered: m.highlighted))
         .modifier(TelemetryStaticSafeActionModifier(
             isStaticRender: isStatic || !visible, cursorToken: "pila-model-\(entry.id)",
-            enabled: true, helpText: summary + "\n" + hint, a11yLabel: summary, isSelected: selected,
+            enabled: true, helpText: m.summary + "\n" + m.hint, a11yLabel: m.summary, isSelected: m.selected,
             onHoverChanged: { hovered = $0 }, onActivate: {
-                router.focusModel(selected ? nil : entry.focusTarget)
+                router.focusModel(m.selected ? nil : entry.focusTarget)
                 CraftEngine.shared.perform(.costStrataShift, enabled: hapticsEnabled)
             }))
-        .accessibilityHint(hint)
+        .accessibilityHint(m.hint)
     }
 }
 

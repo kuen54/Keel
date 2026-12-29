@@ -734,8 +734,17 @@ private struct PilaReplayRuler: View {
 
     private var phases: [(Kind, Double)] {
         let a = track.anatomy
-        return [(Kind.ttft, a?.ttftSec ?? span?.ttftSec ?? 0), (.decode, a?.decodeSec ?? span?.decodeSec ?? 0),
-                (.tool, a?.toolSec ?? 0), (.gateWait, a?.gateWaitSec ?? 0)].filter { $0.1.isFinite && $0.1 > 0 }
+        let ttft: Double = a?.ttftSec ?? span?.ttftSec ?? 0
+        let decode: Double = a?.decodeSec ?? span?.decodeSec ?? 0
+        let tool: Double = a?.toolSec ?? 0
+        let gateWait: Double = a?.gateWaitSec ?? 0
+        let all: [(Kind, Double)] = [
+            (.ttft, ttft),
+            (.decode, decode),
+            (.tool, tool),
+            (.gateWait, gateWait),
+        ]
+        return all.filter { $0.1.isFinite && $0.1 > 0 }
     }
 
     var body: some View {
