@@ -681,3 +681,13 @@ enum PilaReplayBand: String, Equatable, Sendable {
         return episode.kind == .verifyFix ? .verify : .work
     }
 }
+
+extension ReplayTimelinePhase {
+    func pilaMissionLamp(isLive: Bool) -> PilaOrbCandidate? {
+        guard let timeline else { return nil }
+        let cursor = isLive && CoreKit.nonNeg(timeline.totalDurationSec) > 0
+        return .init(id: cursor ? "replay-live-cursor" : "replay-header-lamp",
+                     role: cursor ? .focalLamp : .lamp, priority: cursor ? .p2 : .p4,
+                     semantic: isLive ? .blue : .indigo, faceId: "replay.mission", cardId: "replay.mission")
+    }
+}
