@@ -126,11 +126,36 @@ struct PilaDailySeries {
 
 extension PilaType {
     func usageWidth(_ string: String, language: AppLanguage) -> CGFloat {
-        let attributed = NSMutableAttributedString(string: string, attributes: [
-            .font: nsFont(language: language), .kern: tracking
-        ])
-        for range in Self.cjkRanges(in: string) { attributed.removeAttribute(.kern, range: range) }
-        return ceil(attributed.size().width)
+        measuredWidth(string, language: language)
+    }
+}
+
+struct PilaUsageFooter: View {
+    let left, right: String
+    let language: AppLanguage
+    let metrics: PilaUsageFooterMetrics
+    let numeric: Bool
+    @Environment(\.agyTheme) private var theme
+
+    init(left: String, right: String, language: AppLanguage, numeric: Bool = false) {
+        self.language = language
+        self.numeric = numeric
+        self.left = PilaType.uppercase(left, language: language)
+        self.right = PilaType.uppercase(right, language: language)
+        metrics = PilaUsageFooterMetrics(leftWidth: PilaType.micro.measuredWidth(self.left, language: language),
+                                         rightWidth: PilaType.micro.measuredWidth(self.right, language: language))
+    }
+
+    var body: some View {
+        let layout = metrics.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        layout {
+            PilaType.micro.text(left, language: language).fixedSize().frame(height: 14)
+                .foregroundStyle(theme.pila.inkMuted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            PilaType.micro.text(right, language: language).fixedSize().frame(height: 14)
+                .foregroundStyle(numeric ? theme.pila.ink : theme.pila.inkMuted)
+                .frame(maxWidth: metrics.stacked ? .infinity : nil, alignment: .trailing)
+        }
     }
 }
 
@@ -189,6 +214,7 @@ struct PilaUsageLedger: View {
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
 
     private var cost: Bool { snapshot.metric == .cost }
+    private var heroId: String { cost ? "cost.hero" : "tokens.hero" }
     private var title: String { loc(cost ? "cost" : "tokens") }
     private var meta: String { PilaType.uppercase(title, language: loc.language) + " // " + snapshot.periodLabel }
     private var partial: Bool {
@@ -197,10 +223,10 @@ struct PilaUsageLedger: View {
     }
 
     private var stackedHeader: Bool {
-        let titleWidth = PilaType.title.usageWidth(title, language: loc.language)
-        let metaWidth = PilaType.label.usageWidth(meta, language: loc.language)
-        let badge = partial ? 14 + PilaType.micro.usageWidth(PilaType.uppercase(loc("sourcePartialTag")), language: loc.language) : 0
-        return titleWidth + metaWidth + badge + (cost ? 6 : 30) > 352
+        let titleWidth = PilaType.title.measuredWidth(title, language: loc.language)
+        let metaWidth = PilaType.label.measuredWidth(meta, language: loc.language)
+        let badge = partial ? 14 + PilaType.micro.measuredWidth(PilaType.uppercase(loc("sourcePartialTag")), language: loc.language) : 0
+        return titleWidth + metaWidth + badge + 8 + 22 + 12 > 352
     }
 
     private var delta: String? {
@@ -219,8 +245,14 @@ struct PilaUsageLedger: View {
         let input = snapshot.drillDown(router: focus.router)
         let day = input.phase.activeTarget?.dateString.flatMap { series.days[$0] }
         let stacked = stackedHeader
-        let extra = (stacked ? 17 : 0) + (delta == nil ? 0 : 17)
-        let top = CGFloat(extra) + (cost ? 194 : 190) + (snapshot.showingCachedAfterFailure ? 28 : 0)
+        let footer = cost ? rates : nil
+        let comparison = delta
+        let keys = [loc("pilaUsageMessages"), loc(cost ? "tokens" : "cost"), loc("pilaUsageSources")]
+        let longest = keys.map { PilaType.label.measuredWidth(PilaType.uppercase($0), language: loc.language) }.max() ?? 0
+        let keyWidth = min(152, max(104, longest + 12))
+        let header: CGFloat = 24 + 24 + (stacked ? 17 : 0) + (comparison == nil ? 0 : 17)
+        let register: CGFloat = 10 + 17 * 3 + (snapshot.showingCachedAfterFailure ? 28 : 0)
+        let top = 40 + header + register + (footer.map { 13 + $0.metrics.height } ?? 0)
         let bottom = dailyHeight(chart, input: input)
         let height = top + 16 + bottom
         VStack(spacing: 0) {
@@ -234,9 +266,9 @@ struct PilaUsageLedger: View {
             .help(snapshot.selectedScope == nil ? loc("pilaMonthLockedHint") : loc.pilaPeriod(snapshot.activeScope))
 
             PilaDuplexCard(axis: .stacked, splitFraction: (top + 8) / height, tone: .warm, secondaryTone: .warm,
-                           primaryId: cost ? "cost.hero" : "tokens.hero", secondaryId: cost ? "cost.daily" : "tokens.daily",
+                           primaryId: heroId, secondaryId: cost ? "cost.daily" : "tokens.daily",
                            primaryKind: .register, secondaryKind: .chart) {
-                hero(stacked: stacked)
+                hero(stacked: stacked, comparison: comparison, keys: keys, keyWidth: keyWidth, footer: footer)
             } secondary: {
                 VStack(alignment: .leading, spacing: 12) {
                     PilaDailyPlot(snapshot: snapshot, focus: focus, series: series, layout: chart,
@@ -252,8 +284,8 @@ struct PilaUsageLedger: View {
     }
 
     private func dailyHeight(_ chart: PilaBarcodeLayout, input: PilaDrillDownInput) -> CGFloat {
-        // Two-line inspection header, gap, plot, marker band and axis.
-        let plot = CGFloat(chart.plotHeight + chart.markerBandHeight) + 46 + (chart.labels.isEmpty ? 0 : 17)
+        // Daily line box, gap, plot, marker band and axis.
+        let plot = CGFloat(chart.plotHeight + chart.markerBandHeight) + 17 + 8 + (chart.labels.isEmpty ? 0 : 17)
         guard input.phase.activeDay != nil else { return 40 + plot }
         // Inline detail shares the face insets. Both rules include 6pt padding per side.
         let register = 17 + 2 * 17 + 17
@@ -268,32 +300,33 @@ struct PilaUsageLedger: View {
         HStack(spacing: 6) {
             PilaUsageLabel(meta)
             if partial { PilaBadgeKey(text: loc("sourcePartialTag")) }
-            if !cost {
-                PilaOrb(candidate: PilaOrbCandidate(id: "tokens.hero", priority: .p4, semantic: .mint, faceId: "tokens.hero"))
-            }
-        }.fixedSize()
+        }.fixedSize().frame(height: 17)
     }
 
-    private func hero(stacked: Bool) -> some View {
+    private func hero(stacked: Bool, comparison: String?, keys: [String], keyWidth: CGFloat,
+                      footer: PilaUsageFooter?) -> some View {
         let usage = snapshot.usage
-        let unit = splitTokenParts(usage.totalTokens)
+        let failed = snapshot.showingCachedAfterFailure
+        let amount = formatCostTabular(usage.cost)
+        let tokens = formatTokensShort(usage.totalTokens).uppercased()
+        // A visible page failure takes the single P1 grant ahead of an off-tab badge.
+        let lamp = PilaOrbCandidate(id: heroId, role: .lamp, priority: failed ? .p1 : .p4,
+                                    semantic: failed ? .coral : (cost ? .indigo : .mint),
+                                    faceId: heroId, cardId: heroId, specificity: failed ? 2 : 0)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                PilaType.title.text(title, language: loc.language).fixedSize()
-                Spacer(minLength: 0)
-                if !stacked { metadata }
+            HStack(spacing: 0) {
+                PilaType.title.text(title, language: loc.language).fixedSize().frame(height: 24).pilaFirstLine()
+                Spacer(minLength: 12)
+                if !stacked { metadata.padding(.trailing, 8) }
+                PilaOrb(candidate: lamp)
             }.frame(height: 24)
             if stacked { metadata }
-            if let delta {
-                PilaType.quiet.text(delta, language: loc.language).foregroundStyle(theme.pila.inkQuiet).frame(height: 17)
+            PilaType.heroValue.text(cost ? amount : tokens, language: loc.language).fixedSize().frame(height: 24)
+            if let comparison {
+                PilaType.quiet.text(comparison, language: loc.language).foregroundStyle(theme.pila.inkQuiet).frame(height: 17)
             }
-            PilaDotNumerals(cost ? formatCostTabular(usage.cost) : unit.number,
-                            unit: cost || unit.unit.isEmpty ? nil : unit.unit)
-                .frame(height: 16).padding(.vertical, 8)
-            if snapshot.showingCachedAfterFailure {
-                let face = cost ? "cost.hero" : "tokens.hero"
+            if failed {
                 HStack(spacing: 6) {
-                    PilaOrb(candidate: .init(id: face + ".cached", priority: .p1, semantic: .coral, faceId: face))
                     PilaAlertKey(text: loc("pilaUsageError"))
                     PilaType.quiet.text(loc("pilaUsageCached"), language: loc.language).foregroundStyle(theme.pila.inkQuiet)
                     Spacer(minLength: 0)
@@ -302,51 +335,63 @@ struct PilaUsageLedger: View {
                     }
                 }.frame(height: 28)
             }
-            PilaRegister(style: .kv, rows: [
-                .init(key: loc("pilaUsageMessages"), value: formatNumber(usage.totalMessages)),
-                .init(key: loc(cost ? "tokens" : "cost"), value: cost ? formatTokensShort(usage.totalTokens).uppercased() : formatCostTabular(usage.cost))
-            ])
-            if let split = snapshot.splitSummary { sources(split) }
-            if cost {
-                rates.padding(.top, 10)
-            } else {
-                PilaInputCache(snapshot: snapshot)
+            // The source value can contain badges, so all three rows share
+            // the same measured kv column instead of a separate fixed inset.
+            VStack(alignment: .leading, spacing: 0) {
+                registerRow(keys[0], width: keyWidth) {
+                    PilaType.value.text(formatNumber(usage.totalMessages)).fixedSize().frame(height: 17)
+                }
+                registerRow(keys[1], width: keyWidth) {
+                    PilaType.value.text(cost ? tokens : amount).fixedSize().frame(height: 17)
+                }
+                registerRow(keys[2], width: keyWidth) {
+                    if let split = snapshot.splitSummary { sources(split) }
+                    else { PilaType.value.text("—").frame(height: 17) }
+                }
+            }.padding(.top, 10)
+            if let footer {
+                Rectangle().fill(theme.pila.ink).frame(width: 8, height: 1).padding(.vertical, 6)
+                footer
             }
         }
         .foregroundStyle(theme.pila.ink)
     }
 
+    private func registerRow(_ key: String, width: CGFloat, @ViewBuilder value: () -> some View) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            PilaUsageLabel(key).frame(width: width - 12, alignment: .leading)
+            value()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     private func sources(_ split: UsageSourceSplitSummary) -> some View {
         let sources = AgentSource.allCases.filter(split.breakdown.requestedSources.contains)
-        return HStack(alignment: .top, spacing: 0) {
-            PilaUsageLabel(loc("pilaUsageSources")).frame(width: 104, alignment: .leading)
-            PilaFlowLayout(spacing: 0) {
-                ForEach(sources, id: \.self) { source in
-                    let flagged = split.isPartial(source)
-                    let share = split.canShowPercentages ? split.percentage(source) : nil
-                    let help = flagged ? String(format: loc("sourcePartialHelpFmt"), source.displayName) : source.displayName
-                    HStack(spacing: 3) {
-                        let prefix = source == sources.first ? "" : " · "
-                        PilaType.value.text(prefix + source.badgeCode + (share.map { " " + $0 } ?? ""), language: loc.language)
-                        if flagged { PilaBadgeKey(text: loc("sourcePartialTag")) }
-                    }
-                    .frame(height: 17)
-                    .help(help).accessibilityElement(children: .combine).accessibilityHint(help)
+        return PilaFlowLayout(spacing: 0) {
+            ForEach(sources, id: \.self) { source in
+                let flagged = split.isPartial(source)
+                let share = split.canShowPercentages ? split.percentage(source) : nil
+                let help = flagged ? String(format: loc("sourcePartialHelpFmt"), source.displayName) : source.displayName
+                HStack(spacing: 3) {
+                    let prefix = source == sources.first ? "" : " · "
+                    PilaType.value.text(prefix + source.badgeCode + (share.map { " " + $0 } ?? ""), language: loc.language)
+                    if flagged { PilaBadgeKey(text: loc("sourcePartialTag")) }
                 }
+                .frame(height: 17)
+                .help(help).accessibilityElement(children: .combine).accessibilityHint(help)
             }
         }
     }
 
-    private var rates: some View {
+    private var rates: PilaUsageFooter {
         let sources = snapshot.context.effectiveUsageSources
         var names = [String]()
         if sources.contains(.antigravity) { names.append("Gemini") }
         if sources.contains(.codex) { names.append("OpenAI") }
         if sources.contains(.antigravity) || sources.contains(.claudeCode) { names.append("Claude") }
-        return VStack(alignment: .leading, spacing: 0) {
-            PilaUsageLabel(loc("pilaUsageEstimate"))
-            PilaUsageLabel(String(format: loc("pilaUsageRates"), names.joined(separator: " · ")))
-        }
+        return PilaUsageFooter(left: loc("pilaUsageEstimate"),
+                               right: String(format: loc("pilaUsageRates"), names.joined(separator: " · ")),
+                               language: loc.language)
     }
 }
 
@@ -386,6 +431,7 @@ private struct PilaDailyPlot: View {
     let series: PilaDailySeries
     let layout: PilaBarcodeLayout
     let focusedLayouts: [String: PilaBarcodeLayout]
+    @Environment(\.agyTheme) private var theme
     @State private var hover = PilaChartHoverChannel<String>()
     @Environment(\.pilaHoverPreview) private var preview
     @Environment(\.pilaPinnedDay) private var pinnedDay
@@ -405,10 +451,13 @@ private struct PilaDailyPlot: View {
         PilaModelFocusObserver(focus) { target in
             let plot = target.flatMap { focusedLayouts[$0.rowId] } ?? layout
             let sample = PilaEndpointSample(snapshot: snapshot, record: series.days[snapshot.todayKey], layout: plot, target: target)
-            VStack(spacing: 12) {
+            VStack(spacing: 8) {
                 PilaDailyHeader(hover: hover, series: series, layout: plot, target: target, pin: pin)
-                    .frame(minHeight: 34, alignment: .bottom)
-                PilaBarcode(layout: plot, candidate: plot.costPeakCandidate, showsAverage: plot.maxValue > 0,
+                PilaBarcode(layout: plot, accentIndex: plot.costPeakAccentIndex,
+                            accentColor: series.isCost ? theme.pila.accentIndigo : nil,
+                            accentFaceId: series.isCost ? "cost.daily" : nil,
+                            accentSemantic: series.isCost ? "indigo" : nil,
+                            showsAverage: plot.maxValue > 0,
                             activeKeys: series.activeKeys, selectedDayKey: pin,
                             onInspect: { hover.update($0?.dayKey) }, onSelect: select,
                             readout: { series.detail($0, target: target, loc: loc, exact: true) })
@@ -445,7 +494,7 @@ private struct PilaDailyHeader: View {
     var body: some View {
         let key = isStatic ? pin : hover.target ?? pin
         HStack(alignment: .top, spacing: 6) {
-            PilaUsageLabel(loc("pilaUsageDaily")).fixedSize()
+            PilaUsageLabel(loc("pilaUsageDaily")).fixedSize().frame(height: 17).pilaFirstLine()
             Spacer(minLength: 0)
             if let key, let slot = layout.slot(dayKey: key), slot.state != .future {
                 PilaType.emphasis.text(series.detail(slot, target: target, loc: loc), language: loc.language)
@@ -508,7 +557,6 @@ private struct PilaTodayEndpoint: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if gate.allows(true), let sample, let today = layout.todaySlot {
             content
-                // Allow the peak orb to extend beyond the top of the plot.
                 .padding(PilaEndpointMask.bleed)
                 .mask(PilaEndpointMask(slot: today, mode: layout.mode, plotHeight: layout.plotHeight,
                                        animatableData: AnimatablePair(today.height, today.focusedHeight)).fill(style: FillStyle(eoFill: true))

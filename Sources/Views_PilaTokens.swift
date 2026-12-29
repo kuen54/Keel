@@ -15,6 +15,7 @@ struct PilaTokensRenderedView: View, Equatable {
                                    targets: matrix.rows.map(\.focusTarget), router: router)
         VStack(spacing: 10) {
             PilaUsageLedger(snapshot: snapshot, focus: focus)
+            PilaInputCache(snapshot: snapshot)
             PilaTokensMatrixCard(layout: matrix, focus: focus, drilling: snapshot.drillDownPhase.isExpanded)
                 .id(snapshot.inspectionKey)
         }
@@ -24,7 +25,7 @@ struct PilaTokensRenderedView: View, Equatable {
 
 // MARK: - Input-only denominator and recorded excess cost
 
-struct PilaInputCache: View {
+private struct PilaInputCache: View {
     let snapshot: PilaUsageRenderSnapshot
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
@@ -32,8 +33,7 @@ struct PilaInputCache: View {
     private var cliff: String {
         let usage = snapshot.usage
         if usage.cacheCliffs > 0 {
-            let cost = usage.cacheCliffCost
-            return String(usage.cacheCliffs) + (cost.isFinite && cost > 0 ? " · +" + formatCostTabular(cost) : "")
+            return PilaDailyPoint.pilaCliffDetail(String(usage.cacheCliffs), cost: usage.cacheCliffCost)
         }
         if snapshot.activeScope == .today, let today = snapshot.daily?.first(where: { $0.dateString == snapshot.todayKey }),
            let detail = today.pilaCliffDetail(isModelFocused: false, countFormat: "%d") { return detail }
@@ -44,15 +44,20 @@ struct PilaInputCache: View {
         let usage = snapshot.usage
         let hit = UsageTelemetryLogic.cacheHitPercent(input: usage.totalInput, cacheRead: usage.totalCacheRead)
         let help = "\(loc("pilaInputCacheFormula"))\n\(loc("tokCacheReadShort")) \(formatNumber(usage.totalCacheRead)) · \(loc("tokInputShort")) \(formatNumber(usage.totalInput))"
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                PilaUsageLabel(loc("pilaInputCacheHitLabel")).fixedSize().frame(minWidth: 104, alignment: .leading)
-                PilaType.value.text(hit.map { String(format: "%.1f%%", $0) } ?? "—").fixedSize()
-                Spacer(minLength: 0)
+        let footer = PilaUsageFooter(left: loc("pilaInputCacheShortFormula"),
+                                     right: loc("pilaUsageCliff") + " " + cliff, language: loc.language, numeric: true)
+        PilaCard(tone: .cool, faceId: "tokens.cache", kind: .register) {
+            VStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    PilaUsageLabel(loc("pilaInputCacheHitLabel")).fixedSize().frame(height: 17).pilaFirstLine()
+                    Spacer(minLength: 12)
+                    PilaType.emphasis.text(hit.map { String(format: "%.1f%%", $0) } ?? "—")
+                        .foregroundStyle(theme.pila.ink).fixedSize().frame(height: 17)
+                }
+                PilaHatchTrack(fraction: hit.map { $0 / 100 }).frame(width: 352)
+                footer
             }
             .help(help).accessibilityElement(children: .combine).accessibilityHint(help)
-            PilaHatchTrack(fraction: hit.map { $0 / 100 }).help(help)
-            PilaRegister(style: .kv, rows: [.init(key: loc("pilaUsageCliff"), value: cliff)])
         }
     }
 }
@@ -76,12 +81,6 @@ private func tokenShare(_ fraction: Double) -> String {
     String(format: "%.1f%%", fraction * 100)
 }
 
-private extension PilaMatrixMetrics {
-    // A wrapped heading already separates the matrix from the surrounding
-    // text. Keep the full 34pt heading and all data row heights.
-    var sectionSpacing: CGFloat { header > 17 ? 0 : 3 }
-}
-
 private struct PilaTokensMatrixCard: View {
     let layout: PilaTokenMatrixLayout
     let focus: PilaUsageFocus
@@ -91,15 +90,15 @@ private struct PilaTokensMatrixCard: View {
     @Environment(\.localizer) private var loc
 
     private var metrics: PilaMatrixMetrics {
-        let names = layout.rows.map { PilaType.value.usageWidth(loc.usageModel($0), language: loc.language) }
-        let labels = layout.columns.map { PilaType.label.usageWidth(loc.usageChannel($0.channel), language: loc.language) }
+        let names = layout.rows.map { PilaType.value.measuredWidth(loc.usageModel($0), language: loc.language) }
+        let labels = layout.columns.map { PilaType.label.measuredWidth(loc.usageChannel($0.channel), language: loc.language) }
         return PilaMatrixMetrics(count: layout.rows.count, longestName: names.max() ?? 0, longestHeader: labels.max() ?? 0)
     }
 
     var body: some View {
         let geometry = metrics
-        PilaCard(tone: .cool, faceId: "tokens.matrix") {
-            VStack(alignment: .leading, spacing: geometry.sectionSpacing) {
+        PilaCard(tone: .warm, faceId: "tokens.matrix") {
+            VStack(alignment: .leading, spacing: 0) {
                 PilaUsageListHeader(title: loc("pilaUsageModels"), count: layout.rows.count,
                                     hiddenCount: drilling ? layout.rows.count : 0, expanded: $expanded) {
                     PilaUsageLabel(loc(drilling ? "pilaUsageSortCost" : "pilaUsageAbsolute"))
@@ -150,7 +149,7 @@ private struct PilaMatrixControl: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+        VStack(alignment: .leading, spacing: 0) {
             if isStatic || !visible {
                 sheet.accessibilityHidden(true)
             } else {
@@ -239,6 +238,7 @@ private struct PilaMatrixControl: View {
 
     private var sheet: some View {
         let active = inspected ?? selection
+        let accent = layout.accentCell(focusedRowIndex: selection?.rowIndex)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 ForEach(layout.columns, id: \.index) { column in
@@ -256,7 +256,8 @@ private struct PilaMatrixControl: View {
                     ForEach(layout.columns, id: \.index) { col in
                         VStack(spacing: 0) {
                             ForEach(layout.rows, id: \.index) { row in
-                                PilaMatrixDot(cell: row.cells[col.index], theme: theme).equatable()
+                                let cell = row.cells[col.index]
+                                PilaMatrixDot(cell: cell, accented: cell == accent, theme: theme).equatable()
                                     .frame(width: metrics.pitch, height: metrics.rowHeight)
                                     .opacity(active?.includes(row: row.index, col: col.index) == false ? 0.35 : 1)
                             }
@@ -275,7 +276,7 @@ private struct PilaMatrixControl: View {
                             .foregroundStyle(quiet ? theme.pila.inkQuiet : theme.pila.ink)
                             .fixedSize().frame(height: 17)
                         PilaType.label.text(tokenShare(column.shareOfTotal))
-                            .foregroundStyle(theme.pila.inkQuiet).fixedSize().frame(height: 17)
+                            .foregroundStyle(selected ? theme.pila.ink : theme.pila.inkQuiet).fixedSize().frame(height: 17)
                     }.frame(width: metrics.pitch, height: metrics.footer)
                 }
             }.padding(.leading, metrics.nameWidth)
@@ -331,10 +332,12 @@ private struct PilaMatrixActivation: ViewModifier {
 /// Opacity changes are composited above the immutable data glyphs.
 private struct PilaMatrixDot: View, Equatable {
     let cell: PilaTokenMatrixCell
+    let accented: Bool
     let theme: AGYTheme
+    @Environment(\.telemetryStaticRender) private var isStatic
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.cell == rhs.cell && lhs.theme.cacheKey == rhs.theme.cacheKey
+        lhs.cell == rhs.cell && lhs.accented == rhs.accented && lhs.theme.cacheKey == rhs.theme.cacheKey
     }
 
     var body: some View {
@@ -344,7 +347,18 @@ private struct PilaMatrixDot: View, Equatable {
             Circle().strokeBorder(theme.pila.inkFaint, lineWidth: 0.75).frame(width: 3, height: 3)
         } else {
             let d = 16 * cell.radiusNorm
-            Circle().fill(theme.pila.inkSolid).frame(width: d, height: d)
+            Circle().fill(accented ? theme.pila.accentMint : theme.pila.inkSolid)
+                .frame(width: d, height: d)
+                .background {
+                    if isStatic && accented {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: PilaAccentRegistry.self, value: [
+                                .init(id: "tokens.matrix.\(cell.rowIndex).\(cell.colIndex)", faceId: "tokens.matrix",
+                                      semantic: "mint", rect: proxy.frame(in: .global))
+                            ])
+                        }
+                    }
+                }
         }
     }
 }

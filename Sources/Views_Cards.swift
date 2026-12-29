@@ -296,15 +296,18 @@ struct UsageOverviewSection: View {
     // A missing local archive or failed scan is not evidence of a network failure.
     private func usageWarning(title: String, reason: String, suffix: String) -> some View {
         let id = usageFace + suffix
-        let candidate = PilaOrbCandidate(id: id, priority: .p1, semantic: .coral, faceId: id)
-        return PilaStateCard(state: .legacy(.signal), title: title, description: reason, candidate: candidate, faceId: id) {
+        let candidate = PilaOrbCandidate(id: id, role: .lamp, priority: .p1, semantic: .coral,
+                                         faceId: id, cardId: id, specificity: 2)
+        return PilaStateCard(state: .legacy(.signal), title: title, description: reason, faceId: id) {
             store.refresh(force: true)
         }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 8) {
                 PilaAlertKey(text: loc(suffix == ".partial" ? "sourcePartialTag" : "pilaUsageError"))
                 PilaOrb(candidate: candidate)
-            }.padding(20)
+            }
+            .frame(height: 24)
+            .padding(.horizontal, 22).padding(.vertical, 20)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }

@@ -40,8 +40,23 @@ extension PilaDailyPoint {
     public func pilaCliffDetail(isModelFocused: Bool, countFormat: String) -> String? {
         guard cacheCliffs > 0 else { return nil }
         let count = String(format: countFormat, cacheCliffs)
-        guard !isModelFocused, cacheCliffCost.isFinite, cacheCliffCost > 0 else { return count }
-        return count + " · +" + CurrencyFormatting.formatTabular(cacheCliffCost)
+        return Self.pilaCliffDetail(count, cost: isModelFocused ? 0 : cacheCliffCost)
+    }
+
+    static func pilaCliffDetail(_ count: String, cost: Double) -> String {
+        guard cost.isFinite, cost > 0 else { return count }
+        return count + " · +" + CurrencyFormatting.formatTabular(cost)
+    }
+}
+
+/// G5 micro footers keep both phrases intact, including the numeric suffix.
+struct PilaUsageFooterMetrics: Equatable, Sendable {
+    let stacked: Bool
+    var height: Double { stacked ? 28 : 14 }
+    var cacheStripHeight: Double { 40 + 17 + 8 + 9 + 8 + height }
+
+    init(leftWidth: Double, rightWidth: Double) {
+        stacked = leftWidth + 12 + rightWidth > 352
     }
 }
 
@@ -213,9 +228,9 @@ struct PilaUsageScope: Equatable, Sendable {
 }
 
 extension PilaBarcodeLayout {
-    var costPeakCandidate: PilaOrbCandidate? {
-        guard mode == .bilateral, peakSlot != nil else { return nil }
-        return PilaOrbCandidate(id: "cost.peak", priority: .p3, semantic: .indigo, faceId: "cost.daily", rank: 10)
+    var costPeakAccentIndex: Int? {
+        guard mode == .bilateral, let peakSlot else { return nil }
+        return solidSlot(at: peakSlot.index)?.index
     }
 }
 
@@ -272,6 +287,19 @@ public struct PilaTokenMatrixLayout: Hashable, Sendable {
     public func cell(row: Int, col: Int) -> PilaTokenMatrixCell? {
         guard rows.indices.contains(row), columns.indices.contains(col) else { return nil }
         return rows[row].cells[col]
+    }
+
+    public func accentCell(focusedRowIndex: Int? = nil) -> PilaTokenMatrixCell? {
+        // Column-major traversal preserves the first maximum in channel, then row order.
+        var best: PilaTokenMatrixCell?
+        for column in columns {
+            for row in rows where focusedRowIndex == nil || row.index == focusedRowIndex {
+                let cell = row.cells[column.index]
+                guard !cell.isZero, !cell.isTinyNonZero, cell.value > (best?.value ?? 0) else { continue }
+                best = cell
+            }
+        }
+        return best
     }
 
     public static func build(models: [ModelUsage]) -> Self {

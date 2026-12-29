@@ -88,21 +88,22 @@ private struct PilaCostModelRow: View {
     var body: some View {
         let selected = target?.rowId == entry.id
         let quiet = target != nil && !selected
+        let highlighted = hovered && visible && !isStatic
         let level: PilaType = selected ? .emphasis : quiet ? .quiet : .value
         let name = entry.focusTarget.isAggregated ? loc("pilaUsageOther") : entry.usage.name
         let share = total > 0 ? CoreKit.clamp01(entry.usage.cost / total) : 0
         let percent = String(format: "%.1f%%", share * 100)
         let amount = formatCostTabular(entry.usage.cost)
         let badge = entry.focusTarget.shortCode
-        let badgeWidth = PilaType.micro.usageWidth(badge, language: loc.language) + 8
-        let nameWidth = max(96, level.usageWidth(name, language: loc.language))
-        let costWidth = max(62, level.usageWidth(amount, language: loc.language))
+        let badgeWidth = PilaType.micro.measuredWidth(badge, language: loc.language) + 8
+        let nameWidth = max(96, level.measuredWidth(name, language: loc.language))
+        let costWidth = max(62, level.measuredWidth(amount, language: loc.language))
         let scale: CGFloat = 22 + badgeWidth + 8 + nameWidth + 72 + 40 + costWidth > 352 ? 56 : 72
         let hint = loc(selected ? "pilaUsageUnpin" : "pilaUsagePin")
         let summary = ([String(format: "%02d", index + 1), badge, name, percent, amount] + sourceNames).joined(separator: " · ")
         HStack(spacing: 0) {
             (selected ? PilaType.emphasis : quiet ? .quiet : .label).text(String(format: "%02d", index + 1))
-                .foregroundStyle(selected ? theme.pila.ink : quiet ? theme.pila.inkQuiet : theme.pila.inkMuted)
+                .foregroundStyle(selected || highlighted ? theme.pila.ink : quiet ? theme.pila.inkQuiet : theme.pila.inkMuted)
                 .frame(width: 22, alignment: .leading)
             PilaBadgeKey(text: badge)
             level.text(name, language: loc.language)
@@ -113,8 +114,8 @@ private struct PilaCostModelRow: View {
             level.text(percent).fixedSize().frame(width: 40, alignment: .trailing)
             level.text(amount).fixedSize().frame(width: costWidth, alignment: .trailing)
         }
-        .foregroundStyle(quiet ? theme.pila.inkQuiet : theme.pila.ink)
-        .modifier(PilaUsageRow(selected: selected, hovered: hovered))
+        .foregroundStyle(quiet && !highlighted ? theme.pila.inkQuiet : theme.pila.ink)
+        .modifier(PilaUsageRow(selected: selected, hovered: highlighted))
         .modifier(TelemetryStaticSafeActionModifier(
             isStaticRender: isStatic || !visible, cursorToken: "pila-model-\(entry.id)",
             enabled: true, helpText: summary + "\n" + hint, a11yLabel: summary, isSelected: selected,
@@ -258,22 +259,23 @@ private struct PilaWorkspaceRow: View {
     var body: some View {
         let selected = snapshot.drillDownPhase.activeWorkspaceName == workspace.name
         let level: PilaType = selected ? .emphasis : .value
+        let highlighted = hovered && panelVisible && !isStaticRender
         let amount = formatCostTabular(workspace.cost)
         let row = HStack(spacing: 0) {
             (selected ? PilaType.emphasis : .label).text(String(format: "%02d", index + 1))
-                .foregroundStyle(selected ? theme.pila.ink : theme.pila.inkMuted)
+                .foregroundStyle(selected || highlighted ? theme.pila.ink : theme.pila.inkMuted)
                 .frame(width: 22, alignment: .leading)
             if snapshot.canToggleWorkspace { PilaArrowGlyph(selected ? "↓" : "→").padding(.trailing, 6) }
             level.text(workspace.name, language: loc.language)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
             if let gitLabel {
                 PilaType.quiet.text(gitLabel, language: loc.language).fixedSize()
-                    .foregroundStyle(theme.pila.inkQuiet).padding(.horizontal, 5)
+                    .foregroundStyle(highlighted ? theme.pila.ink : theme.pila.inkQuiet).padding(.horizontal, 5)
             }
             level.text(amount).fixedSize().frame(minWidth: 62, alignment: .trailing)
         }
         .foregroundStyle(theme.pila.ink)
-        .modifier(PilaUsageRow(selected: selected, hovered: hovered && panelVisible && !isStaticRender))
+        .modifier(PilaUsageRow(selected: selected, hovered: highlighted))
 
         if snapshot.canToggleWorkspace {
             let help = tooltip
@@ -396,19 +398,11 @@ private struct PilaSessionDetailRow: View {
         return minutes == 0 ? "\(hours)H" : "\(hours)H \(minutes)M"
     }
 
-    private var glyph: PilaDotGlyphKind {
-        switch session.source {
-        case .antigravity: return .chevronA
-        case .codex: return .prompt
-        case .claudeCode: return .sparkle
-        }
-    }
-
     var body: some View {
         let summary = "\(session.source.displayName) · \(session.title) · \(formatNumber(session.totalTokens)) TOK"
         HStack(spacing: 5) {
             PilaUsageLabel(String(format: "%02d", index + 1)).frame(width: 17, alignment: .leading)
-            PilaDotGlyph(kind: glyph, size: 12)
+            PilaBrandGlyphView(source: session.source, size: 14)
             PilaBadgeKey(text: session.topology.badgeCode)
             PilaType.value.text(session.title, language: loc.language)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)

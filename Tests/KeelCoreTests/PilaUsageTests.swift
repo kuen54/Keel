@@ -178,7 +178,7 @@ struct PilaUsageBarcodeTests {
         #expect(chart.labels.map(\.index) == [0, 1, 3, 4])
         #expect(chart.activeSpanMaxX == 80 && chart.maxValue == 20)
         #expect(chart.activeAverageValue == 15 && chart.averageYs == [7, 49])
-        #expect(chart.costPeakCandidate == .init(id: "cost.peak", priority: .p3, semantic: .indigo, faceId: "cost.daily", rank: 10))
+        #expect(chart.costPeakAccentIndex == 1)
         for slot in chart.slots {
             #expect(slot.topY + slot.height / 2 == 28)
         }
@@ -188,12 +188,90 @@ struct PilaUsageBarcodeTests {
         #expect(tied.labels.map(\.index) == [0, 1])
         let zero = PilaBarcodeLayout.build(slots: [day(1, .nan), day(2, -1)], availableWidth: 60, mode: .bilateral)
         #expect(zero.peakSlot == nil && zero.activeAverageValue == 0)
-        #expect(zero.averageYs.isEmpty && zero.costPeakCandidate == nil)
+        #expect(zero.averageYs.isEmpty && zero.costPeakAccentIndex == nil)
         let tokens = PilaBarcodeLayout.build(slots: inputs, availableWidth: 352, mode: .baseline, plotHeight: 44,
                                              cliffDayKeys: Set(inputs.map(\.dayKey)))
-        #expect(tokens.averageYs == [11] && tokens.costPeakCandidate == nil)
+        #expect(tokens.averageYs == [11] && tokens.costPeakAccentIndex == nil)
         #expect(tokens.todaySlot?.todayY == 47 && tokens.todaySlot?.cliffY == 53)
         #expect(tokens.slots[2].cliffY == nil && tokens.slots.last?.cliffY == nil)
+    }
+
+    @Test func costAccentOnlyFillsTheFirstGlobalPeak() throws {
+        let chart = PilaBarcodeLayout.build(slots: [day(3, 20), day(2, 20), day(1, 10)],
+                                            availableWidth: 352, mode: .bilateral)
+        let index = try #require(chart.costPeakAccentIndex)
+        #expect(index == 1)
+        #expect(chart.solidSlot(at: index)?.height == 56)
+        let peak = chart.slots[index]
+        let focused = chart.focusing([peak.dayKey: 5])
+        #expect(focused.costPeakAccentIndex == index)
+        #expect(focused.solidSlot(at: index)?.focusedHeight == 14)
+        #expect(focused.solidSlot(at: index)?.focusedTopY == 21)
+        #expect(chart.focusing([peak.dayKey: 0.00001]).costPeakAccentIndex == index)
+        let otherDay = chart.focusing([peak.dayKey: 0, chart.slots[2].dayKey: 20])
+        #expect(otherDay.costPeakAccentIndex == nil)
+        #expect(otherDay.solidSlot(at: index) == nil)
+        #expect(chart.focusing([:]).costPeakAccentIndex == nil)
+        let absent = [day(1, 0), day(2, 99, missing: true), day(3, 100, future: true)]
+        #expect(PilaBarcodeLayout.build(slots: absent, availableWidth: 352, mode: .bilateral).costPeakAccentIndex == nil)
+    }
+
+    @Test func matrixAccentFollowsFocusButNeverFillsHollowCells() throws {
+        func model(_ id: String, _ read: Int, _ input: Int, _ output: Int, _ write: Int) -> ModelUsage {
+            ModelUsage(id: id, name: id, cost: 1, messages: 1, inputTokens: input, outputTokens: output,
+                       cacheRead: read, cacheWrite: write)
+        }
+        let matrix = PilaTokenMatrixLayout.build(models: [
+            model("a", 0, 1000, 1000, 1000), model("b", 1000, 0, 50, 0),
+            model("c", 1000, 0, 0, 0), model("d", 0, 30, 70, 70),
+            model("e", 0, 0, 0, 50), model("f", 1, 0, 19, 0)
+        ])
+        #expect(matrix.columns.map(\.channel) == [.cacheRead, .input, .output, .cacheWrite])
+        #expect(matrix.rows.map(\.id) == ["a", "b", "c", "d", "e", "f"])
+        let best = try #require(matrix.accentCell())
+        #expect(best.value == 1000)
+        #expect(best == matrix.cell(row: 1, col: 0))
+        for (row, col) in [(0, 1), (1, 0), (2, 0), (3, 2), (4, 3)] {
+            #expect(matrix.accentCell(focusedRowIndex: row) == matrix.cell(row: row, col: col))
+        }
+        #expect(matrix.rows[5].cells.allSatisfy { $0.isTinyNonZero || $0.isZero })
+        #expect(matrix.accentCell(focusedRowIndex: 5) == nil)
+        #expect(matrix.accentCell(focusedRowIndex: 6) == nil)
+        #expect(PilaTokenMatrixLayout.build(models: [model("zero", 0, 0, 0, 0)]).accentCell() == nil)
+        #expect(PilaTokenMatrixLayout.build(models: []).accentCell() == nil)
+    }
+
+    @Test func cacheStripFootersFitAcrossLanguages() throws {
+        // The package excludes localization. Check the shipped phrases here,
+        // and use the registered Geist + CJK fonts in the render harness.
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let file = directory.appendingPathComponent("../../Sources/Localization_PilaUsage.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let detail = PilaDailyPoint.pilaCliffDetail("999", cost: 999.99)
+        #expect(detail == "999 · +$999.99")
+        for amount in [0.0, -1, .infinity, .nan] {
+            #expect(PilaDailyPoint.pilaCliffDetail("3", cost: amount) == "3")
+        }
+        for (locale, formula, label) in [
+            ("en", "READ / (READ + UNCACHED)", "CLIFF"),
+            ("zhHans", "缓存读 ÷ (缓存读+未缓存)", "缓存断崖"),
+            ("zhHant", "快取讀 ÷ (快取讀+未快取)", "快取斷崖"),
+            ("ja", "読取 ÷ (読取+未キャッシュ)", "キャッシュ急減")
+        ] {
+            let table = try #require(source.components(separatedBy: ".\(locale): [").dropFirst().first)
+            let entries = try #require(table.components(separatedBy: "],").first)
+            #expect(entries.contains("\"pilaInputCacheShortFormula\": \"\(formula)\""))
+            #expect(entries.contains("\"pilaUsageCliff\": \"\(label)\""))
+            func upperBound(_ text: String) -> Double {
+                text.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 6 : 10) }
+            }
+            let footer = PilaUsageFooterMetrics(leftWidth: upperBound(formula), rightWidth: upperBound(label + " " + detail))
+            #expect(footer.cacheStripHeight == 96)
+            #expect(footer.cacheStripHeight <= 104)
+        }
+        #expect(PilaUsageFooterMetrics(leftWidth: 140, rightWidth: 200).height == 14)
+        let wrapped = PilaUsageFooterMetrics(leftWidth: 140, rightWidth: 201)
+        #expect(wrapped.height == 28 && wrapped.cacheStripHeight <= 112)
     }
 
     @Test(arguments: [28, 29, 30, 31])

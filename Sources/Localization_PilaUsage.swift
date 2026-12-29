@@ -2,6 +2,7 @@ import Foundation
 
 let i18nPilaUsage: [AppLanguage: [String: String]] = [
     .en: [
+        "pilaInputCacheShortFormula": "READ / (READ + UNCACHED)",
         "pilaUsageRead": "CACHE RD",
         "pilaUsageWrite": "CACHE WR",
         "pilaUsageMessages": "MESSAGES",
@@ -31,6 +32,7 @@ let i18nPilaUsage: [AppLanguage: [String: String]] = [
         "pilaUsageCached": "SHOWING CACHED USAGE",
     ],
     .zhHans: [
+        "pilaInputCacheShortFormula": "缓存读 ÷ (缓存读+未缓存)",
         "pilaUsageRead": "缓存读",
         "pilaUsageWrite": "缓存写",
         "pilaUsageMessages": "消息数",
@@ -60,6 +62,7 @@ let i18nPilaUsage: [AppLanguage: [String: String]] = [
         "pilaUsageCached": "当前显示缓存用量",
     ],
     .zhHant: [
+        "pilaInputCacheShortFormula": "快取讀 ÷ (快取讀+未快取)",
         "pilaUsageRead": "快取讀",
         "pilaUsageWrite": "快取寫",
         "pilaUsageMessages": "訊息數",
@@ -89,8 +92,9 @@ let i18nPilaUsage: [AppLanguage: [String: String]] = [
         "pilaUsageCached": "目前顯示快取用量",
     ],
     .ja: [
-        "pilaUsageRead": "CACHE 読取",
-        "pilaUsageWrite": "CACHE 書込",
+        "pilaInputCacheShortFormula": "読取 ÷ (読取+未キャッシュ)",
+        "pilaUsageRead": "CACHE読取",
+        "pilaUsageWrite": "CACHE書込",
         "pilaUsageMessages": "メッセージ",
         "pilaUsageMessageCount": "%@ 件",
         "pilaUsageSources": "ソース",
