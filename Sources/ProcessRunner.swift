@@ -95,9 +95,70 @@ enum AppFS {
 
     static func isDir(_ path: String) -> Bool { stat(path)?.isDir == true }
 
+    struct PinnedFileStamp: Equatable, Sendable {
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let mtime: Double
+
+        fileprivate init(_ st: Darwin.stat) {
+            device = UInt64(UInt32(bitPattern: st.st_dev))
+            inode = st.st_ino
+            size = st.st_size
+            mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+        }
+    }
+
+    enum BoundedFileReadResult: Equatable, Sendable {
+        case ok(data: Data, device: UInt64, inode: UInt64, size: Int64, mtime: Double)
+        case oversized(device: UInt64, inode: UInt64, size: Int64, mtime: Double)
+        case rejected, missing, transientError
+
+        fileprivate static func openFailure(_ error: Int32) -> Self {
+            switch error {
+            case ENOENT: return .missing
+            case ELOOP, EISDIR, ENOTDIR, ENXIO, EINVAL, ENAMETOOLONG: return .rejected
+            default: return .transientError
+            }
+        }
+    }
+
+    /// Caller owns the returned descriptor. Darwin rejects O_NOFOLLOW_ANY combined with O_NOFOLLOW.
+    static func openPinnedDirectory(at path: String) -> (fd: Int32, stamp: PinnedFileStamp)? {
+        guard !path.utf8.contains(0) else {
+            errno = EINVAL
+            return nil
+        }
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { return nil }
+        var st = Darwin.stat()
+        let result = Darwin.fstat(fd, &st)
+        guard result == 0, st.st_mode & S_IFMT == S_IFDIR else {
+            let error = result == 0 ? ENOTDIR : errno
+            Darwin.close(fd)
+            errno = error
+            return nil
+        }
+        return (fd, PinnedFileStamp(st))
+    }
+
     /// Read directory-entry identities in one pass, without stat'ing each child.
     static func listDirectoryInodes(at path: String) -> [String: UInt64]? {
-        guard let directory = Darwin.opendir(path) else { return nil }
+        guard let pin = openPinnedDirectory(at: path) else { return nil }
+        defer { Darwin.close(pin.fd) }
+        return listDirectoryInodes(dirFd: pin.fd)
+    }
+
+    static func listDirectoryInodes(dirFd: Int32) -> [String: UInt64]? {
+        // closedir owns the duplicate. Its offset is shared across listings on the pin.
+        let copy = Darwin.dup(dirFd)
+        guard copy >= 0 else { return nil }
+        guard Darwin.fcntl(copy, F_SETFD, FD_CLOEXEC) == 0,
+              Darwin.lseek(copy, 0, SEEK_SET) == 0,
+              let directory = Darwin.fdopendir(copy) else {
+            Darwin.close(copy)
+            return nil
+        }
         defer { Darwin.closedir(directory) }
         var entries: [String: UInt64] = [:]
         while true {
@@ -110,6 +171,70 @@ enum AppFS {
             guard let name else { return nil }
             if name != "." && name != ".." { entries[name] = entry.pointee.d_ino }
         }
+    }
+
+    private static func isFilenameComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0) && !name.utf8.contains(0x2F)
+    }
+
+    static func statRegularFileNoFollow(inDirFd dirFd: Int32, name: String) -> PinnedFileStamp? {
+        var st = Darwin.stat()
+        guard isFilenameComponent(name),
+              Darwin.fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              st.st_mode & S_IFMT == S_IFREG else { return nil }
+        return PinnedFileStamp(st)
+    }
+
+    static func readBoundedRegularFile(inDirPath path: String, name: String, maxBytes: Int) -> BoundedFileReadResult {
+        guard maxBytes > 0, isFilenameComponent(name) else { return .rejected }
+        guard let pin = openPinnedDirectory(at: path) else { return .openFailure(errno) }
+        defer { Darwin.close(pin.fd) }
+        return readBoundedRegularFile(inDirFd: pin.fd, name: name, maxBytes: maxBytes)
+    }
+
+    static func readBoundedRegularFile(inDirFd dirFd: Int32, name: String, maxBytes: Int) -> BoundedFileReadResult {
+        guard maxBytes > 0, isFilenameComponent(name) else { return .rejected }
+        let fd = Darwin.openat(dirFd, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else {
+            let error = errno
+            // Darwin can reject a Unix socket before we have a descriptor to fstat.
+            var entry = Darwin.stat()
+            if error == EOPNOTSUPP, Darwin.fstatat(dirFd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+               entry.st_mode & S_IFMT == S_IFSOCK { return .rejected }
+            return .openFailure(error)
+        }
+        defer { Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else { return .transientError }
+        guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else { return .rejected }
+        let stamp = PinnedFileStamp(st)
+        if stamp.size > Int64(maxBytes) {
+            return .oversized(device: stamp.device, inode: stamp.inode, size: stamp.size, mtime: stamp.mtime)
+        }
+
+        var data = Data(capacity: Int(stamp.size))
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            // Allow one byte past the limit, even for a file that initially fit exactly.
+            let remaining = maxBytes - data.count
+            let request = min(buffer.count - 1, remaining) + 1
+            let count = Darwin.read(fd, &buffer, request)
+            if count < 0 {
+                if errno == EINTR { continue }
+                return .transientError
+            }
+            if count == 0 { break }
+            if count > remaining {
+                // If it shrank again, keep the observed lower bound so the next stat forces a retry.
+                let latest = Darwin.fstat(fd, &st) == 0 ? PinnedFileStamp(st) : stamp
+                return .oversized(device: latest.device, inode: latest.inode,
+                                  size: max(latest.size, Int64(data.count) + Int64(count)), mtime: latest.mtime)
+            }
+            data.append(buffer, count: count)
+        }
+        guard !data.isEmpty else { return .rejected }
+        guard Int64(data.count) == stamp.size else { return .transientError }
+        return .ok(data: data, device: stamp.device, inode: stamp.inode, size: stamp.size, mtime: stamp.mtime)
     }
 
     static func dbWalStamp(at path: String) -> DBWalStamp? {
