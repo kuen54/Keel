@@ -210,6 +210,11 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
     public let sourceAuthEpoch: UInt64?
     public let backend: String?
     public let activeTurnId: String?
+    public let runId: String?
+    public let mode: String?
+    public let checkoutIdentity: String?
+    public let protectionState: DelegationProtectionState
+    public let takeoverEpoch: String?
 
     public init(
         key: DelegationKey,
@@ -228,7 +233,12 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
         expectedCommand: String? = nil,
         sourceAuthEpoch: UInt64? = nil,
         backend: String? = nil,
-        activeTurnId: String? = nil
+        activeTurnId: String? = nil,
+        runId: String? = nil,
+        mode: String? = nil,
+        checkoutIdentity: String? = nil,
+        protectionState: DelegationProtectionState = .normal,
+        takeoverEpoch: String? = nil
     ) {
         self.key = key
         self.parentSessionKey = parentSessionKey
@@ -247,6 +257,11 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
         self.expectedCommand = expectedCommand.flatMap(CoreKit.nonEmpty)
         self.backend = backend
         self.activeTurnId = activeTurnId
+        self.runId = runId
+        self.mode = mode
+        self.checkoutIdentity = checkoutIdentity
+        self.protectionState = protectionState
+        self.takeoverEpoch = takeoverEpoch
     }
 
     public init(item: DelegationItem, expectedCommand: String? = nil, sourceAuthEpoch: UInt64? = nil) {
@@ -267,7 +282,12 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
             expectedCommand: expectedCommand,
             sourceAuthEpoch: sourceAuthEpoch,
             backend: item.backend,
-            activeTurnId: item.activeTurnId
+            activeTurnId: item.activeTurnId,
+            runId: item.runId,
+            mode: item.mode,
+            checkoutIdentity: item.checkoutIdentity,
+            protectionState: item.protectionState,
+            takeoverEpoch: item.takeoverEpoch
         )
     }
 
@@ -285,6 +305,11 @@ public struct DelegationActionFingerprint: Equatable, Hashable, Sendable {
             && current.urgency == urgency
             && current.backend == backend
             && current.activeTurnId == activeTurnId
+            && current.runId == runId
+            && current.mode == mode
+            && current.checkoutIdentity == checkoutIdentity
+            && current.protectionState == protectionState
+            && current.takeoverEpoch == takeoverEpoch
             && current.harness == harness
             && current.actionCapability == actionCapability
             && current.handoffOnlyCommand == handoffOnlyCommand
@@ -331,6 +356,15 @@ public struct DelegationItem: Equatable, Hashable, Sendable {
     public let timings: DelegationTimings?
     public let manifestDir: String?
     public let codexThreadURL: URL?
+    public let runId: String?
+    public let mode: String?
+    public let checkoutIdentity: String?
+    public let hasV2HarnessContract: Bool
+    public let protectionState: DelegationProtectionState
+    public let takeoverEpoch: String?
+    public let isRemoteUnixAppServer: Bool
+    public let contextTelemetry: DelegationContextTelemetry?
+    public let lineage: DelegationLineage?
 
     public init(
         key: DelegationKey,
@@ -366,7 +400,16 @@ public struct DelegationItem: Equatable, Hashable, Sendable {
         managedWorktree: Bool = false,
         jobDir: String? = nil,
         timings: DelegationTimings? = nil,
-        manifestDir: String? = nil
+        manifestDir: String? = nil,
+        runId: String? = nil,
+        mode: String? = nil,
+        checkoutIdentity: String? = nil,
+        hasV2HarnessContract: Bool = false,
+        protectionState: DelegationProtectionState = .normal,
+        takeoverEpoch: String? = nil,
+        isRemoteUnixAppServer: Bool = false,
+        contextTelemetry: DelegationContextTelemetry? = nil,
+        lineage: DelegationLineage? = nil
     ) {
         self.key = key
         self.parentSessionKey = parentSessionKey
@@ -410,7 +453,33 @@ public struct DelegationItem: Equatable, Hashable, Sendable {
         self.jobDir = jobDir
         self.timings = timings
         self.manifestDir = manifestDir
+        self.runId = runId
+        self.mode = mode
+        self.checkoutIdentity = checkoutIdentity
+        self.hasV2HarnessContract = hasV2HarnessContract
+        self.protectionState = protectionState
+        self.takeoverEpoch = takeoverEpoch
+        self.isRemoteUnixAppServer = isRemoteUnixAppServer
+        self.lineage = lineage
+        if state == .starting, let metrics = contextTelemetry {
+            // A resumed job can still carry the previous round's compaction count.
+            let fresh = DelegationContextTelemetry(
+                contextWindowFillPct: metrics.contextWindowFillPct,
+                lastInputFillPct: metrics.lastInputFillPct,
+                handoffRecommended: metrics.handoffRecommended
+            )
+            self.contextTelemetry = fresh.hasDisplayableMetrics ? fresh : nil
+        } else {
+            self.contextTelemetry = contextTelemetry
+        }
     }
+
+    public var effectiveDisplayTelemetry: DelegationContextTelemetry? {
+        guard state != .starting, let metrics = contextTelemetry, metrics.hasDisplayableMetrics else { return nil }
+        return metrics
+    }
+
+    public var isReadOnlyMode: Bool { mode?.lowercased() == "readonly" }
 
     public var watchCommand: String? {
         guard state == .running else { return nil }
@@ -418,7 +487,8 @@ public struct DelegationItem: Equatable, Hashable, Sendable {
     }
 
     public var steerCommand: String? {
-        guard state == .running, backend == "app-server", CoreKit.nonEmpty(activeTurnId) != nil else { return nil }
+        guard state == .running, backend == "app-server", phase != "finalizing",
+              !protectionState.blocksMutatingCommands, CoreKit.nonEmpty(activeTurnId) != nil else { return nil }
         return SessionLogic.buildSteerCommand(jobId: key.jobId, harness: harness)
     }
 
@@ -610,7 +680,10 @@ extension DelegationManifestRecord {
             childThreadId: childThreadId,
             manifestTakeoverCommand: takeoverCommand,
             harness: harness,
-            childSource: childSource
+            childSource: childSource,
+            hasV2HarnessContract: hasV2HarnessContract,
+            protectionState: derivedProtectionState(supervisorAlive: nil),
+            state: state
         )
     }
 }
@@ -643,6 +716,8 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     public let delegationHarness: String?
     public let delegationTakeoverCommand: String?
     public let delegatedChildSummary: DelegatedChildSummary?
+    // A reconciled nil is an explicit denial. Only legacy rows may infer a command from a session ID.
+    private let takeoverCommandResolved: Bool
     public var id: String { sessionId }
     public var sessionKey: SessionKey { SessionKey(source: source, rawId: sessionId) }
     public var parentSessionKey: SessionKey? {
@@ -667,6 +742,9 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
     public var needsAttention: Bool { status == .waiting || isStalled || isFaultedDelegationRoot || effectiveBubbledUrgency != .none }
     public var isDelegatedChild: Bool { parentSessionKey != nil }
     public var takeoverCommandForCopy: String? {
+        if takeoverCommandResolved {
+            return delegationJobId == nil ? delegatedChildSummary?.primaryTakeoverCommand : delegationTakeoverCommand
+        }
         if let childCmd = delegatedChildSummary?.primaryTakeoverCommand { return childCmd }
         if let ownCmd = delegationTakeoverCommand { return ownCmd }
         if let childJob = delegatedChildSummary?.primaryJobId {
@@ -714,7 +792,8 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         case pid, sessionId, cwd, status, waitingFor, startedAt, updatedAt, statusUpdatedAt, waitOrigin
         case version, kind, entrypoint, surface, title, isInternal, parentSessionId
         case waitingToolName, hasError, faultReason, swarmWorkerCount, source
-        case liveActivity, isStalled, delegationJobId, delegationRound, delegationHarness, delegationTakeoverCommand, delegatedChildSummary
+        case liveActivity, isStalled, delegationJobId, delegationRound, delegationHarness
+        case delegationTakeoverCommand, delegatedChildSummary, takeoverCommandResolved
     }
     public init(
         pid: Int, sessionId: String, cwd: String, status: SessionStatus, waitingFor: String? = nil,
@@ -725,7 +804,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         source: AgentSource = .antigravity,
         liveActivity: String? = nil, isStalled: Bool = false, delegationJobId: String? = nil,
         delegationRound: Int? = nil, delegationHarness: String? = nil, delegationTakeoverCommand: String? = nil,
-        delegatedChildSummary: DelegatedChildSummary? = nil
+        delegatedChildSummary: DelegatedChildSummary? = nil, takeoverCommandResolved: Bool = false
     ) {
         (self.pid, self.sessionId, self.cwd, self.status, self.waitingFor) = (pid, sessionId, cwd, status, waitingFor)
         (self.startedAt, self.updatedAt, self.statusUpdatedAt, self.version, self.kind) = (startedAt, updatedAt, statusUpdatedAt, version, kind)
@@ -741,6 +820,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         self.delegationHarness = delegationHarness.flatMap(CoreKit.nonEmpty).map { $0.lowercased() }
         self.delegationTakeoverCommand = delegationTakeoverCommand.flatMap(CoreKit.nonEmpty)
         self.delegatedChildSummary = delegatedChildSummary
+        self.takeoverCommandResolved = takeoverCommandResolved
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -767,6 +847,7 @@ public struct SessionInfo: Codable, Equatable, Identifiable, Sendable {
         self.delegationHarness = (opt(.delegationHarness) as String?).flatMap(CoreKit.nonEmpty).map { $0.lowercased() }
         self.delegationTakeoverCommand = (opt(.delegationTakeoverCommand) as String?).flatMap(CoreKit.nonEmpty)
         self.delegatedChildSummary = opt(.delegatedChildSummary)
+        self.takeoverCommandResolved = opt(.takeoverCommandResolved) ?? false
     }
 }
 
@@ -1361,6 +1442,17 @@ public enum SessionLogic {
         return notFullyIdle ? (.busy, nil) : (.idle, nil)
     }
 
+    private static func parseStrictBool(_ raw: Any?) -> Bool? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+        return num.boolValue
+    }
+
+    private static func parseStrictFiniteNonNegDouble(_ raw: Any?) -> Double? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let value = num.doubleValue
+        return value.isFinite && value >= 0 ? value : nil
+    }
+
     private static func parseStrictInt(_ raw: Any?) -> Int? {
         guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
         let d = num.doubleValue
@@ -1887,8 +1979,9 @@ public enum SessionLogic {
         manifestTakeoverCommand: String?,
         childSource: AgentSource
     ) -> (tid: String?, invalidExplicit: Bool) {
-        if let explicit = CoreKit.nonEmpty(explicitThreadId) {
-            guard isSafeShellToken(explicit), !isSyntheticTemporarySessionId(explicit) else {
+        if let explicitThreadId {
+            guard let explicit = CoreKit.nonEmpty(explicitThreadId),
+                  isSafeShellToken(explicit), !isSyntheticTemporarySessionId(explicit) else {
                 return (nil, true)
             }
             return (explicit, false)
@@ -1926,30 +2019,19 @@ public enum SessionLogic {
         childThreadId: String?,
         manifestTakeoverCommand: String? = nil,
         harness: String? = nil,
-        childSource: AgentSource = .codex
+        childSource: AgentSource = .codex,
+        hasV2HarnessContract: Bool = false,
+        protectionState: DelegationProtectionState = .normal,
+        state: DelegationState = .running,
+        matchedThreadId: String? = nil
     ) -> String? {
-        guard let cleanJob = CoreKit.nonEmpty(jobId), isSafeShellToken(cleanJob) else { return nil }
-        let extracted = extractVerifiedCodexThreadId(
-            explicitThreadId: childThreadId,
-            matchedThreadId: nil,
+        let capability = resolveDelegationActionCapability(
+            jobId: jobId, explicitThreadId: childThreadId, matchedThreadId: matchedThreadId,
             manifestTakeoverCommand: manifestTakeoverCommand,
-            childSource: childSource
+            harness: harness, childSource: childSource, state: state, hasLiveParent: false,
+            hasV2HarnessContract: hasV2HarnessContract, protectionState: protectionState
         )
-        guard !extracted.invalidExplicit else { return nil }
-        let allowedHarness = CoreKit.nonEmpty(harness).map { $0.lowercased() }.flatMap {
-            supportedTakeoverHarnesses.contains($0) ? $0 : nil
-        }
-        if let cleanHarness = allowedHarness {
-            guard isSafeAgy2CodexJobId(cleanJob) else { return nil }
-            if childSource == .codex, let tid = extracted.tid {
-                return "\(cleanHarness) takeover \(cleanJob) && codex resume --all --include-non-interactive \(tid)"
-            }
-            return "\(cleanHarness) takeover \(cleanJob)"
-        }
-        if childSource == .codex, let tid = extracted.tid {
-            return "codex resume --all --include-non-interactive \(tid)"
-        }
-        return nil
+        return capability.primary.copyableCommand ?? capability.handoffOnlyCommand
     }
 
     /// Resolves typed Stage 2 action capability and optional secondary handoff-only command for a delegation item.
@@ -1963,7 +2045,9 @@ public enum SessionLogic {
         harness: String? = nil,
         childSource: AgentSource?,
         state: DelegationState,
-        hasLiveParent: Bool
+        hasLiveParent: Bool,
+        hasV2HarnessContract: Bool = false,
+        protectionState: DelegationProtectionState = .normal
     ) -> (primary: DelegationActionCapability, handoffOnlyCommand: String?, verifiedThreadId: String?) {
         if state == .needParentInput {
             return (hasLiveParent ? .jumpParent : .none, nil, nil)
@@ -1984,6 +2068,7 @@ public enum SessionLogic {
         )
         guard !extracted.invalidExplicit else { return (.none, nil, nil) }
         let verifiedTid = (source == .codex) ? extracted.tid : nil
+        guard !protectionState.blocksMutatingCommands else { return (.none, nil, verifiedTid) }
 
         let allowedHarness = CoreKit.nonEmpty(harness).map { $0.lowercased() }.flatMap {
             supportedTakeoverHarnesses.contains($0) ? $0 : nil
@@ -1991,8 +2076,11 @@ public enum SessionLogic {
         if let cleanHarness = allowedHarness {
             guard isSafeAgy2CodexJobId(cleanJob) else { return (.none, nil, verifiedTid) }
             let handoffCmd = "\(cleanHarness) takeover \(cleanJob)"
-            if source == .codex, let tid = verifiedTid {
-                let fullCmd = "\(handoffCmd) && codex resume --all --include-non-interactive \(tid)"
+            // --exec reads the manifest itself. Neither a PID match nor a legacy resume hint qualifies.
+            let v2 = cleanHarness == "agy2codex" && hasV2HarnessContract
+            if let tid = verifiedTid, !v2 || explicitThreadId != nil {
+                let fullCmd = v2 ? "\(handoffCmd) --exec"
+                    : "\(handoffCmd) && codex resume --all --include-non-interactive \(tid)"
                 return (.copyTakeover(command: fullCmd), handoffCmd, tid)
             }
             if source == .codex, state == .starting {
@@ -2070,6 +2158,29 @@ public enum SessionLogic {
         decodeDelegationManifest(data, manifestDir: nil)
     }
 
+    private static let v2HarnessKeys: Set<String> = [
+        "resultSchemaVersion", "committedRounds", "checkoutRealpath", "takeoverPending", "takeover",
+        "quarantined", "abandoned", "handedBackAt", "handoffFromJobId", "forkedFromJobId",
+        "steerReceipts", "contextWindowFillPct", "handoffRecommended"
+    ]
+
+    private static func delegationLineage(_ root: [String: Any]) -> DelegationLineage? {
+        if let job = CoreKit.nonEmptyStr(root, "handoffFromJobId"), AGYLocator.isSafeConversationId(job) {
+            return DelegationLineage(
+                kind: .handoff, sourceJobId: job,
+                sourceRound: parseStrictInt(root["handoffFromRound"]).flatMap { $0 > 0 ? $0 : nil }
+            )
+        }
+        guard let job = CoreKit.nonEmptyStr(root, "forkedFromJobId"), AGYLocator.isSafeConversationId(job) else {
+            return nil
+        }
+        let thread = CoreKit.nonEmptyStr(root, "forkedFromThreadId").flatMap {
+            isSafeShellToken($0) && !isSyntheticTemporarySessionId($0) ? $0 : nil
+        }
+        let turn = CoreKit.nonEmptyStr(root, "forkedFromTurnId").flatMap { isSafeShellToken($0) ? $0 : nil }
+        return DelegationLineage(kind: .fork, sourceJobId: job, sourceThreadId: thread, sourceTurnId: turn)
+    }
+
     private static func decodeDelegationManifest(_ data: Data, manifestDir: String?) -> DelegationManifestRecord? {
         guard let root = CoreKit.jsonDict(data),
               let jobId = CoreKit.nonEmptyStr(root, "jobId"),
@@ -2128,6 +2239,44 @@ public enum SessionLogic {
                 finalizedAt: AppDate.parseISO8601(values["finalizedAt"] as? String)
             )
         }
+
+        let repoRoot = CoreKit.nonEmptyStr(root, "repoRoot")
+        let workDir = CoreKit.nonEmptyStr(root, "workDir")
+        let hasV2Contract = harness == "agy2codex" && v2HarnessKeys.contains(where: root.keys.contains)
+        let telemetry = DelegationContextTelemetry(
+            contextWindowFillPct: parseStrictFiniteNonNegDouble(root["contextWindowFillPct"]),
+            lastInputFillPct: parseStrictFiniteNonNegDouble(root["lastInputFillPct"]),
+            compactionCount: parseStrictInt(root["compactionCount"]).flatMap { $0 >= 0 ? $0 : nil },
+            handoffRecommended: parseStrictBool(root["handoffRecommended"]) ?? false
+        )
+
+        // Null means unspecified. A present but invalid protection value must disable
+        // mutations without hiding the record or discarding other protection evidence.
+        var malformed = false
+        func protection<T>(_ raw: Any?, _ decode: (Any) -> T?) -> T? {
+            guard let raw, !(raw is NSNull) else { return nil }
+            guard let value = decode(raw) else {
+                malformed = true
+                return nil
+            }
+            return value
+        }
+        func flag(_ key: String) -> Bool? { protection(root[key], parseStrictBool) }
+        let stopPending = flag("stopPending") ?? false
+        let stopRun = protection(root["stopPendingRunId"]) { CoreKit.nonEmpty($0 as? String) }
+        let spawnPending = flag("childSpawnPending") ?? false
+        let takeoverPending = flag("takeoverPending") ?? false
+        let takeover = protection(root["takeover"]) { $0 as? [String: Any] }
+        let kind = protection(takeover?["kind"]) { DelegationTakeoverKind(normalized: $0 as? String) }
+        let epoch = protection(takeover?["epoch"]) { CoreKit.nonEmpty($0 as? String) }
+        let handedBackAt = protection(root["handedBackAt"]) { AppDate.parseISO8601($0 as? String) }
+        let abandoned = flag("abandoned") ?? false
+        let quarantined = flag("quarantined") ?? false
+        let physicalStopProven = flag("physicalStopProven")
+        let server = protection(root["appServerUrl"]) { $0 as? String }
+        let confirmedTerminal = flag("remoteTurnConfirmedTerminal")
+        let submitUncertain = flag("remoteTurnSubmitUncertain") ?? false
+
         return DelegationManifestRecord(
             schemaVersion: schemaVersion,
             jobId: jobId,
@@ -2139,8 +2288,8 @@ public enum SessionLogic {
             childThreadId: root["childThreadId"] as? String,
             childPid: childPid,
             supervisorPid: supervisorPid,
-            repoRoot: CoreKit.nonEmptyStr(root, "repoRoot"),
-            workDir: CoreKit.nonEmptyStr(root, "workDir"),
+            repoRoot: repoRoot,
+            workDir: workDir,
             isWorktree: CoreKit.flag(root, "isWorktree") ?? false,
             baseCommit: CoreKit.nonEmptyStr(root, "baseCommit"),
             title: TranscriptParse.cleaned(CoreKit.str(root, "title")),
@@ -2163,7 +2312,27 @@ public enum SessionLogic {
             managedWorktree: CoreKit.flag(root, "managedWorktree") ?? false,
             jobDir: CoreKit.nonEmptyStr(root, "jobDir"),
             timings: timings,
-            manifestDir: manifestDir
+            manifestDir: manifestDir,
+            runId: CoreKit.nonEmptyStr(root, "runId"),
+            checkoutIdentity: CoreKit.nonEmptyStr(root, "checkoutRealpath") ?? workDir ?? repoRoot,
+            resultSchemaVersion: parseStrictInt(root["resultSchemaVersion"]).flatMap { $0 > 0 ? $0 : nil },
+            hasV2HarnessContract: hasV2Contract,
+            stopPending: stopPending,
+            stopPendingRunId: stopRun,
+            childSpawnPending: spawnPending,
+            takeoverPending: takeoverPending,
+            takeoverKind: kind,
+            takeoverEpoch: epoch,
+            handedBackAt: handedBackAt,
+            abandoned: abandoned,
+            quarantined: quarantined,
+            physicalStopProven: physicalStopProven,
+            isRemoteUnixAppServer: server.map { CoreKit.trim($0).lowercased().hasPrefix("unix://") } ?? false,
+            remoteTurnConfirmedTerminal: confirmedTerminal,
+            remoteTurnSubmitUncertain: submitUncertain,
+            hasMalformedProtectionFields: malformed,
+            contextTelemetry: telemetry.hasDisplayableMetrics ? telemetry : nil,
+            lineage: delegationLineage(root)
         )
     }
 
@@ -2696,17 +2865,28 @@ public enum SessionLogic {
             let parentKey: SessionKey?
             let isLiveActive: Bool
             let isFault: Bool
+            let protectionState: DelegationProtectionState
         }
         var surfaceable: [SurfaceableManifest] = []
-        var lingeringTerminal: [(manifest: DelegationManifestRecord, parentKey: SessionKey)] = []
+        var lingeringTerminal: [(manifest: DelegationManifestRecord, parentKey: SessionKey,
+                                 protection: DelegationProtectionState)] = []
 
         for m in uniqueManifests {
             let parentKey = resolveDelegationParentKey(for: m, liveParentKeys: agyKeys)
             if parentKey == nil && !authorizedOrphanSources.contains(m.childSource) { continue }
 
             let liveActive = isManifestLiveActive(m, alivePids: alivePids, now: now)
+            let supervisorAlive: Bool? = m.supervisorPid.map(alivePids.contains)
+                ?? (m.state.isActive && !liveActive ? false : nil)
+            let protectionState = m.derivedProtectionState(supervisorAlive: supervisorAlive)
+            func surface(isFault: Bool) {
+                surfaceable.append(SurfaceableManifest(
+                    manifest: m, parentKey: parentKey, isLiveActive: liveActive,
+                    isFault: isFault, protectionState: protectionState
+                ))
+            }
             if liveActive {
-                surfaceable.append(SurfaceableManifest(manifest: m, parentKey: parentKey, isLiveActive: true, isFault: false))
+                surface(isFault: false)
                 continue
             }
 
@@ -2714,7 +2894,7 @@ public enum SessionLogic {
             let refTs = m.endedAtEpoch ?? m.lastEventAtEpoch ?? m.startedAtEpoch
             let withinAttentionWindow = refTs.map { $0.isFinite && now.isFinite && (now - $0) >= -5.0 && (now - $0) <= recentFaultWindowSeconds } ?? false
             if m.state.needsParentInput, parentKey != nil, withinAttentionWindow {
-                surfaceable.append(SurfaceableManifest(manifest: m, parentKey: parentKey, isLiveActive: false, isFault: false))
+                surface(isFault: false)
                 continue
             }
             let crashedActive = m.state.isActive && !liveActive
@@ -2726,14 +2906,14 @@ public enum SessionLogic {
                    (parentUpdSec - faultSec) > 30.0 {
                     continue
                 }
-                surfaceable.append(SurfaceableManifest(manifest: m, parentKey: parentKey, isLiveActive: false, isFault: true))
+                surface(isFault: true)
                 continue
             }
 
             // Keep recently finished non-takeover child processes folded & acoustically muted while draining
             // (e.g. codex-cli draining MCP background tasks right after task_complete while parent AGY is busy).
-            if let pk = parentKey, m.state != .humanTakeover, m.state.isTerminal {
-                lingeringTerminal.append((m, pk))
+            if let pk = parentKey, m.state.isTerminal, !protectionState.suppressesDrainingFold {
+                lingeringTerminal.append((m, pk, protectionState))
             }
         }
         guard !surfaceable.isEmpty || !lingeringTerminal.isEmpty else {
@@ -2756,7 +2936,8 @@ public enum SessionLogic {
         var proposedChildKeyBySurfaceableIdx: [Int: SessionKey] = [:]
         var proposedParentsByChild: [SessionKey: Set<SessionKey>] = [:]
 
-        let eligibleDraining: [(manifest: DelegationManifestRecord, parentKey: SessionKey, matchIdx: Int, childKey: SessionKey)] = lingeringTerminal.compactMap { entry in
+        let eligibleDraining: [(manifest: DelegationManifestRecord, parentKey: SessionKey, matchIdx: Int,
+                                childKey: SessionKey, protection: DelegationProtectionState)] = lingeringTerminal.compactMap { entry in
             let m = entry.manifest
             let refTs = m.endedAtEpoch ?? m.lastEventAtEpoch
             let recentlyEnded = refTs.map { $0.isFinite && now.isFinite && (now - $0) >= -5.0 && (now - $0) <= 30.0 } ?? false
@@ -2764,7 +2945,7 @@ public enum SessionLogic {
                   let idx = matches[JobSourceKey(childSource: m.childSource, jobId: m.jobId)] else { return nil }
             let ck = sessions[idx].sessionKey
             guard entry.parentKey != ck else { return nil }
-            return (m, entry.parentKey, idx, ck)
+            return (m, entry.parentKey, idx, ck, entry.protection)
         }
 
         for (sIdx, entry) in surfaceable.enumerated() {
@@ -2876,7 +3057,26 @@ public enum SessionLogic {
             let childSession: SessionInfo
             let itemKind: DelegationItemKind
             let matchedChildSessionKey: SessionKey?
-            let matchedLiveThreadId: String?
+            let matchedLiveThreadId = matchIdx.flatMap { index -> String? in
+                let session = sessions[index]
+                guard session.source == .codex, !isSyntheticTemporarySessionId(session.sessionId) else { return nil }
+                return session.sessionId
+            }
+            let resolvedCap = resolveDelegationActionCapability(
+                jobId: m.jobId,
+                explicitThreadId: m.childThreadId,
+                matchedThreadId: matchedLiveThreadId,
+                manifestTakeoverCommand: m.takeoverCommand,
+                harness: m.harness,
+                childSource: m.childSource,
+                state: m.state,
+                hasLiveParent: entry.parentKey != nil,
+                hasV2HarnessContract: m.hasV2HarnessContract,
+                protectionState: entry.protectionState
+            )
+            let fullCmd = resolvedCap.primary.copyableCommand ?? resolvedCap.handoffOnlyCommand
+            let remoteFault = m.isRemoteUnixAppServer && m.state.isActive && !entry.isLiveActive
+                ? "Supervisor exited · remote stop unconfirmed" : nil
 
             if let idx = matchIdx {
                 let ex = result[idx]
@@ -2894,7 +3094,8 @@ public enum SessionLogic {
                 let stalled = entry.isLiveActive && !draining && !isFaulted && effectiveStatus != .waiting
                     && isDelegatedProcessStalled(lastHeartbeatAt: bestHeartbeat, now: now, stallThresholdSeconds: stallThresholdSeconds)
                 let faultMsg: String? = isFaulted
-                    ? (ex.faultReason ?? m.errorSummary.flatMap(ConversationDBStepDecoder.redactFaultReason) ?? "DELEGATION ERROR")
+                    ? (remoteFault ?? ex.faultReason ?? m.errorSummary.flatMap(ConversationDBStepDecoder.redactFaultReason)
+                       ?? "DELEGATION ERROR")
                     : nil
                 let mergedUpdMs: Double? = bestHeartbeat.map { $0 * 1000.0 } ?? ex.updatedAt
                 let rawChildCwd = !ex.cwd.isEmpty ? ex.cwd : (m.effectiveWorkDir ?? "")
@@ -2902,15 +3103,6 @@ public enum SessionLogic {
                     rawChildCwd: rawChildCwd,
                     parentCwd: entry.parentKey.flatMap { agyByKey[$0]?.cwd },
                     isWorktree: m.isWorktree
-                )
-                matchedLiveThreadId = (ex.source == .codex && !isSyntheticTemporarySessionId(ex.sessionId)) ? ex.sessionId : nil
-                let matchedThreadId: String? = m.childThreadId ?? matchedLiveThreadId
-                let matchedTakeoverCmd = SessionLogic.buildFullTakeoverCommand(
-                    jobId: m.jobId,
-                    childThreadId: matchedThreadId,
-                    manifestTakeoverCommand: m.takeoverCommand,
-                    harness: m.harness,
-                    childSource: ex.source
                 )
                 let updated = SessionInfo(
                     pid: ex.pid > 0 ? ex.pid : (m.childPid ?? m.supervisorPid ?? 0),
@@ -2938,8 +3130,9 @@ public enum SessionLogic {
                     delegationJobId: m.jobId,
                     delegationRound: m.round,
                     delegationHarness: m.harness,
-                    delegationTakeoverCommand: matchedTakeoverCmd,
-                    delegatedChildSummary: ex.delegatedChildSummary
+                    // The graph only permits one level. Never carry a previous parent's summary into a child.
+                    delegationTakeoverCommand: fullCmd,
+                    takeoverCommandResolved: true
                 )
                 result[idx] = updated
                 childSession = updated
@@ -2959,12 +3152,11 @@ public enum SessionLogic {
                 let stalled = entry.isLiveActive && !draining && !isFaulted
                     && isDelegatedProcessStalled(lastHeartbeatAt: manifestHeartbeat, now: now, stallThresholdSeconds: stallThresholdSeconds)
                 let faultMsg: String? = isFaulted
-                    ? (m.errorSummary.flatMap(ConversationDBStepDecoder.redactFaultReason)
+                    ? (remoteFault ?? m.errorSummary.flatMap(ConversationDBStepDecoder.redactFaultReason)
                        ?? (m.state.isActive ? "PROCESS EXITED" : "DELEGATION ERROR"))
                     : nil
                 let startedMs = m.startedAtEpoch.map { $0 * 1000.0 }
                 let updMs = (manifestHeartbeat ?? m.startedAtEpoch).map { $0 * 1000.0 }
-                let fullCmd = m.fullTakeoverCommand
                 let synth = SessionInfo(
                     pid: pid,
                     sessionId: sid,
@@ -2991,7 +3183,8 @@ public enum SessionLogic {
                     delegationJobId: m.jobId,
                     delegationRound: m.round,
                     delegationHarness: m.harness,
-                    delegationTakeoverCommand: fullCmd
+                    delegationTakeoverCommand: fullCmd,
+                    takeoverCommandResolved: true
                 )
                 // An exited need_parent_input child contributes to its parent only, never a phantom live node.
                 if !needsInput {
@@ -3002,7 +3195,6 @@ public enum SessionLogic {
                     matchedChildSessionKey = nil
                 }
                 childSession = synth
-                matchedLiveThreadId = nil
                 itemKind = needsInput ? .needParentInput : (isFaulted ? .faultRecord : .syntheticActive)
             }
 
@@ -3010,16 +3202,6 @@ public enum SessionLogic {
                 : (childSession.isStalled ? .stalled
                    : (childSession.status == .waiting ? .waiting : .none))
 
-            let resolvedCap = resolveDelegationActionCapability(
-                jobId: m.jobId,
-                explicitThreadId: m.childThreadId,
-                matchedThreadId: matchedLiveThreadId,
-                manifestTakeoverCommand: m.takeoverCommand,
-                harness: m.harness,
-                childSource: childSession.source,
-                state: m.state,
-                hasLiveParent: entry.parentKey != nil
-            )
             let safeTitle: String? = (childSession.title ?? m.title).flatMap { raw in
                 let cleaned = ReplayLogic.sanitizeSessionTitle(raw)
                 return cleaned.isEmpty ? nil : cleaned
@@ -3064,7 +3246,16 @@ public enum SessionLogic {
                 managedWorktree: m.managedWorktree,
                 jobDir: m.jobDir,
                 timings: m.timings,
-                manifestDir: m.manifestDir
+                manifestDir: m.manifestDir,
+                runId: m.runId,
+                mode: m.mode,
+                checkoutIdentity: m.checkoutIdentity,
+                hasV2HarnessContract: m.hasV2HarnessContract,
+                protectionState: entry.protectionState,
+                takeoverEpoch: m.takeoverEpoch,
+                isRemoteUnixAppServer: m.isRemoteUnixAppServer,
+                contextTelemetry: m.contextTelemetry,
+                lineage: m.lineage
             )
             itemByKey[dKey] = dItem
 
@@ -3095,16 +3286,10 @@ public enum SessionLogic {
                 parentCwd: agyByKey[entry.parentKey]?.cwd,
                 isWorktree: m.isWorktree
             )
-            let lingeringThreadId: String? = m.childThreadId ?? (
-                (ex.source == .codex && !isSyntheticTemporarySessionId(ex.sessionId))
-                ? ex.sessionId : nil
-            )
-            let lingeringTakeoverCmd = SessionLogic.buildFullTakeoverCommand(
-                jobId: m.jobId,
-                childThreadId: lingeringThreadId,
-                manifestTakeoverCommand: m.takeoverCommand,
-                harness: m.harness,
-                childSource: ex.source
+            let lingeringTakeoverCmd = buildFullTakeoverCommand(
+                jobId: m.jobId, childThreadId: m.childThreadId, manifestTakeoverCommand: m.takeoverCommand,
+                harness: m.harness, childSource: ex.source, hasV2HarnessContract: m.hasV2HarnessContract,
+                protectionState: entry.protection, state: m.state, matchedThreadId: ex.sessionId
             )
             let folded = SessionInfo(
                 pid: ex.pid, sessionId: ex.sessionId, cwd: lingeringCwd, status: ex.status, waitingFor: ex.waitingFor,
@@ -3115,7 +3300,7 @@ public enum SessionLogic {
                 swarmWorkerCount: ex.swarmWorkerCount, source: ex.source, liveActivity: ex.liveActivity,
                 isStalled: false, delegationJobId: m.jobId, delegationRound: m.round,
                 delegationHarness: m.harness, delegationTakeoverCommand: lingeringTakeoverCmd,
-                delegatedChildSummary: ex.delegatedChildSummary
+                takeoverCommandResolved: true
             )
             result[idx] = folded
             drainingChildKeys.insert(folded.sessionKey)
@@ -3152,7 +3337,7 @@ public enum SessionLogic {
                 bubbledUrgency: primary.urgency,
                 primaryJobId: primary.manifest.jobId,
                 primaryChildSessionId: primary.manifest.childThreadId ?? (isSyntheticTemporarySessionId(primary.child.sessionId) ? nil : primary.child.sessionId),
-                primaryTakeoverCommand: primary.child.delegationTakeoverCommand ?? primary.manifest.fullTakeoverCommand,
+                primaryTakeoverCommand: primary.child.delegationTakeoverCommand,
                 primaryErrorSummary: primary.child.faultReason ?? primary.manifest.errorSummary.flatMap(ConversationDBStepDecoder.redactFaultReason),
                 activeSince: activeSince,
                 pendingInputIds: Set(kids.filter { $0.manifest.state.needsParentInput }.map { "\($0.manifest.jobId):\($0.manifest.round)" }),
@@ -3169,7 +3354,7 @@ public enum SessionLogic {
                 source: s.source, liveActivity: s.liveActivity, isStalled: s.isStalled,
                 delegationJobId: s.delegationJobId, delegationRound: s.delegationRound,
                 delegationHarness: s.delegationHarness, delegationTakeoverCommand: s.delegationTakeoverCommand,
-                delegatedChildSummary: summary
+                delegatedChildSummary: summary, takeoverCommandResolved: true
             )
         }
 
@@ -4170,6 +4355,9 @@ extension SessionLogic {
     }
 
     static func resolvedCopyCommand(for item: DelegationItem, action: LiveCopyAction) -> String? {
+        if item.protectionState.blocksMutatingCommands {
+            return action == .watch ? item.watchCommand : nil
+        }
         switch action {
         case .watch: return item.watchCommand
         case .steer: return item.steerCommand
@@ -4187,16 +4375,27 @@ extension SessionLogic {
         }
     }
 
+    private static func verifiedDelegationItem(
+        _ expected: DelegationActionFingerprint, in resolution: DelegationResolution,
+        currentSourceAuthEpoch: UInt64?
+    ) -> DelegationItem? {
+        if let currentSourceAuthEpoch, expected.sourceAuthEpoch != currentSourceAuthEpoch { return nil }
+        guard let item = resolution.itemByKey[expected.key], expected.matches(item) else { return nil }
+        return item
+    }
+
     /// Re-verifies full immutable `DelegationActionFingerprint` against live `DelegationResolution`
     /// & `enabledSources` before copying any delegation command.
     public static func verifyDelegationCopyAction(
         fingerprint expected: DelegationActionFingerprint,
         action: LiveCopyAction,
         currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>
+        enabledSources: Set<AgentSource>,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
-        guard let current = currentResolution.itemByKey[expected.key],
-              expected.matches(current) else {
+        guard let current = verifiedDelegationItem(
+            expected, in: currentResolution, currentSourceAuthEpoch: currentSourceAuthEpoch
+        ) else {
             return .stale(reason: "taskUpdated")
         }
         if current.parentSessionKey == nil && !enabledSources.contains(current.childSource) {
@@ -4215,26 +4414,31 @@ extension SessionLogic {
         expected: DelegationItem,
         action: LiveCopyAction,
         currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>
+        enabledSources: Set<AgentSource>,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
         verifyDelegationCopyAction(
             fingerprint: DelegationActionFingerprint(
                 item: expected,
-                expectedCommand: resolvedCopyCommand(for: expected, action: action)
+                expectedCommand: resolvedCopyCommand(for: expected, action: action),
+                sourceAuthEpoch: currentSourceAuthEpoch
             ),
             action: action,
             currentResolution: currentResolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: currentSourceAuthEpoch
         )
     }
 
     /// Re-verifies full fingerprint & live parent presence before secondary-focusing parent AGY session.
     public static func verifyDelegationJumpParent(
         fingerprint expected: DelegationActionFingerprint,
-        currentResolution: DelegationResolution
+        currentResolution: DelegationResolution,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
-        guard let current = currentResolution.itemByKey[expected.key],
-              expected.matches(current),
+        guard let current = verifiedDelegationItem(
+            expected, in: currentResolution, currentSourceAuthEpoch: currentSourceAuthEpoch
+        ),
               let pk = current.parentSessionKey,
               currentResolution.sessions.contains(where: { $0.sessionKey == pk }) else {
             return .stale(reason: "taskUpdated")
@@ -4244,11 +4448,13 @@ extension SessionLogic {
 
     public static func verifyDelegationJumpParent(
         expected: DelegationItem,
-        currentResolution: DelegationResolution
+        currentResolution: DelegationResolution,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
         verifyDelegationJumpParent(
-            fingerprint: expected.actionFingerprint,
-            currentResolution: currentResolution
+            fingerprint: DelegationActionFingerprint(item: expected, sourceAuthEpoch: currentSourceAuthEpoch),
+            currentResolution: currentResolution,
+            currentSourceAuthEpoch: currentSourceAuthEpoch
         )
     }
 
@@ -4256,10 +4462,12 @@ extension SessionLogic {
     public static func verifyDelegationFocusChild(
         fingerprint expected: DelegationActionFingerprint,
         currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>
+        enabledSources: Set<AgentSource>,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
-        guard let current = currentResolution.itemByKey[expected.key],
-              expected.matches(current),
+        guard let current = verifiedDelegationItem(
+            expected, in: currentResolution, currentSourceAuthEpoch: currentSourceAuthEpoch
+        ),
               current.kind == .matchedLive,
               let ck = current.childSessionKey,
               currentResolution.sessions.contains(where: { $0.sessionKey == ck }) else {
@@ -4275,10 +4483,12 @@ extension SessionLogic {
     public static func verifyDelegationReplayTarget(
         fingerprint expected: DelegationActionFingerprint,
         currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>
+        enabledSources: Set<AgentSource>,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
-        guard let current = currentResolution.itemByKey[expected.key],
-              expected.matches(current) else {
+        guard let current = verifiedDelegationItem(
+            expected, in: currentResolution, currentSourceAuthEpoch: currentSourceAuthEpoch
+        ) else {
             return .stale(reason: "taskUpdated")
         }
         if current.parentSessionKey == nil && !enabledSources.contains(current.childSource) {
@@ -4308,12 +4518,14 @@ extension SessionLogic {
     public static func verifyDelegationReplayTarget(
         expected: DelegationItem,
         currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>
+        enabledSources: Set<AgentSource>,
+        currentSourceAuthEpoch: UInt64? = nil
     ) -> DelegationActionVerificationResult {
         verifyDelegationReplayTarget(
-            fingerprint: expected.actionFingerprint,
+            fingerprint: DelegationActionFingerprint(item: expected, sourceAuthEpoch: currentSourceAuthEpoch),
             currentResolution: currentResolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: currentSourceAuthEpoch
         )
     }
 }
@@ -4347,12 +4559,29 @@ extension SessionLogic {
         parseDelegationStreamTail(data: data, maxEntries: maxEntries, round: nil)
     }
 
-    static func parseDelegationStreamTail(
-        data: Data, maxEntries: Int, round: Int?
+    private struct SteerReceiptKey: Hashable, Sendable {
+        let round: Int?
+        let turn: String
+        let client: String
+    }
+
+    private static func steerDelivery(_ event: [String: Any]) -> (marker: String, rank: Int) {
+        switch CoreKit.nonEmptyStr(event, "observationOutcome")?.lowercased() {
+        case "delivered": return ("steer.delivered", 4)
+        case "not_observed": return ("steer.not_observed", 3)
+        case "unverifiable": return ("steer.unverifiable", 2)
+        case "pending": return ("steer.pending", 1)
+        default: return (parseStrictBool(event["ok"]) == false ? "steer.failed" : "steer.delivery", 0)
+        }
+    }
+
+    public static func parseDelegationStreamTail(
+        data: Data, maxEntries: Int, round: Int?, requireExplicitRoundMatch: Bool = false
     ) -> [DelegationStreamPreviewEntry] {
         guard maxEntries > 0 else { return [] }
         typealias Entry = DelegationStreamPreviewEntry
         var structured: [Entry] = []
+        var receipts: [SteerReceiptKey: (index: Int, rank: Int)] = [:]
         var deltas: [Entry] = []
         var pending: (kind: Entry.Kind, id: String?, offset: Int, text: String, ts: Date?)?
 
@@ -4373,10 +4602,16 @@ extension SessionLogic {
 
         // Each line is independent. Invalid fragments at either end cannot poison the tail.
         for line in data.split(separator: 10) {
-            guard let event = CoreKit.jsonDict(Data(line)), let type = event["type"] as? String,
-                  round == nil || event["round"] == nil || parseStrictInt(event["round"]) == round else {
+            guard let event = CoreKit.jsonDict(Data(line)), let type = event["type"] as? String else {
                 flush()
                 continue
+            }
+            if let targetRound = round {
+                let tagged = event["round"] != nil && !(event["round"] is NSNull)
+                guard tagged ? parseStrictInt(event["round"]) == targetRound : !requireExplicitRoundMatch else {
+                    flush()
+                    continue
+                }
             }
             let ts = AppDate.parseISO8601(CoreKit.str(event, "ts", "timestamp"))
             if structured.isEmpty, type == "agent_message.delta" || type == "reasoning.delta" {
@@ -4426,10 +4661,36 @@ extension SessionLogic {
             case "turn.completed", "turn.failed":
                 kind = .status
                 raw = type
-            case _ where type == "steer" || type == "turn.steered" || type.hasPrefix("steer."):
+            case "steer.delivery":
+                // Receipts can arrive out of order. Keep one slot per turn/client within a round.
+                let delivery = steerDelivery(event)
+                guard let turn = CoreKit.nonEmptyStr(event, "turnId", "turn_id"),
+                      let client = CoreKit.nonEmptyStr(event, "clientId", "clientUserMessageId", "client_id") else {
+                    kind = .steer
+                    raw = delivery.marker
+                    break
+                }
+                let key = SteerReceiptKey(round: parseStrictInt(event["round"]) ?? round, turn: turn, client: client)
+                let receipt = Entry(id: line.startIndex, kind: .steer, summary: delivery.marker, timestamp: ts)
+                if let prior = receipts[key] {
+                    guard delivery.rank > prior.rank else { continue }
+                    structured[prior.index] = receipt
+                    receipts[key] = (prior.index, delivery.rank)
+                } else {
+                    receipts[key] = (structured.count, delivery.rank)
+                    structured.append(receipt)
+                }
+                continue
+            case "steer", "turn.steered":
                 kind = .steer
-                // The supervisor's message can contain private instructions. Show the marker only.
-                raw = event["ok"] as? Bool == false ? "steer.failed" : type
+                raw = parseStrictBool(event["ok"]) == false ? "steer.failed" : type
+            case "steer.failed", "steer.pending", "steer.delivered", "steer.not_observed",
+                 "steer.unverifiable", "steer.requested", "steer.accepted":
+                kind = .steer
+                raw = type
+            case _ where type.hasPrefix("steer."):
+                kind = .steer
+                raw = parseStrictBool(event["ok"]) == false ? "steer.failed" : "steer"
             default: continue
             }
             if let result = entry(kind, raw, line.startIndex, ts) { structured.append(result) }
