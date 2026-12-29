@@ -2830,7 +2830,9 @@ public enum ReplayLogic {
         // The cumulative job start is not evidence of a resumed turn.
         guard m.round > 1, CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server",
               let turn = validEpoch(m.timings?.turnStartedAt?.timeIntervalSince1970),
-              turn >= (start ?? 0) else { return nil }
+              turn >= (start ?? 0),
+              turn >= (validEpoch(m.timings?.spawnedAt?.timeIntervalSince1970) ?? 0),
+              turn <= (validEpoch(m.endedAtEpoch) ?? .greatestFiniteMagnitude) else { return nil }
         return turn
     }
 
@@ -2950,9 +2952,10 @@ public enum ReplayLogic {
         var rawByGroup: [DelegatedTrackGroupKey: [ReplayRawStep]] = [:]
         var windowsByGroup: [DelegatedTrackGroupKey: [DelegationManifestRecord]] = [:]
         var nestedSpecs: [NestedDescendantSpec] = []
-        var groupsWithDescendants = Set<DelegatedTrackGroupKey>()
+        var groupsWithRawEvidence = Set<DelegatedTrackGroupKey>()
 
         func appendSteps(_ steps: [ReplayRawStep], for gk: DelegatedTrackGroupKey, manifest: DelegationManifestRecord) {
+            if !steps.isEmpty { groupsWithRawEvidence.insert(gk) }
             windowsByGroup[gk, default: []].append(manifest)
             if let existing = rawByGroup[gk] {
                 if existing != steps {
@@ -2967,9 +2970,9 @@ public enum ReplayLogic {
         for input in sortedInputs {
             let gk = groupKey(input)
             appendSteps(input.childRawSteps, for: gk, manifest: input.manifest)
+            if !input.descendants.isEmpty { groupsWithRawEvidence.insert(gk) }
             // Only real verified threads can own/share nested descendant rollout sub-threads.
             if gk.isVerifiedThread, !input.descendants.isEmpty {
-                groupsWithDescendants.insert(gk)
                 let fallbackRaw = validEpoch(input.manifest.startedAtEpoch) ?? input.childOriginTimestamp
                 for child in input.descendants {
                     let cKey = descendantThreadKey(for: child)
@@ -3170,37 +3173,39 @@ public enum ReplayLogic {
 
             // Rebuild directly in parent time with the same catalog as standalone
             // replay. A thread can be empty after clipping to the union of job windows.
-            if let warp, !input.childRawSteps.isEmpty || groupsWithDescendants.contains(gk) || rawByGroup[gk]?.isEmpty == false {
+            if let warp, let steps = rawByGroup[gk], !steps.isEmpty {
                 let direct = buildTrack(id: trackId, name: trackName, roleLabel: roleLabel, kind: .subagent,
                     parentTrackId: resolvedParentId, depth: parentDepth + 1,
-                    steps: sortSteps(rawByGroup[gk] ?? []), warp: warp, source: childSource, pricing: pricing,
+                    steps: sortSteps(steps), warp: warp, source: childSource, pricing: pricing,
                     delegationLineage: lineage)
                 mergedChildTracks.append(direct)
                 trackDepthById[trackId] = direct.depth
                 continue
             }
 
-            // Timeline-only inputs (older callers) have no raw steps to reprice.
-            let srcTracks: [ReplayTrack] = input.childTimeline.tracks
+            // Only legacy timeline-only inputs may reuse precomputed telemetry. If all raw
+            // evidence was clipped or deduplicated, fall through to the manifest span.
+            let timeline = groupsWithRawEvidence.contains(gk) ? nil : input.childTimeline
+            let srcTracks = timeline?.tracks ?? []
             let calibratedTokens: Int = {
                 let fromTracks = srcTracks.reduce(0) { acc, t in
                     acc.addingReportingOverflow(max(0, t.totalTokens)).overflow ? Int.max : (acc + max(0, t.totalTokens))
                 }
-                return fromTracks > 0 ? fromTracks : max(0, input.childTimeline.totalTokens)
+                return fromTracks > 0 ? fromTracks : max(0, timeline?.totalTokens ?? 0)
             }()
             let calibratedOutputTokens = srcTracks.reduce(0) { acc, t in
                 acc.addingReportingOverflow(max(0, t.outputTokens)).overflow ? Int.max : (acc + max(0, t.outputTokens))
             }
             let calibratedCost: Double = {
                 let fromTracks = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.estimatedCostUSD) }
-                return fromTracks > 0 ? fromTracks : CoreKit.nonNeg(input.childTimeline.totalCostUSD)
+                return fromTracks > 0 ? fromTracks : CoreKit.nonNeg(timeline?.totalCostUSD ?? 0)
             }()
             let calibratedRetryCount = srcTracks.reduce(0) { $0 + max(0, $1.retryCount) }
             let calibratedRetryWaste = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.retryWasteUSD) }
             let calibratedModelClass = srcTracks.first?.modelClass
                 ?? m.model.map { ExternalModelBucket.classify($0, source: childSource).fallbackModelClass }
                 ?? .other
-            let calibratedAnatomy = aggregateAnatomy(from: srcTracks) ?? input.childTimeline.anatomy
+            let calibratedAnatomy = aggregateAnatomy(from: srcTracks) ?? timeline?.anatomy
 
             var shiftedSegments: [ReplaySegment]
             do {
@@ -3293,7 +3298,20 @@ public enum ReplayLogic {
         // and emit spawn beams linking parent thread -> single canonical child track for ALL nested edges.
         var usedBeamIds = Set(parent.beams.map(\.id))
         if let warp, !nestedSpecs.isEmpty {
-            let orderedNested = nestedSpecs.sorted { a, b in
+            // Walk upward from surviving groups to keep intermediate parents, even
+            // if inputs arrive out of depth order. The set also bounds cyclic chains.
+            let byChild = Dictionary(grouping: nestedSpecs, by: \.childGroup)
+            var retained = Set(byChild.keys.filter { rawByGroup[$0]?.isEmpty == false })
+            var pending = Array(retained)
+            while let child = pending.popLast() {
+                for spec in byChild[child] ?? [] where retained.insert(spec.parentGroup).inserted {
+                    pending.append(spec.parentGroup)
+                }
+            }
+            // Direct jobs already own a track even if only their manifest span remains.
+            let orderedNested = nestedSpecs.filter {
+                retained.contains($0.childGroup) || jobs[$0.childGroup] != nil
+            }.sorted { a, b in
                 if a.descriptor.depth != b.descriptor.depth { return a.descriptor.depth < b.descriptor.depth }
                 return a.childGroup.preferredTrackId < b.childGroup.preferredTrackId
             }

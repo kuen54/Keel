@@ -301,15 +301,40 @@ struct SessionTabView: View {
             }
             return true
         }
-        return sessionStore.canFocusInteractiveSession(sk)
+        guard let session = snap.sessions.first(where: { $0.sessionKey == sk }) else { return false }
+        return SessionLogic.canFocusInteractiveSession(
+            session: session, resolution: snap.resolution,
+            hasInteractiveTarget: snap.interactiveTarget(for: sk) != nil, enabledSources: snap.enabledSources
+        )
     }
 
-    private func handleRootTapOrActivate(_ sk: SessionKey) {
-        let snap = activeSnapshot
-        if snap.resolution.orphanBySessionKey[sk] != nil, !canFocusRootSession(sk, in: snap) {
-            toggleOrphanDetail(sk)
-        } else {
+    private func handleRootTapOrActivate(
+        _ sk: SessionKey, orphan fingerprint: DelegationActionFingerprint?, rendered: LiveSessionSnapshot
+    ) {
+        let latest = sessionStore.liveSnapshot
+        guard let fingerprint else {
+            // An unversioned row, or a regular root rebound as a delegation, cannot authorize focus.
+            guard rendered.resolution.orphanBySessionKey[sk] == nil,
+                  latest.resolution.orphanBySessionKey[sk] == nil,
+                  latest.resolution.itemByChildSessionKey[sk] == nil else {
+                sessionStore.showTransientHint("taskUpdated")
+                return
+            }
             sessionStore.jump(sessionKey: sk)
+            return
+        }
+        guard fingerprint.childSessionKey == sk,
+              fingerprint.sourceAuthEpoch == latest.sourceAuthEpoch,
+              let orphan = latest.resolution.orphanBySessionKey[sk], fingerprint.matches(orphan),
+              latest.enabledSources.contains(orphan.childSource),
+              rendered.interactiveTarget(for: sk) == latest.interactiveTarget(for: sk) else {
+            sessionStore.showTransientHint("taskUpdated")
+            return
+        }
+        if canFocusRootSession(sk, in: rendered) {
+            _ = sessionStore.focusInteractiveChild(for: fingerprint, intent: .primaryRootJump)
+        } else {
+            toggleOrphanDetail(sk)
         }
     }
 
@@ -395,8 +420,8 @@ struct SessionTabView: View {
             switch effect {
             case .jumpToSession(let sid):
                 sessionStore.jump(legacySessionId: sid)
-            case .jumpToSessionKey(let sk):
-                handleRootTapOrActivate(sk)
+            case .jumpToSessionKey(let sk, let orphan):
+                handleRootTapOrActivate(sk, orphan: orphan, rendered: activeSnapshot)
             case .openBlackBox(let preferred):
                 sessionStore.openBlackBox(preferredMissionId: preferred)
             case .openBlackBoxForDelegation(let fingerprint):
@@ -721,7 +746,9 @@ struct SessionTabView: View {
                     selectedRowKey: deck.selectedRowKey,
                     showSourceIcons: showSourceIcons,
                     hoverObservable: hoverBox.observable,
-                    onSelectRoot: { handleRootTapOrActivate($0.sessionKey) },
+                    onSelectRoot: { root in
+                        handleRootTapOrActivate(root.sessionKey, orphan: proj.orphanFingerprint(for: root.sessionKey), rendered: snap)
+                    },
                     onSelectDelegation: { dk, pk in handleRadarDelegationSelect(dk, parentKey: pk) }
                 )
                 .equatable()
@@ -830,7 +857,8 @@ struct SessionTabView: View {
         let _ = standaloneReplayProbeRev
         for item in snapshot.resolution.itemByKey.values {
             guard case .verifiedOpenReplay(let target, _) = SessionLogic.verifyDelegationReplayTarget(
-                expected: item, currentResolution: snapshot.resolution, enabledSources: snapshot.enabledSources,
+                fingerprint: .init(item: item, sourceAuthEpoch: snapshot.sourceAuthEpoch),
+                currentResolution: snapshot.resolution, enabledSources: snapshot.enabledSources,
                 currentSourceAuthEpoch: snapshot.sourceAuthEpoch
             ) else { continue }
             if target.primaryMissionId != nil || (target.standaloneChildMissionId != nil &&
@@ -1118,6 +1146,7 @@ struct SessionTabView: View {
                     return sessionStore.canCopyCompactHint(for: sk)
                 }()
                 let canFocusRoot = canFocusRootSession(sk, in: snapshot)
+                let orphanFingerprint = projection.orphanFingerprint(for: sk)
 
                 ParentSessionRow(
                     group: group, sourceAuthEpoch: snapshot.sourceAuthEpoch,
@@ -1133,7 +1162,7 @@ struct SessionTabView: View {
                     rowHover: hoverBox.observable.rowState(for: rootRowKey),
                     copyFeedbackState: copyFeedbackBox.observable.rowState(for: rootRowKey),
                     monitorState: monitorState,
-                    onJump: { handleRootTapOrActivate(sk) },
+                    onJump: { handleRootTapOrActivate(sk, orphan: orphanFingerprint, rendered: snapshot) },
                     onCopyCompact: { dispatchDeck(.requestCopyCompact(sk, projection: projection)) },
                     onCollapseMore: { dispatchDeck(.collapseMore(parentKey: sk, projection: projection)) },
                     onOpenReplay: {

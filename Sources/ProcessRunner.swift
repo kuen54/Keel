@@ -126,13 +126,24 @@ enum AppFS {
     }
 
     /// Caller owns the returned descriptor. Darwin rejects O_NOFOLLOW_ANY combined with O_NOFOLLOW.
-    static func openPinnedDirectory(at path: String) -> (fd: Int32, stamp: PinnedFileStamp)? {
+    static func openPinnedDirectory(at path: String, noFollowAny: Bool = false) -> (fd: Int32, stamp: PinnedFileStamp)? {
         guard !path.utf8.contains(0) else {
             errno = EINVAL
             return nil
         }
-        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)
-        guard fd >= 0 else { return nil }
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_DIRECTORY | (noFollowAny ? O_NOFOLLOW_ANY : O_NOFOLLOW)
+        let directory = PinnedDirectoryPath.normalized(path)
+        let fd = Darwin.open(directory, flags)
+        guard fd >= 0 else {
+            // Diagnose a rejected leaf only. Never retry the open or follow the link.
+            let error = errno
+            if !noFollowAny && error == ENOTDIR {
+                var leaf = Darwin.stat()
+                let linked = Darwin.lstat(directory, &leaf) == 0 && leaf.st_mode & S_IFMT == S_IFLNK
+                errno = PinnedDirectoryPath.openError(error, isSymlink: linked)
+            }
+            return nil
+        }
         var st = Darwin.stat()
         let result = Darwin.fstat(fd, &st)
         guard result == 0, st.st_mode & S_IFMT == S_IFDIR else {
@@ -145,8 +156,8 @@ enum AppFS {
     }
 
     /// Read directory-entry identities in one pass, without stat'ing each child.
-    static func listDirectoryInodes(at path: String) -> [String: UInt64]? {
-        guard let pin = openPinnedDirectory(at: path) else { return nil }
+    static func listDirectoryInodes(at path: String, noFollowAny: Bool = false) -> [String: UInt64]? {
+        guard let pin = openPinnedDirectory(at: path, noFollowAny: noFollowAny) else { return nil }
         defer { Darwin.close(pin.fd) }
         return listDirectoryInodes(dirFd: pin.fd)
     }
@@ -187,9 +198,11 @@ enum AppFS {
         return PinnedFileStamp(st)
     }
 
-    static func readBoundedRegularFile(inDirPath path: String, name: String, maxBytes: Int) -> BoundedFileReadResult {
+    static func readBoundedRegularFile(
+        inDirPath path: String, name: String, maxBytes: Int, noFollowAny: Bool = false
+    ) -> BoundedFileReadResult {
         guard maxBytes > 0, isFilenameComponent(name) else { return .rejected }
-        guard let pin = openPinnedDirectory(at: path) else { return .openFailure(errno) }
+        guard let pin = openPinnedDirectory(at: path, noFollowAny: noFollowAny) else { return .openFailure(errno) }
         defer { Darwin.close(pin.fd) }
         return readBoundedRegularFile(inDirFd: pin.fd, name: name, maxBytes: maxBytes)
     }

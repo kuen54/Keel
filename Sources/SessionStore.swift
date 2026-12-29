@@ -35,6 +35,12 @@ struct LiveSessionSnapshot: Equatable {
         enabledSources: [.antigravity]
     )
 
+    func interactiveTarget(for key: SessionKey) -> SessionTarget? {
+        guard let target = targetsByKey[key],
+              SessionLogic.devTTY(target.tty) != nil || target.appPid != nil || target.terminal != .unknown else { return nil }
+        return target
+    }
+
     var sessions: [SessionInfo] { resolution.sessions }
     var topLevelSessions: [SessionInfo] { SessionLogic.topLevelSessions(resolution.sessions) }
     var anyDoneUnseen: Bool { !doneUnseenKeys.isEmpty }
@@ -530,11 +536,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    @discardableResult
-    func openBlackBoxForDelegation(_ expected: DelegationItem) -> Bool {
-        openBlackBoxForDelegation(DelegationActionFingerprint(item: expected, sourceAuthEpoch: sourceAuthEpoch))
-    }
-
     private func standaloneProbeKey(_ item: DelegationItem) -> SessionKey? {
         guard enabledSources.contains(item.childSource),
               let tid = item.verifiedThreadId,
@@ -643,14 +644,6 @@ final class SessionStore: ObservableObject {
         case .verifiedCopy, .verifiedJumpParent, .verifiedFocusChild:
             return false
         }
-    }
-
-    @discardableResult
-    func openStandaloneDelegationReplay(for expected: DelegationItem, onVerifiedOpen: (() -> Void)? = nil) -> Bool {
-        openStandaloneDelegationReplay(
-            for: DelegationActionFingerprint(item: expected, sourceAuthEpoch: sourceAuthEpoch),
-            onVerifiedOpen: onVerifiedOpen
-        )
     }
 
     func selectReplayMission(_ id: String, force: Bool = false) {
@@ -774,14 +767,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    func verifiedCopyCommand(for expected: DelegationItem, action: LiveCopyAction) -> String? {
-        let fingerprint = DelegationActionFingerprint(
-            item: expected, expectedCommand: SessionLogic.resolvedCopyCommand(for: expected, action: action),
-            sourceAuthEpoch: sourceAuthEpoch
-        )
-        return verifiedCopyCommand(for: fingerprint, action: action)
-    }
-
     /// Re-verifies full fingerprint and secondary-focuses parent AGY session (no markSeen, preserves panel open) (P0-04/P0-05).
     @discardableResult
     func jumpToVerifiedDelegationParent(for fingerprint: DelegationActionFingerprint) -> Bool {
@@ -800,14 +785,8 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    @discardableResult
-    func jumpToVerifiedDelegationParent(for expected: DelegationItem) -> Bool {
-        jumpToVerifiedDelegationParent(for: DelegationActionFingerprint(item: expected, sourceAuthEpoch: sourceAuthEpoch))
-    }
-
     private func hasInteractiveTarget(for sessionKey: SessionKey) -> Bool {
-        guard let target = liveSnapshot.targetsByKey[sessionKey] else { return false }
-        return SessionLogic.devTTY(target.tty) != nil || target.appPid != nil || target.terminal != .unknown
+        liveSnapshot.interactiveTarget(for: sessionKey) != nil
     }
 
     /// True iff a live delegated child (or orphan) has a verified interactive terminal TTY or GUI app target.
@@ -818,44 +797,26 @@ final class SessionStore: ObservableObject {
         return hasInteractiveTarget(for: ck)
     }
 
-    /// True iff a top-level root session (including lockless `proc-` roots and authorized interactive orphans)
-    /// can be focused in an OS window or terminal (R2 P1-1).
-    func canFocusInteractiveSession(_ sessionKey: SessionKey) -> Bool {
-        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
-        return SessionLogic.canFocusInteractiveSession(
-            session: session,
-            resolution: liveSnapshot.resolution,
-            hasInteractiveTarget: hasInteractiveTarget(for: sessionKey),
-            enabledSources: enabledSources
-        )
-    }
-
-    /// Secondary-focuses an interactive delegated child only after full fingerprint re-verification (P0-04/P0-05).
+    /// Orphan roots retain primary jump semantics. Drawer actions use secondary focus.
     @discardableResult
-    func focusInteractiveChild(for fingerprint: DelegationActionFingerprint) -> Bool {
+    func focusInteractiveChild(
+        for fingerprint: DelegationActionFingerprint, intent: SessionFocusIntent = .secondaryFocus
+    ) -> Bool {
         switch SessionLogic.verifyDelegationFocusChild(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
             enabledSources: enabledSources,
-            currentSourceAuthEpoch: sourceAuthEpoch
+            currentSourceAuthEpoch: sourceAuthEpoch,
+            hasInteractiveTarget: fingerprint.childSessionKey.flatMap(liveSnapshot.interactiveTarget) != nil
         ) {
         case .verifiedFocusChild(let ck):
-            guard hasInteractiveTarget(for: ck) else {
-                setJumpHint("taskUpdated")
-                return false
-            }
-            return focusSession(sessionKey: ck, intent: .secondaryFocus)
+            return focusSession(sessionKey: ck, intent: intent)
         case .stale(let reason):
             setJumpHint(reason)
             return false
         case .verifiedCopy, .verifiedJumpParent, .verifiedOpenReplay:
             return false
         }
-    }
-
-    @discardableResult
-    func focusInteractiveChild(for expected: DelegationItem) -> Bool {
-        focusInteractiveChild(for: DelegationActionFingerprint(item: expected, sourceAuthEpoch: sourceAuthEpoch))
     }
 
     /// True iff `sessionKey` is on a known interactive surface that supports `/compact` command paste.
@@ -1066,7 +1027,7 @@ private final class DelegationTailReader: @unchecked Sendable {
         }
         // Root comes only from the scanner's AGYLocator. Pin every directory before opening children.
         guard authorized(), key.round >= 1, SessionLogic.isSafeAgy2CodexJobId(key.jobId),
-              let (base, _) = AppFS.openPinnedDirectory(at: root) else { return unavailable() }
+              let (base, _) = AppFS.openPinnedDirectory(at: root, noFollowAny: true) else { return unavailable() }
         defer { Darwin.close(base) }
         let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
         let jobs = Darwin.openat(base, "jobs", flags | O_DIRECTORY)

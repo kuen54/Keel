@@ -1788,12 +1788,10 @@ final class SessionReplayService {
     }
 
     private func loadDelegationManifests() -> [LoadedManifest] {
-        var dir = AGYLocator.delegationsDir(
+        let dir = AGYLocator.delegationsDir(
             home: homeDir,
             envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
         )
-        // A trailing separator would make the final component intermediate for O_NOFOLLOW.
-        while dir.hasSuffix("/") && dir != "/" { dir.removeLast() }
         var next: [String: ManifestObservation] = [:]
         defer { delegationManifestCache = next }
         guard let (dirFd, _) = AppFS.openPinnedDirectory(at: dir) else { return [] }

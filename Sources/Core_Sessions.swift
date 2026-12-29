@@ -1460,8 +1460,9 @@ public enum SessionLogic {
         return value.isFinite && value >= 0 ? value : nil
     }
 
-    private static func parseStrictInt(_ raw: Any?) -> Int? {
+    private static func parseStrictInt(_ raw: Any?, requireIntegerType: Bool = false) -> Int? {
         guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        if requireIntegerType { return CFNumberIsFloatType(num) ? nil : num as? Int }
         let d = num.doubleValue
         guard d.isFinite, d.rounded(.towardZero) == d, d >= Double(Int.min), d <= Double(Int.max) else { return nil }
         return num.intValue
@@ -2067,10 +2068,11 @@ public enum SessionLogic {
               isSafeShellToken(cleanJob) else {
             return (.none, nil, nil)
         }
+        // v2 binds both replay and --exec to the manifest, even under a human lease.
         let extracted = extractVerifiedCodexThreadId(
             explicitThreadId: explicitThreadId,
-            matchedThreadId: matchedThreadId,
-            manifestTakeoverCommand: manifestTakeoverCommand,
+            matchedThreadId: hasV2HarnessContract ? nil : matchedThreadId,
+            manifestTakeoverCommand: hasV2HarnessContract ? nil : manifestTakeoverCommand,
             childSource: source
         )
         guard !extracted.invalidExplicit else { return (.none, nil, nil) }
@@ -2083,9 +2085,8 @@ public enum SessionLogic {
         if let cleanHarness = allowedHarness {
             guard isSafeAgy2CodexJobId(cleanJob) else { return (.none, nil, verifiedTid) }
             let handoffCmd = "\(cleanHarness) takeover \(cleanJob)"
-            // --exec reads the manifest itself. Neither a PID match nor a legacy resume hint qualifies.
-            let v2 = cleanHarness == "agy2codex" && hasV2HarnessContract
-            if let tid = verifiedTid, !v2 || explicitThreadId != nil {
+            if let tid = verifiedTid {
+                let v2 = cleanHarness == "agy2codex" && hasV2HarnessContract
                 let fullCmd = v2 ? "\(handoffCmd) --exec"
                     : "\(handoffCmd) && codex resume --all --include-non-interactive \(tid)"
                 return (.copyTakeover(command: fullCmd), handoffCmd, tid)
@@ -2269,6 +2270,7 @@ public enum SessionLogic {
             return value
         }
         func flag(_ key: String) -> Bool? { protection(root[key], parseStrictBool) }
+        let runId = protection(root["runId"]) { CoreKit.nonEmpty($0 as? String) }
         let stopPending = flag("stopPending") ?? false
         let stopRun = protection(root["stopPendingRunId"]) { CoreKit.nonEmpty($0 as? String) }
         let spawnPending = flag("childSpawnPending") ?? false
@@ -2276,6 +2278,7 @@ public enum SessionLogic {
         let takeover = protection(root["takeover"]) { $0 as? [String: Any] }
         let kind = protection(takeover?["kind"]) { DelegationTakeoverKind(normalized: $0 as? String) }
         let epoch = protection(takeover?["epoch"]) { CoreKit.nonEmpty($0 as? String) }
+        if takeover != nil && kind == nil && epoch == nil { malformed = true }
         let handedBackAt = protection(root["handedBackAt"]) { AppDate.parseISO8601($0 as? String) }
         let abandoned = flag("abandoned") ?? false
         let quarantined = flag("quarantined") ?? false
@@ -2320,7 +2323,7 @@ public enum SessionLogic {
             jobDir: CoreKit.nonEmptyStr(root, "jobDir"),
             timings: timings,
             manifestDir: manifestDir,
-            runId: CoreKit.nonEmptyStr(root, "runId"),
+            runId: runId,
             checkoutIdentity: CoreKit.nonEmptyStr(root, "checkoutRealpath") ?? workDir ?? repoRoot,
             resultSchemaVersion: parseStrictInt(root["resultSchemaVersion"]).flatMap { $0 > 0 ? $0 : nil },
             hasV2HarnessContract: hasV2Contract,
@@ -4417,26 +4420,6 @@ extension SessionLogic {
         return .verifiedCopy(command: liveCmd)
     }
 
-    public static func verifyDelegationCopyAction(
-        expected: DelegationItem,
-        action: LiveCopyAction,
-        currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>,
-        currentSourceAuthEpoch: UInt64? = nil
-    ) -> DelegationActionVerificationResult {
-        verifyDelegationCopyAction(
-            fingerprint: DelegationActionFingerprint(
-                item: expected,
-                expectedCommand: resolvedCopyCommand(for: expected, action: action),
-                sourceAuthEpoch: currentSourceAuthEpoch
-            ),
-            action: action,
-            currentResolution: currentResolution,
-            enabledSources: enabledSources,
-            currentSourceAuthEpoch: currentSourceAuthEpoch
-        )
-    }
-
     /// Re-verifies full fingerprint & live parent presence before secondary-focusing parent AGY session.
     public static func verifyDelegationJumpParent(
         fingerprint expected: DelegationActionFingerprint,
@@ -4453,26 +4436,15 @@ extension SessionLogic {
         return .verifiedJumpParent(parentKey: pk)
     }
 
-    public static func verifyDelegationJumpParent(
-        expected: DelegationItem,
-        currentResolution: DelegationResolution,
-        currentSourceAuthEpoch: UInt64? = nil
-    ) -> DelegationActionVerificationResult {
-        verifyDelegationJumpParent(
-            fingerprint: DelegationActionFingerprint(item: expected, sourceAuthEpoch: currentSourceAuthEpoch),
-            currentResolution: currentResolution,
-            currentSourceAuthEpoch: currentSourceAuthEpoch
-        )
-    }
-
-    /// Re-verifies full fingerprint, live match, and source authorization before secondary-focusing interactive child.
+    /// Verify the interactive target for either a primary orphan jump or a secondary drawer action.
     public static func verifyDelegationFocusChild(
         fingerprint expected: DelegationActionFingerprint,
         currentResolution: DelegationResolution,
         enabledSources: Set<AgentSource>,
-        currentSourceAuthEpoch: UInt64? = nil
+        currentSourceAuthEpoch: UInt64?,
+        hasInteractiveTarget: Bool
     ) -> DelegationActionVerificationResult {
-        guard let current = verifiedDelegationItem(
+        guard hasInteractiveTarget, let current = verifiedDelegationItem(
             expected, in: currentResolution, currentSourceAuthEpoch: currentSourceAuthEpoch
         ),
               current.kind == .matchedLive,
@@ -4480,8 +4452,10 @@ extension SessionLogic {
               currentResolution.sessions.contains(where: { $0.sessionKey == ck }) else {
             return .stale(reason: "taskUpdated")
         }
-        if current.parentSessionKey == nil && !enabledSources.contains(current.childSource) {
-            return .stale(reason: "taskUpdated")
+        if current.parentSessionKey == nil {
+            guard enabledSources.contains(current.childSource), currentResolution.orphanBySessionKey[ck] == current else {
+                return .stale(reason: "taskUpdated")
+            }
         }
         return .verifiedFocusChild(childSessionKey: ck)
     }
@@ -4520,20 +4494,6 @@ extension SessionLogic {
             standaloneChildMissionId: standaloneId
         )
         return .verifiedOpenReplay(target: target, item: current)
-    }
-
-    public static func verifyDelegationReplayTarget(
-        expected: DelegationItem,
-        currentResolution: DelegationResolution,
-        enabledSources: Set<AgentSource>,
-        currentSourceAuthEpoch: UInt64? = nil
-    ) -> DelegationActionVerificationResult {
-        verifyDelegationReplayTarget(
-            fingerprint: DelegationActionFingerprint(item: expected, sourceAuthEpoch: currentSourceAuthEpoch),
-            currentResolution: currentResolution,
-            enabledSources: enabledSources,
-            currentSourceAuthEpoch: currentSourceAuthEpoch
-        )
     }
 }
 
@@ -4614,8 +4574,8 @@ extension SessionLogic {
                 continue
             }
             if let targetRound = round {
-                let tagged = event["round"] != nil && !(event["round"] is NSNull)
-                guard tagged ? parseStrictInt(event["round"]) == targetRound : !requireExplicitRoundMatch else {
+                let matches = event["round"].map { parseStrictInt($0, requireIntegerType: true) == targetRound }
+                guard matches ?? !requireExplicitRoundMatch else {
                     flush()
                     continue
                 }

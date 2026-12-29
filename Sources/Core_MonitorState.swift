@@ -126,6 +126,20 @@ struct ProcExecCacheEntry: Equatable, Sendable {
     }
 }
 
+enum PinnedDirectoryPath: Equatable, Sendable {
+    /// A trailing slash would make the final symlink an intermediate component for O_NOFOLLOW.
+    static func normalized(_ path: String) -> String {
+        var result = path
+        while result != "/" && result.hasSuffix("/") { result.removeLast() }
+        return result
+    }
+
+    // Some Darwin versions report ENOTDIR before checking O_NOFOLLOW.
+    static func openError(_ error: Int32, isSymlink: Bool) -> Int32 {
+        error == POSIXErrorCode.ENOTDIR.rawValue && isSymlink ? POSIXErrorCode.ELOOP.rawValue : error
+    }
+}
+
 /// A listing determines membership. Only verified file observations contribute
 /// records. Both indexes below are derived from the table and updated together.
 struct DelegationDirectoryCache: Equatable, Sendable {
@@ -306,21 +320,7 @@ enum DelegationTailPolicy: Equatable, Sendable {
     }
 
     static func requiresExplicitRoundMatch(fileKind: DelegationTailFileKind, round: Int) -> Bool {
-        fileKind == .cumulativeEvents && round > 1
-    }
-
-    /// Cumulative logs can still end with the previous run's untagged output.
-    static func filterJSONLForExplicitRound(_ data: Data, expectedRound: Int) -> Data {
-        var result = Data()
-        for line in data.split(separator: 0x0A) {
-            // NSNumber bridges both true and 1.0 to Int. Check the JSON number type first.
-            guard let round = CoreKit.jsonDict(line)?["round"] as? NSNumber,
-                  CFGetTypeID(round) == CFNumberGetTypeID(), !CFNumberIsFloatType(round),
-                  round as? Int == expectedRound else { continue }
-            if !result.isEmpty { result.append(0x0A) }
-            result.append(line)
-        }
-        return result
+        round > 1 && fileKind != .roundEvents
     }
 }
 

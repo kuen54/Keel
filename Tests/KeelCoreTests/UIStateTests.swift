@@ -1242,6 +1242,43 @@ struct UIStateTests {
 }
 
 extension UIStateTests {
+    @Test("Click and Return retain the rendered orphan job, run and authorization epoch")
+    func interactiveOrphanRootActivation() throws {
+        let child = SessionInfo(pid: 42, sessionId: "thread", cwd: "/repo", status: .busy, source: .codex)
+        let key = child.sessionKey
+        func resolve(_ job: String, _ run: String) -> DelegationResolution {
+            let manifest = DelegationManifestRecord(jobId: job, childThreadId: child.sessionId, childPid: child.pid,
+                state: .running, lastEventAt: Date(timeIntervalSince1970: 99), runId: run)
+            return SessionLogic.reconcileDelegationsDetailed(sessions: [child], manifests: [manifest],
+                alivePids: [42], authorizedOrphanSources: [.codex], now: 100)
+        }
+        let original = resolve("job", "run-1")
+        let item = try #require(original.orphanBySessionKey[key])
+        #expect(item.kind == .matchedLive)
+        for mode in [TelemetryVisualMode.classic, .instrument, .pila] {
+            let projection = LiveProjection.build(resolution: original, labels: [:], doneUnseenKeys: [], filter: .all,
+                visualMode: mode, sourceAuthEpoch: 7)
+            let click = try #require(projection.orphanFingerprint(for: key))
+            #expect(click.matches(item) && click.sourceAuthEpoch == 7)
+            for event in [SessionDeckEvent.activateRow(.root(key), projection: projection), .activateSelectedRow(projection: projection)] {
+                var deck = SessionDeckState()
+                let effects = SessionDeckMachine.reduce(&deck, event: event)
+                #expect(effects == [.jumpToSessionKey(key, orphan: click)])
+                guard case .jumpToSessionKey(_, let fingerprint?) = effects.first else { continue }
+                func focus(_ current: DelegationResolution, epoch: UInt64 = 7, enabled: Set<AgentSource> = [.codex],
+                           target: Bool = true) -> DelegationActionVerificationResult {
+                    SessionLogic.verifyDelegationFocusChild(fingerprint: fingerprint, currentResolution: current,
+                        enabledSources: enabled, currentSourceAuthEpoch: epoch, hasInteractiveTarget: target)
+                }
+                #expect(focus(original) == .verifiedFocusChild(childSessionKey: key))
+                for stale in [focus(original, epoch: 8), focus(resolve("job", "run-2")), focus(resolve("other", "run-1")),
+                              focus(original, target: false), focus(original, enabled: []), focus(.empty)] {
+                    #expect(stale == .stale(reason: "taskUpdated"))
+                }
+            }
+        }
+    }
+
     @Test("M4 row action priority and turn-specific copy availability")
     func delegationRowAction() {
         func child(_ state: DelegationState, source: AgentSource = .codex,

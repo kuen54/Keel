@@ -130,7 +130,7 @@ Set `hasV2HarnessContract` only when the normalized `harness == "agy2codex"` and
 - `takeoverPending`, `takeover`, `quarantined`, `abandoned`, `handedBackAt`
 - `handoffFromJobId`, `forkedFromJobId`, `steerReceipts`, `contextWindowFillPct`, `handoffRecommended`
 
-Key presence establishes the contract independently of value validation. `committedRounds` and `steerReceipts` need no payload decoding for this check. All extensions below are optional. Trim identifiers and discard empty strings. Missing flags default to false except where an unknown value is significant.
+Key presence establishes the contract independently of value validation. `committedRounds` and `steerReceipts` need no payload decoding for this check. All extensions below are optional. Trim identifiers. Empty protection identifiers are malformed (§2, Protection state). Missing flags default to false except where an unknown value is significant.
 
 | Manifest field | Meaning in `DelegationManifestRecord` |
 |---|---|
@@ -155,17 +155,19 @@ All JSON paths and endpoints, including `checkoutRealpath`, `jobDir`, `resultPat
 
 Live and Replay share `DelegationManifestRecord.derivedProtectionState(supervisorAlive:)`. A terminal lifecycle state alone cannot prove the worker stopped. Keep a record with malformed protection fields visible and set `hasMalformedProtectionFields` (for example, for `"quarantined": "yes"`). Fail closed on mutating commands. Never coerce a malformed value into a safe boolean.
 
+Missing or null protection values are unspecified. Non-null `runId` and `stopPendingRunId` must be non-empty strings after trimming. A non-null `takeover` must be an object with at least one valid `kind` or `epoch`. Empty objects, objects containing only unrelated fields and invalid non-null values set `hasMalformedProtectionFields`.
+
 Apply the first matching rule in this order. Unknown supervisor liveness (`nil`) does not count as a confirmed exit.
 
-1. **`quarantined`** if `quarantined` is true, or if `abandoned` is true, `physicalStopProven != true` and `handedBackAt == nil`.
+1. **`quarantined`** if `quarantined` is true, or if `abandoned` is true and `physicalStopProven != true`, even when a previous run left a `handedBackAt` timestamp.
 2. **`takeoverPending`** if `takeoverPending` is true.
 3. **`stopUnconfirmed`** if any of the following holds:
-   - `stopPending && (stopPendingRunId == nil || stopPendingRunId == runId)`. Ignore a request tagged for a different run.
+   - `stopPending` is true, unless both run IDs are valid and distinct.
    - `childSpawnPending && (state.isTerminal || supervisorAlive == false)`.
    - `isRemoteUnixAppServer && (state.isTerminal || supervisorAlive == false) && (remoteTurnConfirmedTerminal == false || remoteTurnSubmitUncertain)`.
 4. **`humanHeld(kind:epoch:)`** if the state is `human_takeover`, `takeoverKind` is known or `takeoverEpoch` is present. Retain both optional lease values.
-5. **`handedBack`** only for `cancelled` with a valid `handedBackAt`. A retained timestamp cannot label a resumed or completed run as handed back.
-6. **`malformed`** if `hasMalformedProtectionFields` is true.
+5. **`malformed`** if `hasMalformedProtectionFields` is true.
+6. **`handedBack`** only for `cancelled` with a valid `handedBackAt`. A retained timestamp cannot label a resumed or completed run as handed back.
 7. **`normal`** otherwise.
 
 A healthy running `unix://` turn normally reports `remoteTurnConfirmedTerminal == false`. With a live or unknown supervisor and no other protection signal, it remains `normal`. If the supervisor exits, report the remote stop as unconfirmed.
@@ -217,7 +219,7 @@ When `protectionState.isActionRestricted` is true, `blocksMutatingCommands` disa
 
 3. **Canonical Fallback & Never-Interpolate `takeoverCommand`**:
    - Raw `takeoverCommand` JSON values are NEVER copied verbatim to the clipboard.
-   - Legacy resume resolution for a `.codex` child with no `childThreadId` may extract a validated trailing token from the exact grammar `codex resume [--all] [--include-non-interactive] <safeToken>` with zero shell metacharacters. Neither this hint nor a PID match qualifies for v2 `--exec`.
+   - Legacy resume resolution for a `.codex` child with no `childThreadId` may extract a validated trailing token from the exact grammar `codex resume [--all] [--include-non-interactive] <safeToken>` with zero shell metacharacters. For v2, only a validated manifest `childThreadId` can authorize `--exec` or standalone child replay. A legacy hint or PID match cannot supply this identity under any protection state.
 
 4. **Command & Capability Resolution Matrix (`DelegationActionCapability`)**:
 
@@ -264,7 +266,9 @@ A utility queue opens the configured root with `O_NOFOLLOW_ANY` and pins `jobs/<
 
 Advance to the next candidate **only on `ENOENT`**. A symlink rejection (`ELOOP`), FIFO, other open or validation failure, or an existing empty file ends the search with no preview. Never fill an empty new round with older output.
 
-Require `parseStrictInt(event["round"]) == round` for tagged events. Accept untagged events (`event["round"] == nil`) only for `round == 1`. For `round > 1`, discard every missing, malformed or mismatched tag, including in cumulative `events.jsonl`. Cache entries per drawer by source, job, round, `runId`, `fileKind` (`stream`, `roundEvents` or `cumulativeEvents`), device, inode, nanosecond mtime and size. Changing the run or selected file invalidates the preview.
+Both `stream.jsonl` and `events.jsonl` accumulate events across rounds. They accept untagged lines only in round 1. For round 2 and later, both require an explicit matching round. The dedicated `round-<round>-events.jsonl` file is isolated by filename and accepts untagged `codex exec --json` output in every round. In every file, a present `round` must be a JSON integer equal to the requested round. Reject nulls, booleans, strings, floating-point values and mismatches.
+
+Cache entries per drawer by source, job, round, `runId`, `fileKind` (`stream`, `roundEvents` or `cumulativeEvents`), device, inode, nanosecond mtime and size. Changing the run or selected file invalidates the preview.
 
 On change it seeks to the last 24 KiB at most. Malformed fragments, unrelated metadata and explicitly different rounds are skipped. The latest five structured command, file, agent, reasoning, plan, steer or turn summaries appear in file order. Only adjacent text deltas for the same item are combined when structured entries are absent. The preview uses redacted command heads and basenames, omits steer message bodies and strips controls.
 

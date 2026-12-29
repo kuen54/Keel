@@ -2019,10 +2019,11 @@ extension DelegationCollaborationTests {
         let res1 = SessionLogic.reconcileDelegationsDetailed(sessions: [parent], manifests: [r1Manifest], alivePids: [1001, 4100], authorizedOrphanSources: [], now: now)
         let r1Item = try #require(res1.delegationsByParent[parent.sessionKey]?.first)
 
+        let rendered = DelegationActionFingerprint(item: r1Item, sourceAuthEpoch: 7)
         // While R1 is still current -> verified!
-        let okCopy = SessionLogic.verifyDelegationCopyAction(expected: r1Item, action: .takeover, currentResolution: res1, enabledSources: [.antigravity])
+        let okCopy = SessionLogic.verifyDelegationCopyAction(fingerprint: rendered, action: .takeover, currentResolution: res1, enabledSources: [.antigravity], currentSourceAuthEpoch: 7)
         #expect(okCopy == .verifiedCopy(command: "agy2codex takeover job-roll && codex resume --all --include-non-interactive tid-1"))
-        let okReplay = SessionLogic.verifyDelegationReplayTarget(expected: r1Item, currentResolution: res1, enabledSources: [.antigravity])
+        let okReplay = SessionLogic.verifyDelegationReplayTarget(fingerprint: rendered, currentResolution: res1, enabledSources: [.antigravity], currentSourceAuthEpoch: 7)
         if case .verifiedOpenReplay(let target, _) = okReplay {
             #expect(target.primaryMissionId == "agy-root-1")
             #expect(target.fallbackMissionId == "agy-parent-1")
@@ -2034,16 +2035,17 @@ extension DelegationCollaborationTests {
         // Now R2 arrives while R1 UI is still open -> R1 copy, jumpParent & replay MUST return .stale("taskUpdated")!
         let r2Manifest = Self.makeManifest(jobId: "job-roll", parentId: parent.sessionId, childThreadId: "tid-1", childPid: 4101, round: 2, state: .running, startedAtSec: now - 30, lastEventAtSec: now, harness: "agy2codex")
         let res2 = SessionLogic.reconcileDelegationsDetailed(sessions: [parent], manifests: [r2Manifest], alivePids: [1001, 4101], authorizedOrphanSources: [], now: now + 1)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: r1Item, action: .takeover, currentResolution: res2, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationJumpParent(expected: r1Item, currentResolution: res2) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationReplayTarget(expected: r1Item, currentResolution: res2, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: rendered, action: .takeover, currentResolution: res2, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationJumpParent(fingerprint: rendered, currentResolution: res2, currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationReplayTarget(fingerprint: rendered, currentResolution: res2, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
 
         // Orphan item becomes stale when its childSource is disabled
         let orphanM = Self.makeManifest(jobId: "job-orph", parentId: nil, rootId: nil, childSource: .codex, childThreadId: "tid-o", childPid: 4102, round: 1, state: .running, startedAtSec: now - 10, lastEventAtSec: now - 1, harness: "agy2codex")
         let resOrph = SessionLogic.reconcileDelegationsDetailed(sessions: [], manifests: [orphanM], alivePids: [4102], authorizedOrphanSources: [.codex], now: now)
         let orphItem = try #require(resOrph.orphanDelegations.first)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: orphItem, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: orphItem, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity, .codex]) == .verifiedCopy(command: "agy2codex takeover job-orph && codex resume --all --include-non-interactive tid-o"))
+        let orphan = DelegationActionFingerprint(item: orphItem, sourceAuthEpoch: 7)
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: orphan, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: orphan, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity, .codex], currentSourceAuthEpoch: 7) == .verifiedCopy(command: "agy2codex takeover job-orph && codex resume --all --include-non-interactive tid-o"))
     }
 
     @Test("Stage 2 P0: Source-qualified SessionKey preserves same-ID cross-source sessions, handles colon tokens, and rejects self-reference & cycles")
@@ -3149,8 +3151,8 @@ extension DelegationCollaborationTests {
         #expect(launchURL(invalid, 7, [.codex]) == nil)
         for action in [LiveCopyAction.watch, .steer] {
             let command = try #require(SessionLogic.resolvedCopyCommand(for: item, action: action))
-            #expect(SessionLogic.verifyDelegationCopyAction(expected: item, action: action, currentResolution: resolution,
-                                                             enabledSources: [.codex]) == .verifiedCopy(command: command))
+            #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: fingerprint, action: action, currentResolution: resolution,
+                                                             enabledSources: [.codex], currentSourceAuthEpoch: 7) == .verifiedCopy(command: command))
         }
         let changed = try #require(SessionLogic.parseDelegationManifest(data: Data(String(decoding: data, as: UTF8.self)
             .replacingOccurrences(of: "turn-1", with: "turn-2").utf8)))
@@ -3158,8 +3160,8 @@ extension DelegationCollaborationTests {
             sessions: [Self.makeSession(id: "parent")], manifests: [changed], alivePids: [1001,2002],
             authorizedOrphanSources: [], now: Self.baseEpoch)
         #expect(launchURL(next, 7, [.codex]) == nil)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: item, action: .steer, currentResolution: next,
-                                                       enabledSources: [.codex]) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: fingerprint, action: .steer, currentResolution: next,
+                                                       enabledSources: [.codex], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
     }
 
     @Test("M4 commands and deep links reject unsafe or synthetic identities")
@@ -3246,23 +3248,25 @@ extension DelegationCollaborationTests {
         {"type":"turn.failed","round":2.5}
         {"type":"turn.failed","round":true}
         """#.utf8)
-        func strict(_ data: Data) -> [String] {
+        func preview(_ data: Data, _ kind: DelegationTailFileKind) -> [String] {
             SessionLogic.parseDelegationStreamTail(
-                data: data, maxEntries: 10, round: 2, requireExplicitRoundMatch: true
+                data: data, maxEntries: 10, round: 2,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: kind, round: 2)
             ).map(\.summary)
         }
-        #expect(strict(old).isEmpty)
-        #expect(SessionLogic.parseDelegationStreamTail(data: old, maxEntries: 10, round: 2).map(\.summary)
-            == ["private R1", "turn.failed"])
+        #expect(preview(old, .roundEvents) == ["private R1"])
         let suffix = Data(#"""
 
         {"type":"agent_message.delta","itemId":"a","round":2,"delta":"first"}
         {"type":"agent_message.delta","itemId":"a","delta":"private R1"}
         {"type":"agent_message.delta","itemId":"a","round":2,"delta":"second"}
         """#.utf8)
-        #expect(strict(old + suffix) == ["first", "second"])
         let completed = Data("\n{\"type\":\"turn.completed\",\"round\":2}\n".utf8)
-        #expect(strict(old + completed + Data([0xE2, 0x82])) == ["turn.completed"])
+        for kind in [DelegationTailFileKind.stream, .cumulativeEvents] {
+            #expect(preview(old, kind).isEmpty)
+            #expect(preview(old + suffix, kind) == ["first", "second"])
+            #expect(preview(old + completed + Data([0xE2, 0x82]), kind) == ["turn.completed"])
+        }
     }
 
     @Test("M4 delta-only fallback joins adjacent fragments per kind and item, with bounded summaries")
@@ -3345,6 +3349,8 @@ extension DelegationCollaborationTests {
             "physicalStopProven", "remoteTurnConfirmedTerminal", "remoteTurnSubmitUncertain"
         ]
         var invalid: [[String: Any]] = [
+            ["takeover": [String: Any]()], ["takeover": ["pid": 4242]],
+            ["runId": 42], ["runId": ""], ["runId": "   "],
             ["stopPendingRunId": " "], ["stopPendingRunId": 2], ["takeover": []],
             ["takeover": ["kind": "unknown"]], ["takeover": ["kind": false]],
             ["takeover": ["epoch": " "]], ["takeover": ["epoch": 12]],
@@ -3362,11 +3368,11 @@ extension DelegationCollaborationTests {
             let item = try #require(Self.liveJobs([job]).itemByKey.values.first)
             #expect(item.protectionState == .malformed && item.actionCapability == .none)
         }
-        let nullable = flags + ["stopPendingRunId", "takeover", "handedBackAt", "appServerUrl"]
+        let nullable = flags + ["runId", "stopPendingRunId", "takeover", "handedBackAt", "appServerUrl"]
         let nulls = try Self.parsedJob(Dictionary(uniqueKeysWithValues: nullable.map { ($0, NSNull()) }))
         #expect(!nulls.hasMalformedProtectionFields && nulls.derivedProtectionState() == .normal)
         let emptyLease = try Self.parsedJob(["takeover": ["epoch": NSNull(), "kind": NSNull()]])
-        #expect(emptyLease.derivedProtectionState() == .normal)
+        #expect(emptyLease.hasMalformedProtectionFields && emptyLease.derivedProtectionState() == .malformed)
     }
 
     @Test("Context telemetry preserves zero and discards malformed metrics independently")
@@ -3469,6 +3475,62 @@ extension DelegationCollaborationTests {
         }
     }
 
+    @Test("Handback cannot override malformed fields or quarantine from a later run")
+    func retainedHandbackProtection() throws {
+        let handback: [String: Any] = ["state": "cancelled", "handedBackAt": Self.iso(Self.baseEpoch - 30)]
+        for (key, value) in [("quarantined", "yes"), ("stopPending", "true"), ("takeover", "corrupt")] {
+            var fields = handback
+            fields[key] = value
+            let job = try Self.parsedJob(fields)
+            #expect(job.derivedProtectionState() == .malformed)
+        }
+        let resumed = try Self.parsedJob(handback.merging([
+            "round": 2, "runId": "r2", "abandoned": true, "physicalStopProven": false
+        ]) { _, new in new })
+        #expect(resumed.derivedProtectionState() == .quarantined)
+    }
+
+    @Test("A stop request is excluded only by two distinct, valid run identifiers")
+    func stopPendingRunIdentity() throws {
+        for id in [NSNull(), 42, "", "   "] as [Any] {
+            let job = try Self.parsedJob([
+                "resultSchemaVersion": 2, "stopPending": true, "stopPendingRunId": "r1", "runId": id
+            ])
+            #expect(job.runId == nil && job.hasMalformedProtectionFields == !(id is NSNull))
+            #expect(job.derivedProtectionState() == .stopUnconfirmed)
+        }
+    }
+
+    @Test("Protection never authorizes a legacy hint or PID match for standalone v2 replay")
+    func protectedReplayProvenance() throws {
+        let signals: [[String: Any]] = [
+            [:], ["quarantined": true], ["stopPending": true], ["takeoverPending": true],
+            ["takeover": ["kind": "manual"]], ["quarantined": "yes"]
+        ]
+        let child = Self.makeSession(pid: 2002, id: "pid-match", source: .codex)
+        for signal in signals {
+            for matched in [false, true] {
+                var fields = signal
+                fields["resultSchemaVersion"] = 2
+                fields["takeoverCommand"] = "codex resume other-thread"
+                if matched { fields["childPid"] = 2002 }
+                let job = try Self.parsedJob(fields)
+                let resolution = Self.liveJobs([job], children: matched ? [child] : [], alive: [2001, 2002])
+                let item = try #require(resolution.itemByKey.values.first)
+                #expect(item.verifiedThreadId == nil)
+                let result = SessionLogic.verifyDelegationReplayTarget(
+                    fingerprint: .init(item: item, sourceAuthEpoch: 7), currentResolution: resolution,
+                    enabledSources: [.antigravity, .codex], currentSourceAuthEpoch: 7
+                )
+                guard case .verifiedOpenReplay(let target, _) = result else {
+                    Issue.record("Parent replay must stay available")
+                    continue
+                }
+                #expect(target.standaloneChildMissionId == nil)
+            }
+        }
+    }
+
     @Test("Protection reflects run identity, quarantine clearance, lease and handback lifecycle")
     func protectionLifecycle() throws {
         let timestamp = Self.iso(Self.baseEpoch)
@@ -3511,14 +3573,16 @@ extension DelegationCollaborationTests {
                 let data = try JSONEncoder().encode(resolution.sessions)
                 let rows = try JSONDecoder().decode([SessionInfo].self, from: data)
                 #expect(rows.count == 2 && rows.allSatisfy { $0.takeoverCommandForCopy == nil && $0.delegationTakeoverCommand == nil })
+                let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: 7)
                 let watch = SessionLogic.verifyDelegationCopyAction(
-                    expected: item, action: .watch, currentResolution: resolution, enabledSources: [.codex]
+                    fingerprint: fingerprint, action: .watch, currentResolution: resolution,
+                    enabledSources: [.codex], currentSourceAuthEpoch: 7
                 )
                 #expect(watch == .verifiedCopy(command: "agy2codex watch job-v2"))
-                let jump = SessionLogic.verifyDelegationJumpParent(expected: item, currentResolution: resolution)
+                let jump = SessionLogic.verifyDelegationJumpParent(fingerprint: fingerprint, currentResolution: resolution, currentSourceAuthEpoch: 7)
                 #expect(!jump.isStale)
                 let replay = SessionLogic.verifyDelegationReplayTarget(
-                    expected: item, currentResolution: resolution, enabledSources: [.codex]
+                    fingerprint: fingerprint, currentResolution: resolution, enabledSources: [.codex], currentSourceAuthEpoch: 7
                 )
                 guard case .verifiedOpenReplay(let target, _) = replay else {
                     Issue.record("Protected replay unexpectedly unavailable")
@@ -3542,7 +3606,8 @@ extension DelegationCollaborationTests {
         let finalItem = try #require(Self.liveJobs([final]).itemByKey.values.first)
         #expect(finalItem.steerCommand == nil && finalItem.watchCommand != nil)
         let staleSteer = SessionLogic.verifyDelegationCopyAction(
-            expected: live, action: .steer, currentResolution: Self.liveJobs([final]), enabledSources: [.codex]
+            fingerprint: .init(item: live, sourceAuthEpoch: 7), action: .steer, currentResolution: Self.liveJobs([final]),
+            enabledSources: [.codex], currentSourceAuthEpoch: 7
         )
         #expect(staleSteer == .stale(reason: "taskUpdated"))
         // Even an inconsistent caller-supplied capability must fail closed at copy time.
@@ -3653,7 +3718,8 @@ extension DelegationCollaborationTests {
                     fingerprint: fingerprint, currentResolution: live, currentSourceAuthEpoch: current
                 ),
                 SessionLogic.verifyDelegationFocusChild(
-                    fingerprint: fingerprint, currentResolution: live, enabledSources: [.codex], currentSourceAuthEpoch: current
+                    fingerprint: fingerprint, currentResolution: live, enabledSources: [.codex],
+                    currentSourceAuthEpoch: current, hasInteractiveTarget: true
                 ),
                 SessionLogic.verifyDelegationReplayTarget(
                     fingerprint: fingerprint, currentResolution: live, enabledSources: [.codex], currentSourceAuthEpoch: current
@@ -3664,14 +3730,7 @@ extension DelegationCollaborationTests {
         #expect(verify(7, nil).allSatisfy { !$0.isStale })
         #expect(verify(7, 8).allSatisfy { $0 == .stale(reason: "taskUpdated") })
         #expect(verify(nil, 8).allSatisfy { $0 == .stale(reason: "taskUpdated") })
-        let copy = SessionLogic.verifyDelegationCopyAction(
-            expected: item, action: .takeover, currentResolution: live, enabledSources: [.codex], currentSourceAuthEpoch: 8
-        )
-        let jump = SessionLogic.verifyDelegationJumpParent(expected: item, currentResolution: live, currentSourceAuthEpoch: 8)
-        let replay = SessionLogic.verifyDelegationReplayTarget(
-            expected: item, currentResolution: live, enabledSources: [.codex], currentSourceAuthEpoch: 8
-        )
-        #expect(!copy.isStale && !jump.isStale && !replay.isStale)
+        #expect(verify(8, 8).allSatisfy { !$0.isStale })
     }
 
     @Test("Read-only jobs sharing a checkout stay separate and starting hides carried telemetry")

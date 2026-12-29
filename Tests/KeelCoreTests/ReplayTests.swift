@@ -2031,6 +2031,57 @@ extension ReplayTests {
         }
     }
 
+    @Test("A post-takeover descendant leaves neither a track nor a spawn edge")
+    func clippedHumanDescendant() throws {
+        let job = DelegationManifestRecord(jobId: "held", childThreadId: "main", state: .humanTakeover,
+                                           startedAt: instant(100), endedAt: instant(120))
+        let human = withDescendant(job, offsets: [151]).descendants
+        let input = ReplayDelegatedTrackInput(manifest: job, childRawSteps: rollout([110]), descendants: human)
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+        #expect(!merged.tracks.contains { $0.id == "cdx:nested" })
+        #expect(!merged.beams.contains { $0.toTrackId == "cdx:nested" })
+        #expect(merged.totalTokens == 1)
+    }
+
+    @Test("A clipped intermediate ancestor preserves the surviving grandchild's chain")
+    func clippedNestedAncestor() throws {
+        let job = DelegationManifestRecord(jobId: "held", childThreadId: "main", state: .humanTakeover,
+                                           startedAt: instant(100), endedAt: instant(120))
+        let grandchild = ReplayChildInput(conversationId: "cdx:leaf", name: "Leaf", roleLabel: "Worker",
+            kind: .subagent, parentId: "cdx:nested", depth: 3, steps: rollout([115, 151]), source: .codex)
+        let input = ReplayDelegatedTrackInput(manifest: job, childRawSteps: rollout([110]),
+            descendants: [grandchild] + withDescendant(job, offsets: [151]).descendants)
+        let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+        let middle = try #require(merged.tracks.first { $0.id == "cdx:nested" })
+        let leaf = try #require(merged.tracks.first { $0.id == "cdx:leaf" })
+        #expect(middle.parentTrackId == "cdx:main" && middle.totalStepCount == 0)
+        #expect(leaf.parentTrackId == middle.id && leaf.totalTokens == 1)
+        #expect(merged.beams.contains { $0.kind == .spawn && $0.fromTrackId == "cdx:main" && $0.toTrackId == middle.id })
+        #expect(merged.beams.contains { $0.kind == .spawn && $0.fromTrackId == middle.id && $0.toTrackId == leaf.id })
+    }
+
+    @Test("A fully clipped primary uses a synthetic span and never restores its uncut timeline")
+    func clippedPrimarySpan() throws {
+        let job = DelegationManifestRecord(jobId: "held", childThreadId: "main", state: .humanTakeover,
+                                           startedAt: instant(100), endedAt: instant(120))
+        let original = parentTimeline([150, 151])
+        #expect(original.totalTokens > 0)
+        for raw in [rollout([150, 151]), []] {
+            let descendants = raw.isEmpty ? withDescendant(job, offsets: [110]).descendants : []
+            let input = ReplayDelegatedTrackInput(manifest: job, childTimeline: original,
+                childOriginTimestamp: instant(150).timeIntervalSince1970, childRawSteps: raw, descendants: descendants)
+            let merged = ReplayLogic.mergeDelegatedTracks(into: parentTimeline(), delegatedTracks: [input])
+            let track = try #require(merged.tracks.first { $0.id == "cdx:main" })
+            #expect(track.isSyntheticManifestOnly && track.totalStepCount == 0)
+            #expect(track.totalTokens == 0 && track.outputTokens == 0 && track.estimatedCostUSD == 0)
+            #expect(track.retryWasteUSD == 0 && track.anatomy == nil)
+            #expect(track.segments.count == 1)
+            let span = try #require(track.segments.first)
+            #expect(span.isSyntheticManifestOnly && span.stepCount == 0 && span.estimatedCostUSD == 0)
+            #expect(span.startSec == 0 && span.endSec == 20)
+        }
+    }
+
     @Test("Active forks discard unkeyed history on both tracks and keep an open upper bound")
     func activeForkWindow() throws {
         let fork = DelegationManifestRecord(jobId: "fork", childThreadId: "main", state: .running,
@@ -2102,7 +2153,8 @@ extension ReplayTests {
     @Test("R2+ seeks only to explicit or verified app-server round dispatch evidence")
     func verifiedRoundDispatch() throws {
         let cases: [(String, Double?, Double?, Double?)] = [
-            (" APP-SERVER ", 55, nil, 55), ("app-server", 10, nil, 10),
+            (" APP-SERVER ", 55, nil, 55), ("app-server", 30, nil, 30), ("app-server", 80, nil, 80),
+            ("app-server", 10, nil, nil), ("app-server", 29, nil, nil), ("app-server", 81, nil, nil),
             ("app-server", nil, nil, nil), ("app-server", 9, nil, nil),
             ("exec", 55, nil, nil), ("exec", nil, 35, 35), ("app-server", 55, 35, 35),
             ("app-server", .infinity, nil, nil)

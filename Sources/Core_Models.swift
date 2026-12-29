@@ -861,11 +861,11 @@ public struct DelegationManifestRecord: Equatable, Sendable {
 
     /// Replay may lack supervisor evidence. Only a confirmed exit counts as lost supervision.
     public func derivedProtectionState(supervisorAlive: Bool? = nil) -> DelegationProtectionState {
-        if quarantined || (abandoned && physicalStopProven != true && handedBackAt == nil) {
+        if quarantined || (abandoned && physicalStopProven != true) {
             return .quarantined
         }
         if takeoverPending { return .takeoverPending }
-        if stopPending && (stopPendingRunId == nil || stopPendingRunId == runId) {
+        if stopPending && (stopPendingRunId == nil || runId == nil || stopPendingRunId == runId) {
             return .stopUnconfirmed
         }
         // A healthy running unix:// turn also reports remoteTurnConfirmedTerminal == false.
@@ -878,8 +878,8 @@ public struct DelegationManifestRecord: Equatable, Sendable {
         if state == .humanTakeover || takeoverKind != nil || takeoverEpoch != nil {
             return .humanHeld(kind: takeoverKind, epoch: takeoverEpoch)
         }
-        if handedBackAt != nil && state == .cancelled { return .handedBack }
         if hasMalformedProtectionFields { return .malformed }
+        if handedBackAt != nil && state == .cancelled { return .handedBack }
         return .normal
     }
 

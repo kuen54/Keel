@@ -507,6 +507,11 @@ public struct LiveProjection: Equatable, Sendable {
         DelegationActionFingerprint(item: item, expectedCommand: command, sourceAuthEpoch: sourceAuthEpoch)
     }
 
+    func orphanFingerprint(for key: SessionKey) -> DelegationActionFingerprint? {
+        guard sourceAuthEpoch != nil, let item = rootGroupByKey[key]?.orphanDelegation else { return nil }
+        return fingerprint(for: item)
+    }
+
     func pilaDetailPage(for row: LiveRowKey) -> (index: Int, count: Int) {
         guard case .delegation = row, let owner = parentKeyByRowKey[row] else { return (1, 1) }
         var index = 0, count = 0
@@ -1216,7 +1221,7 @@ public enum SessionDeckEffect: Equatable, Sendable {
     case jumpToSession(String), openBlackBox(preferredMissionId: String?)
 
     // Stage 2 typed effects
-    case jumpToSessionKey(SessionKey)
+    case jumpToSessionKey(SessionKey, orphan: DelegationActionFingerprint? = nil)
     case revealRow(LiveRowKey)
     /// Carries full immutable fingerprint including expected command (P0-04).
     case copyDelegationCommand(fingerprint: DelegationActionFingerprint, action: LiveCopyAction)
@@ -1510,7 +1515,7 @@ public enum SessionDeckMachine {
         case .root(let sk):
             guard projection.visibleRootKeys.contains(sk) else { return [] }
             setSelectedRow(&state, rowKey, scroll: false)
-            return [.jumpToSessionKey(sk)]
+            return [.jumpToSessionKey(sk, orphan: projection.orphanFingerprint(for: sk))]
         case .delegation(let dk):
             guard projection.visibleDelegationKeys.contains(dk) else { return [] }
             setSelectedRow(&state, rowKey, scroll: false)

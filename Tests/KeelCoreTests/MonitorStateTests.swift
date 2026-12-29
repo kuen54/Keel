@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import KeelCore
@@ -232,7 +233,48 @@ struct MonitorStateTests {
         }
     }
 
-    @Test("Only app-server probes stream first. Cumulative fallback needs a round tag after R1")
+    @Test("Darwin allows system parent symlinks for manifests but never a linked directory target")
+    func pinnedDirectorySymlinks() throws {
+        let root = "/tmp/keel-pin-\(UUID().uuidString)"
+        let directory = root + "/delegations"
+        let link = root + "/linked"
+        let files = FileManager.default
+        try files.createDirectory(atPath: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(atPath: root) }
+        try files.createDirectory(atPath: directory, withIntermediateDirectories: false)
+        try files.createSymbolicLink(atPath: link, withDestinationPath: directory)
+        let canonical = try #require(realpath(directory, nil))
+        defer { Darwin.free(canonical) }
+        let real = String(cString: canonical)
+        #expect(real.hasPrefix("/private/tmp/"))
+        #expect(PinnedDirectoryPath.normalized("///") == "/")
+        #expect(PinnedDirectoryPath.normalized(directory + "///") == directory)
+
+        func openError(_ path: String, noFollowAny: Bool = false) -> Int32 {
+            let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_DIRECTORY | (noFollowAny ? O_NOFOLLOW_ANY : O_NOFOLLOW)
+            let directory = PinnedDirectoryPath.normalized(path)
+            let fd = Darwin.open(directory, flags)
+            guard fd >= 0 else {
+                let error = errno
+                guard !noFollowAny, error == ENOTDIR else { return error }
+                var leaf = Darwin.stat()
+                let linked = Darwin.lstat(directory, &leaf) == 0 && leaf.st_mode & S_IFMT == S_IFLNK
+                return PinnedDirectoryPath.openError(error, isSymlink: linked)
+            }
+            Darwin.close(fd)
+            return 0
+        }
+        let file = root + "/regular"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        #expect(openError(file) == ENOTDIR)
+        #expect(openError(directory) == 0)
+        #expect(openError(link) == ELOOP)
+        #expect(openError(link + "/") == ELOOP)
+        #expect(openError(directory, noFollowAny: true) == ELOOP)
+        #expect(openError(real, noFollowAny: true) == 0)
+    }
+
+    @Test("Only app-server probes stream first. Both cumulative logs need a round tag after R1")
     func delegationTailCandidates() {
         let stream = DelegationTailCandidate(filename: "stream.jsonl", kind: .stream)
         let cumulative = DelegationTailCandidate(filename: "events.jsonl", kind: .cumulativeEvents)
@@ -245,7 +287,7 @@ struct MonitorStateTests {
                 #expect(DelegationTailPolicy.candidates(backend: backend, round: round) == [current, cumulative])
             }
             #expect(DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .cumulativeEvents, round: round) == (round > 1))
-            #expect(!DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .stream, round: round))
+            #expect(DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .stream, round: round) == (round > 1))
             #expect(!DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .roundEvents, round: round))
         }
         #expect(DelegationTailPolicy.candidates(backend: "app-server", round: 0).isEmpty)
@@ -254,23 +296,24 @@ struct MonitorStateTests {
 
     @Test("Cumulative logs keep only the requested integer round, even with malformed UTF-8 and truncated lines")
     func delegationTailExplicitRound() {
-        let first = #"{"round":2,"type":"plan.delta","delta":"current"}"#
-        let last = #"{"type":"turn.completed", "round":2}"#
+        let invalid = ["1", "3", "null", "false", "true", #""2""#, "2.5", "2.0", "2e0"]
         let lines = [
-            #"fragment"}"#, #"{"type":"plan.delta","delta":"private R1"}"#,
-            #"{"round":1,"type":"turn.failed"}"#, first, #"{"round":3}"#,
-            #"{"round":null}"#, #"{"round":false}"#, #"{"round":true}"#, #"{"round":"2"}"#,
-            #"{"round":2.5}"#, #"{"round":2.0}"#, #"{"round":2e0}"#, #"[{"round":2}]"#, ""
-        ]
-        var bytes = Data(lines.joined(separator: "\n").utf8)
+            #"fragment"}"#, #"{"type":"turn.failed"}"#,
+            #"{"round":2,"type":"turn.completed"}"#
+        ] + invalid.map { #"{"round":\#($0),"type":"turn.failed"}"# }
+        var bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
         bytes.append(contentsOf: [0xFF, 0xC3, 0x0A])
-        bytes.append(Data((last + "\n" + #"{"round":2,"type":"turn"#).utf8))
-        let filtered = DelegationTailPolicy.filterJSONLForExplicitRound(bytes, expectedRound: 2)
-        #expect(filtered == Data((first + "\n" + last).utf8))
-        let entries = SessionLogic.parseDelegationStreamTail(data: filtered, maxEntries: 5, round: 2)
-        #expect(entries.map(\.summary) == ["current", "turn.completed"])
-        let bool = Data(#"{"round":true}"#.utf8)
-        #expect(DelegationTailPolicy.filterJSONLForExplicitRound(bool, expectedRound: 1).isEmpty)
+        bytes.append(Data(#"{"round":2,"type":"turn"#.utf8))
+        for candidate in DelegationTailPolicy.candidates(backend: "app-server", round: 2) {
+            let entries = SessionLogic.parseDelegationStreamTail(
+                data: bytes, maxEntries: 20, round: 2,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: candidate.kind, round: 2)
+            )
+            let expected = candidate.filename == "round-2-events.jsonl" ? ["turn.failed", "turn.completed"] : ["turn.completed"]
+            #expect(entries.map(\.summary) == expected)
+        }
+        let bool = Data(#"{"round":true,"type":"turn.failed"}"#.utf8)
+        #expect(SessionLogic.parseDelegationStreamTail(data: bool, maxEntries: 5, round: 1).isEmpty)
     }
 
     @Test("Malformed JSON is stamped only after a complete read and same-size inode replacement is observed")
