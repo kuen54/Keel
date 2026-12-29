@@ -2,6 +2,7 @@ import Foundation
 
 let i18nPilaShell: [AppLanguage: [String: String]] = [
     .en: [
+        "pilaUpdatedFmt": "Updated %@",
         "pilaShellSyncing": "SYNCING",
         "pilaShellCost": "CST",
         "pilaShellTokens": "TK",
@@ -20,6 +21,7 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "CACHE CLIFF",
     ],
     .zhHans: [
+        "pilaUpdatedFmt": "%@更新",
         "pilaShellSyncing": "同步中",
         "pilaShellCost": "费",
         "pilaShellTokens": "量",
@@ -38,6 +40,7 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "缓存骤降",
     ],
     .zhHant: [
+        "pilaUpdatedFmt": "%@更新",
         "pilaShellSyncing": "同步中",
         "pilaShellCost": "費",
         "pilaShellTokens": "量",
@@ -56,6 +59,7 @@ let i18nPilaShell: [AppLanguage: [String: String]] = [
         "pilaCliff": "快取驟降",
     ],
     .ja: [
+        "pilaUpdatedFmt": "%@に更新",
         "pilaShellSyncing": "同期中",
         "pilaShellCost": "費",
         "pilaShellTokens": "量",

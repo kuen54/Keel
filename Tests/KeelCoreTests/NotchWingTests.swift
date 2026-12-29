@@ -115,3 +115,30 @@ extension LiveTelemetryTests {
         #expect(resolve(nil, stale) == .fallbackValue)
     }
 }
+
+extension LiveTelemetryTests {
+    @Test("S1 selection and busy marks stay inside a single 24pt source target")
+    func pilaSourceMarks() {
+        typealias Mark = PilaBrandButtonState
+        #expect(Mark.target == 24)
+        #expect(Mark.busyDiameter == 4 && Mark.busyX == 21 && Mark.busyY == 3)
+        let radius = Mark.busyDiameter / 2
+        for center in [Mark.busyX, Mark.busyY] {
+            #expect(center - radius > 0 && center + radius < Mark.target)
+        }
+        #expect(Mark.underlineWidth == 10)
+        #expect(Mark.underlineY - Mark.underlineHeight / 2 == 22)
+        #expect(Mark.underlineY + Mark.underlineHeight / 2 == 23)
+        for busy in [true, false] {
+            for highlighted in [true, false] {
+                let selected = Mark(enabled: true, selected: true, highlighted: highlighted, busy: busy)
+                let available = Mark(enabled: true, selected: false, highlighted: highlighted, busy: busy)
+                let disabled = Mark(enabled: false, selected: false, highlighted: highlighted, busy: busy)
+                #expect(selected.underlined && selected.ink == .ink)
+                #expect(!available.underlined && available.ink == (highlighted ? .ink : .inkQuiet))
+                #expect(!disabled.underlined && disabled.ink == .inkFaint)
+                #expect([selected, available, disabled].allSatisfy { $0.busy == busy })
+            }
+        }
+    }
+}

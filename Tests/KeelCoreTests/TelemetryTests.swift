@@ -25,6 +25,18 @@ struct TelemetryTests {
         }
     }
 
+    @Test("Pila permits four distinct faces while the compact wing only grants the alert")
+    func pilaChromeGrantLimits() {
+        let candidates: [PilaOrbCandidate] = [
+            .init(id: "shell.live", role: .micro, priority: .p1, semantic: .rose, faceId: "shell.tabbar"),
+            .init(id: "stream", role: .focalLamp, priority: .p2, semantic: .blue, faceId: "live.deck"),
+            .init(id: "hero", role: .lamp, priority: .p3, semantic: .mint, faceId: "tokens.hero"),
+            .init(id: "done", role: .micro, priority: .p4, semantic: .mint, faceId: "notch.compact.right")
+        ]
+        #expect(PilaOrbBudget.grants(for: candidates) == ["shell.live", "stream", "hero", "done"])
+        #expect(PilaOrbBudget.grants(for: candidates, limit: 1) == ["shell.live"])
+    }
+
     @Test("ModelClass.shortCode returns 3-letter codes for all 7 tiers")
     func modelShortCodes() {
         #expect(ModelClass.carbon.shortCode == "CRB")

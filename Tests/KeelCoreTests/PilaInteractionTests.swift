@@ -180,4 +180,31 @@ struct PilaInteractionTests {
         #expect(send(visible).isEmpty)
         #expect(!state.isTimerRunning)
     }
+
+    @Test func planDetailIsTransientAndDismissedOnce() {
+        for mode in TelemetryVisualMode.allCases {
+            for source in AgentSource.allCases {
+                var focus: AgentSource? = source
+                #expect(PilaPlanDetail.expandedSource(focus, mode: mode, onPlan: false) == nil)
+                let detail = PilaPlanDetail.expandedSource(focus, mode: mode, onPlan: true)
+                #expect(detail == (mode == .pila ? source : nil))
+                let consumed = PilaPlanDetail.dismiss(&focus)
+                #expect(consumed && focus == nil)
+                let again = PilaPlanDetail.dismiss(&focus)
+                #expect(!again)
+            }
+        }
+    }
+
+    @Test func planPanelCloseEffects() {
+        for surface in AppDisplaySurface.allCases {
+            let notch = surface == .notch
+            var state = AppPresentationState(surface: surface, popoverOpen: !notch, notchOpen: notch,
+                                             isNotchControllerRunning: notch)
+            let close: AppPresentationEvent = notch ? .notchOpenChanged(false) : .popoverClosed
+            let effects = AppPresentationMachine.reduce(&state, event: close)
+            #expect(effects == [.syncPanelVisibility(false)])
+            #expect(!state.isPanelVisible)
+        }
+    }
 }

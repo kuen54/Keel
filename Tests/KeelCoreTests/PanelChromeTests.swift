@@ -99,30 +99,65 @@ extension UIStateTests {
         #expect(entries.top == nil)
     }
 
-    @Test("Pila tab width includes selection, two-digit LIVE count and off-tab alert before either fallback")
+    @Test("Pila tab width reserves the full LIVE suffix before either fallback")
     func pilaTabWidths() {
         func items(_ label: Double) -> [PilaTabLayout.Width] {
             (0..<5).map { i in
-                .init(index: 18, label: label, short: 22, adornments: i == 0 ? 10 : (i == 3 ? 44 : 0))
+                .init(label: label, short: 22, liveSuffix: i == 3 ? 37.2 : 0)
             }
         }
         let normal = PilaTabLayout(items(30))
         #expect(normal.style == .indexed)
-        #expect(normal.intrinsic == 294)
-        #expect(normal.spacing == 14.5)
+        #expect(normal.intrinsic == 278)
+        #expect(normal.spacing == 18.5)
         let four = PilaTabLayout(Array(items(30).prefix(4)))
         #expect(four.style == .indexed)
         #expect(four.intrinsic + 3 * four.spacing == 352)
-        #expect(PilaTabLayout(items(30), available: 342).style == .indexed)
-        #expect(PilaTabLayout(items(30), available: 341.5).style == .labels)
+        #expect(PilaTabLayout(items(30), available: 326).style == .indexed)
+        #expect(PilaTabLayout(items(30), available: 325.5).style == .labels)
         let noIndex = PilaTabLayout(items(48))
         #expect(noIndex.style == .labels)
         #expect(noIndex.intrinsic + 4 * noIndex.spacing == 352)
         let abbreviated = PilaTabLayout(items(64))
         #expect(abbreviated.style == .short)
-        #expect(abbreviated.intrinsic == 164)
-        #expect(abbreviated.spacing == 47)
+        #expect(abbreviated.intrinsic == 148)
+        #expect(abbreviated.spacing == 51)
         #expect(PilaTabLayout(items(64), available: 100).spacing == 0)
+    }
+
+    @Test("Selection, capped LIVE counts and the alert never displace a slot at any fallback level")
+    func pilaTabOriginsAndOverlay() {
+        for n in [4, 5] {
+            for label in [24.8, 60, 96] {
+                let layout = PilaTabLayout((0..<n).map { i in
+                    .init(label: label, short: 12.4, liveSuffix: i == 3 ? 37.2 : 0)
+                })
+                let live = layout.slots[3]
+                #expect(layout.slots.first?.x == 0)
+                #expect(live.suffixWidth == 38)
+                #expect(abs(layout.slots[n - 1].maxX - 352) < 1e-6)
+                for selection in 0..<n {
+                    for count in [0, 9, 99, 100, 999] {
+                        for alert in [false, true] {
+                            let items = layout.items(selected: selection, liveCount: count, hasAlert: alert)
+                            #expect(items.map(\.slot) == layout.slots)
+                            #expect(items.allSatisfy { $0.slot.nameX == $0.slot.x + (layout.style == .indexed ? 18 : 0) })
+                            let suffix = count == 0 ? "" : count > 99 ? " · 99+" : " · \(count)"
+                            #expect(items[3].suffix == suffix)
+                            #expect(live.nameX + live.nameWidth + Double(suffix.count) * 6.2 <= 352)
+                            if alert && selection != 3 {
+                                #expect(items[3].alertCenterX == (n == 4 ? 352 : live.maxX + 2))
+                            } else {
+                                #expect(items[3].alertCenterX == nil)
+                            }
+                            #expect(items.enumerated().allSatisfy { i, entry in
+                                i == 3 || (entry.suffix.isEmpty && entry.alertCenterX == nil)
+                            })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Test("Pila panel budget follows alert specificity, distinct faces and compact vs expanded limits")

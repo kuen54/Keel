@@ -95,10 +95,11 @@ struct OptionsMenu: NSViewRepresentable {
     @ObservedObject var store: UsageStore
     let loc: Localizer
     var onClose: (() -> Void)? = nil
+    private var menuHelp: String { loc("optionsMenuHelp") + (store.visualMode == .pila ? " (⌘I · ⌘E)" : "") }
 
     func makeNSView(context: Context) -> NSButton {
         let btn = makeToolbarButton(width: 24, height: store.visualMode == .pila ? 24 : 22, target: context.coordinator, action: #selector(Coordinator.showMenu(_:)))
-        let desc = loc("optionsMenuHelp")
+        let desc = menuHelp
         if store.visualMode == .pila {
             // The SwiftUI overlay supplies the same S1 glyph as ImageRenderer.
             btn.title = ""
@@ -118,7 +119,7 @@ struct OptionsMenu: NSViewRepresentable {
         context.coordinator.loc = loc
         context.coordinator.notchVM = context.environment.notchViewModel
         context.coordinator.onClose = onClose
-        let desc = loc("optionsMenuHelp")
+        let desc = menuHelp
         if btn.toolTip != desc {
             if store.visualMode != .pila { btn.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: desc) }
             btn.setAccessibilityLabel(desc)

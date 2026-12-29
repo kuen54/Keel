@@ -151,7 +151,8 @@ struct SessionChrome: DynamicProperty {
             store = next
             subscription = nil
             guard let next else { return }
-            subscription = Publishers.Merge4(
+            subscription = Publishers.Merge5(
+                next.$deckMode.dropFirst().map { _ in () },
                 next.$liveSnapshot.dropFirst().map { _ in () },
                 next.$activeSources.dropFirst().map { _ in () },
                 next.$keelLiveStatus.dropFirst().map { _ in () },
@@ -1629,7 +1630,9 @@ struct TelemetryTabBar: View {
     var body: some View {
         switch theme.visualMode {
         case .pila:
-            PilaChromeTabBar(items: items, selection: $selection, sessionStore: sessionStore, loc: loc)
+            PilaChromeTabBar(items: items, selection: $selection, liveCount: sessionStore.filteredLiveCount,
+                             statuses: sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] },
+                             loc: loc)
         case .classic, .instrument:
             legacyBody
         }

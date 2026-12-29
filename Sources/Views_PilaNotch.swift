@@ -111,9 +111,9 @@ struct PilaCompactNotch: View {
 
     @ViewBuilder private func jump(_ p: NotchWingPresentation, label: String, orb: PilaOrbCandidate) -> some View {
         let content = HStack(spacing: 4) {
-            PilaOrb(candidate: orb, size: .micro)
+            PilaOrb(candidate: orb, role: .micro)
             if !p.isDone || p.triggerSource != .antigravity || store.dataSources.hasMultipleSources {
-                PilaDotGlyph(kind: p.triggerSource.pilaShellGlyph, size: 12)
+                PilaBrandGlyphView(source: p.triggerSource, size: 14)
             }
             PilaType.emphasis.text(PilaType.uppercase(label, language: loc.language), language: loc.language)
             PilaArrowGlyph("↗")
@@ -156,7 +156,7 @@ private struct PilaNotchWave: View, Equatable {
             // The streaming state can precede the first sparkline sample.
             // Anchor the indicator at the edge without synthesizing a crest.
             PilaOrb(candidate: .init(id: "notch.stream", priority: .p2, semantic: .blue,
-                                     faceId: "notch.compact.right"), size: .micro)
+                                     faceId: "notch.compact.right"), role: .micro)
                 .position(x: layout.nodes.last?.x ?? 24, y: layout.nodes.last?.y ?? 6)
         }.frame(width: 28, height: 12).accessibilityHidden(true)
     }

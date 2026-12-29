@@ -52,7 +52,7 @@ private struct PilaPanelRoot: ViewModifier {
 
 extension View {
     @ViewBuilder
-    func pilaPanelRoot(store: UsageStore, limit: Int = 2) -> some View {
+    func pilaPanelRoot(store: UsageStore, limit: Int = 4) -> some View {
         if store.visualMode == .pila {
             modifier(PilaPanelRoot(escape: store.pilaEscape, limit: limit))
                 .environment(\.pilaPinnedDay, store.pilaPinnedDay)
@@ -69,9 +69,9 @@ extension AppLanguage {
 extension AgentSource {
     var pilaShellGlyph: PilaDotGlyphKind {
         switch self {
-        case .antigravity: .chevronA
-        case .codex: .prompt
-        case .claudeCode: .sparkle
+        case .antigravity: .brandAntigravity
+        case .codex: .brandCodex
+        case .claudeCode: .brandClaude
         }
     }
 }
@@ -114,31 +114,84 @@ private struct PilaChromeButton<Label: View>: View {
     }
 }
 
+/// Read the actual line boxes, including their global transforms, only
+/// when an ImageRenderer fixture asks for static telemetry.
+struct PilaTabOriginRegistry: PreferenceKey {
+    enum Element: Hashable {
+        case index(Int), name(Int), suffix(Int, String), slot(Int), dot
+        case wordmark, sources, context, lowerRow, footerStatus(String)
+    }
+    static let defaultValue: [Element: CGRect] = [:]
+    static func reduce(value: inout [Element: CGRect], nextValue: () -> [Element: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func shellFrame(_ element: PilaTabOriginRegistry.Element, isStatic: Bool) -> some View {
+        if isStatic {
+            background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PilaTabOriginRegistry.self, value: [element: proxy.frame(in: .global)])
+                }
+            }
+        } else {
+            self
+        }
+    }
+}
+
 struct PilaMarkedGlyph: View {
     let kind: PilaDotGlyphKind
-    var enabled = true
-    var selected = false
-    var busy = false
+    let busy: Bool
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        Group {
-            if enabled {
-                PilaDotGlyph(kind: kind, size: 16)
-            } else {
-                theme.pila.inkFaint.frame(width: 16, height: 16)
-                    .mask(PilaDotGlyph(kind: kind, size: 16))
+        PilaDotGlyph(kind: kind, size: 16)
+            .frame(width: 24, height: 24)
+            .overlay {
+                if busy {
+                    Circle().fill(theme.pila.ink).frame(width: 3, height: 3)
+                        .position(x: 21, y: 3)
+                }
             }
+            .accessibilityHidden(true)
+    }
+}
+
+struct PilaSourceMark: View {
+    typealias Metrics = PilaBrandButtonState
+    let source: AgentSource
+    let state: PilaBrandButtonState
+    var useMonochromeFallback = false
+    @Environment(\.agyTheme) private var theme
+
+    private var tint: Color {
+        switch state.ink {
+        case .ink: theme.pila.ink
+        case .inkQuiet: theme.pila.inkQuiet
+        case .inkFaint: theme.pila.inkFaint
         }
-        .frame(width: 24, height: 24)
-        .overlay(alignment: .bottom) {
-            if selected { Circle().fill(theme.pila.ink).frame(width: 3, height: 3) }
-            if busy {
-                Rectangle().fill(theme.pila.ink).frame(width: 3, height: 1)
-                    .offset(x: selected ? 5 : 0, y: -1)
+    }
+
+    var body: some View {
+        PilaBrandGlyphView(source: source, size: useMonochromeFallback ? 16 : 18,
+                           tint: tint, useMonochromeFallback: useMonochromeFallback)
+            .frame(width: Metrics.target, height: Metrics.target)
+            .overlay {
+                if state.underlined {
+                    Rectangle().fill(theme.pila.ink)
+                        .frame(width: Metrics.underlineWidth, height: Metrics.underlineHeight)
+                        .position(x: Metrics.target / 2, y: Metrics.underlineY)
+                }
+                if state.busy {
+                    Circle().fill(theme.pila.ink)
+                        .frame(width: Metrics.busyDiameter, height: Metrics.busyDiameter)
+                        .position(x: Metrics.busyX, y: Metrics.busyY)
+                }
             }
-        }
-        .accessibilityHidden(true)
+            .accessibilityHidden(true)
     }
 }
 
@@ -185,8 +238,9 @@ private struct PilaSourceStrip: View {
                 PilaChromeButton(help: help, selected: selected, enabled: enabled, action: {
                     if NSEvent.modifierFlags.contains(.option) { store.soloActiveSource(source) }
                     else { store.toggleActiveSource(source) }
-                }) { _ in
-                    PilaMarkedGlyph(kind: source.pilaShellGlyph, enabled: enabled, selected: selected, busy: state.isBusy)
+                }) { highlighted in
+                    PilaSourceMark(source: source, state: .init(enabled: enabled, selected: selected,
+                                                               highlighted: highlighted, busy: state.isBusy))
                 }
             }
         }
@@ -225,6 +279,8 @@ struct PilaShellHeader: View {
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
+    @Environment(\.telemetryStaticRender) private var isStatic
+    @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @SessionChrome private var sessions: SessionStore
 
     init(store: UsageStore, tab: DisplayTab, ears: PilaNotchEars? = nil, notchHeight: CGFloat = 32) {
@@ -235,11 +291,21 @@ struct PilaShellHeader: View {
         _sessions = SessionChrome(wrappedValue: store.sessionStore)
     }
 
-    private var sources: some View { PilaSourceStrip(store: store, sessions: sessions) }
+    private var sources: some View {
+        PilaSourceStrip(store: store, sessions: sessions).shellFrame(.sources, isStatic: isStatic)
+    }
     private var dateLabel: String {
         tab == .time ? store.pilaTimeRangeLabel(range: store.timeRange) : store.viewingMonthCompactLabel
     }
-    private var countLabel: String { String(format: loc("liveTagFmt"), sessions.filteredLiveCount) }
+    private func deckLabel(_ mode: SessionDeckMode) -> String {
+        loc(mode == .live ? "sessionModeLive" : "sessionModeBlackBox")
+    }
+
+    static func selectDeck(_ mode: SessionDeckMode, sessions: SessionStore) {
+        sessions.deckMode = mode
+        if mode == .blackBox { sessions.openBlackBox(preferredMissionId: nil) }
+    }
+
     private var planTier: (source: AgentSource, full: String, badge: String)? {
         guard let source = store.dataSources.singleActiveSource,
               let full = store.planPresentationSummary(for: source).planTier,
@@ -249,21 +315,25 @@ struct PilaShellHeader: View {
 
     static func tierWidth(_ badge: String, language: AppLanguage) -> CGFloat {
         let text = PilaType.uppercase(badge, language: language)
-        return 12 + 4 + 8 + PilaType.micro.chromeWidth(text, language: language)
+        return 14 + 4 + 8 + PilaType.micro.measuredWidth(text, language: language)
     }
 
     private var contextWidth: CGFloat {
         switch tab {
-        case .cost, .tokens, .time: return 48 + PilaType.value.chromeWidth(dateLabel, language: .en)
-        case .session: return PilaType.value.chromeWidth(countLabel, language: loc.language)
+        case .cost, .tokens, .time: return 48 + PilaType.value.measuredWidth(dateLabel, language: .en)
+        case .session:
+            let width = PilaNotchEars.deckWidth(
+                live: PilaType.emphasis.measuredWidth(deckLabel(.live), language: loc.language),
+                blackBox: PilaType.emphasis.measuredWidth(deckLabel(.blackBox), language: loc.language))
+            return width + (ears == nil ? 0 : PilaNotchEars.deckFocusClearance)
         case .subscription: return planTier.map { Self.tierWidth($0.badge, language: loc.language) } ?? 0
         }
     }
 
     var body: some View {
         if let ears {
-            let lowerSources = ears.width < (ears.showsWordmark ? 132 : 92)
             let lowerContext = ears.requiresLowerRow(measuredWidth: contextWidth)
+            let lowerSources = lowerContext || ears.width < (ears.showsWordmark ? 132 : 92)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack(spacing: 4) {
@@ -280,7 +350,9 @@ struct PilaShellHeader: View {
                         if lowerSources { sources }
                         Spacer(minLength: 0)
                         if lowerContext { context }
-                    }.frame(width: 396, height: 24)
+                    }
+                    .frame(width: PilaNotchEars.lowerRowWidth, height: tab == .session ? 28 : 24)
+                    .shellFrame(.lowerRow, isStatic: isStatic)
                 }
             }.padding(.bottom, lowerSources || lowerContext ? 0 : 4)
         } else {
@@ -290,11 +362,15 @@ struct PilaShellHeader: View {
                 context
             }
             .frame(width: 396, height: 36)
-            .overlay { PilaWordmark().allowsHitTesting(false) }
+            .overlay { PilaWordmark().shellFrame(.wordmark, isStatic: isStatic).allowsHitTesting(false) }
         }
     }
 
-    @ViewBuilder private var context: some View {
+    private var context: some View {
+        contextContent.shellFrame(.context, isStatic: isStatic)
+    }
+
+    @ViewBuilder private var contextContent: some View {
         switch tab {
         case .cost, .tokens, .time:
             HStack(spacing: 0) {
@@ -303,15 +379,21 @@ struct PilaShellHeader: View {
                 step(1)
             }
         case .session:
-            PilaType.value.text(countLabel, language: loc.language)
-                .foregroundStyle(theme.pila.ink).fixedSize()
+            PilaTypeSelector(options: SessionDeckMode.allCases, selection: sessions.deckMode,
+                             onSelect: { mode in
+                                 CraftEngine.shared.perform(.tabDetent, enabled: hapticsEnabled && !isStatic)
+                                 Self.selectDeck(mode, sessions: sessions)
+                             }, label: deckLabel)
+                .fixedSize()
+                .padding(.leading, 10)
+                .focusedValue(\.pilaLiveSelector, true)
         case .subscription:
             if let tier = planTier {
                 let description = "\(tier.source.displayName) \(tier.full)"
                 HStack(spacing: 4) {
-                    PilaDotGlyph(kind: tier.source.pilaShellGlyph, size: 12)
+                    PilaBrandGlyphView(source: tier.source, size: 14)
                     // Keep unknown provider names clear of the centered wordmark too.
-                    PilaBadgeKey(text: tier.badge, textLimit: ears == nil ? 144 : 264)
+                    PilaBadgeKey(text: tier.badge, textLimit: ears == nil ? 142 : 222)
                 }
                 .help(description)
                 .accessibilityElement(children: .ignore)
@@ -334,9 +416,9 @@ struct PilaShellHeader: View {
     }
 }
 
-// MARK: - Intrinsic tab layout
+// MARK: - Fixed tab slots
 
-private extension DisplayTab {
+extension DisplayTab {
     func pilaAbbreviation(_ loc: Localizer) -> String {
         switch self {
         case .cost: loc("pilaShellCost")
@@ -348,100 +430,93 @@ private extension DisplayTab {
     }
 }
 
-private extension PilaType {
-    func chromeWidth(_ string: String, language: AppLanguage) -> Double {
-        let text = NSMutableAttributedString(string: string, attributes: [
-            .font: nsFont(language: language), .kern: tracking
-        ])
-        for range in Self.cjkRanges(in: string) { text.removeAttribute(.kern, range: range) }
-        return ceil(text.size().width)
-    }
-}
-
 struct PilaChromeTabBar: View {
     let items: [DisplayTab]
     @Binding var selection: DisplayTab
-    @SessionChrome var sessionStore: SessionStore
+    let liveCount: Int
+    let statuses: [AgentLiveIndicatorState]
     let loc: Localizer
     @Environment(\.agyTheme) private var theme
+    @Environment(\.telemetryStaticRender) private var isStatic
     @Namespace private var dot
     var motion = PilaMotionGate()
 
-    private struct Item: Identifiable {
-        let id: DisplayTab
-        let index, label, short, help: String
-        let selected: Bool
-        let alert: PilaOrbCandidate?
-        var type: PilaType { selected ? .emphasis : .quiet }
-        var indexType: PilaType { selected ? .emphasis : .label }
-
-        func width(_ language: AppLanguage) -> PilaTabLayout.Width {
-            .init(index: indexType.chromeWidth(index, language: language) + 4,
-                  label: type.chromeWidth(label, language: language),
-                  short: type.chromeWidth(short, language: language),
-                  adornments: (selected ? 10 : 0) + (alert == nil ? 0 : 12))
-        }
-    }
-
-    private var entries: [Item] {
-        let statuses = sessionStore.activeSources.compactMap { sessionStore.sourceLiveStatuses[$0] }
+    var body: some View {
+        let layout = PilaTabLayout.fixed(tabs: items, loc: loc) { $0.pilaAbbreviation(loc) }
         let error = statuses.contains(where: \.hasError)
         let waiting = statuses.contains(where: \.isWaiting)
         let state = error ? "sourceError" : waiting ? "sourceWaiting" :
             statuses.contains(where: \.hasDoneUnseen) ? "badgeDone" :
             statuses.contains(where: \.isBusy) ? "sourceBusy" : "sourceIdle"
-        let count = sessionStore.filteredLiveCount
-        return items.enumerated().map { offset, tab in
-            let selected = tab == selection
-            let live = tab == .session
-            let title = tab.accessibilityTitle(loc)
-            let suffix = live && count > 0 ? " · \(count)" : ""
-            let alert = live && !selected && (error || waiting) ? PilaOrbCandidate(
-                id: "shell.live", priority: .p1, semantic: error ? .coral : .rose,
-                faceId: "shell.tabbar", dedupKey: "live.alert", specificity: 1
-            ) : nil
-            return Item(id: tab, index: String(format: "%02d", offset + 1),
-                        label: tab.shortLabel(loc) + suffix, short: tab.pilaAbbreviation(loc) + suffix,
-                        help: live ? "\(title), \(count), \(loc(state))" : title, selected: selected, alert: alert)
-        }
-    }
-
-    var body: some View {
-        let tabs = entries
-        let layout = PilaTabLayout(tabs.map { $0.width(loc.language) })
-        // Flexible gaps absorb differences between AppKit measures and the
-        // display's actual pixel rounding. Pin the two outer edges exactly.
-        HStack(spacing: 0) {
-            ForEach(tabs) { item in
-                if item.id != tabs.first?.id { Spacer(minLength: layout.spacing) }
-                PilaChromeButton(help: item.help, selected: item.selected, wash: false, action: {
-                    if !item.selected { selection = item.id }
-                }) { hovered in
-                    cell(item, style: layout.style, hovered: hovered)
+        let entries = layout.items(selected: items.firstIndex(of: selection) ?? -1,
+                                   liveCount: liveCount, hasAlert: error || waiting)
+        ZStack(alignment: .leading) {
+            ForEach(items.indices, id: \.self) { i in
+                let tab = items[i]
+                let item = entries[i]
+                let title = tab.accessibilityTitle(loc)
+                let help = tab == .session ? "\(title), \(liveCount), \(loc(state))" : title
+                PilaChromeButton(help: help, selected: item.selected, wash: false, action: {
+                    if !item.selected { selection = tab }
+                }) { highlighted in
+                    cell(item, index: i, style: layout.style, highlighted: highlighted, error: error)
                 }
+                .offset(x: item.slot.x)
             }
         }
-        .frame(width: 352, height: 32)
+        .frame(width: 352, height: 32, alignment: .leading)
         .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: motion), value: selection)
     }
 
-    private func cell(_ item: Item, style: PilaTabLayout.Style, hovered: Bool) -> some View {
-        let emphasized = item.selected || hovered
+    private func cell(_ item: PilaTabLayout.Item, index: Int, style: PilaTabLayout.Style,
+                      highlighted: Bool, error: Bool) -> some View {
+        let slot = item.slot
         let p = theme.pila
-        return HStack(spacing: 4) {
+        let type: PilaType = item.selected ? .emphasis : .quiet
+        let emphasized = item.selected || highlighted
+        let name = style == .short ? items[index].pilaAbbreviation(loc) : items[index].shortLabel(loc)
+        return HStack(spacing: 0) {
+            if style == .indexed {
+                (item.selected ? PilaType.emphasis : .label).text(String(format: "%02d", index + 1))
+                    .foregroundStyle(emphasized ? p.ink : p.inkMuted)
+                    .fixedSize()
+                    .shellFrame(.index(index), isStatic: isStatic)
+                    .frame(width: PilaTabLayout.indexWidth, alignment: .leading)
+                    .padding(.trailing, PilaTabLayout.indexGap)
+            }
+            type.text(name, language: loc.language)
+                .fixedSize()
+                .shellFrame(.name(index), isStatic: isStatic)
+                .frame(width: slot.nameWidth, alignment: .leading)
+            if slot.suffixWidth > 0 {
+                type.text(item.suffix, language: loc.language)
+                    .fixedSize()
+                    .shellFrame(.suffix(index, item.suffix), isStatic: isStatic)
+                    .frame(width: slot.suffixWidth, alignment: .leading)
+            }
+        }
+        .foregroundStyle(emphasized ? p.ink : p.inkQuiet)
+        .frame(width: slot.width, height: type.lineHeight, alignment: .leading)
+        .overlay(alignment: .leading) {
             if item.selected {
                 Circle().fill(p.ink).frame(width: 4, height: 4)
-                    .matchedGeometryEffect(id: "pilaTab", in: dot).padding(.trailing, 2)
+                    .matchedGeometryEffect(id: "pilaTab", in: dot)
+                    .shellFrame(.dot, isStatic: isStatic)
+                    .offset(x: -10)
             }
-            if style == .indexed {
-                item.indexType.text(item.index).foregroundStyle(emphasized ? p.ink : p.inkMuted)
-            }
-            item.type.text(style == .short ? item.short : item.label, language: loc.language)
-                .foregroundStyle(emphasized ? p.ink : p.inkQuiet)
-            if let alert = item.alert { PilaOrb(candidate: alert, size: .micro) }
         }
-        .fixedSize()
+        .overlay(alignment: .topLeading) {
+            if let x = item.alertCenterX {
+                let alert = PilaOrbCandidate(id: "shell.live", role: .micro, priority: .p1,
+                                             semantic: error ? .coral : .rose, faceId: "shell.tabbar",
+                                             dedupKey: "live.alert", specificity: 1)
+                let radius = PilaOrbRole.micro.layoutSize / 2
+                PilaOrb(candidate: alert, role: .micro)
+                    .offset(x: x - slot.x - radius, y: -2 - radius)
+            }
+        }
         .frame(height: 24)
+        .shellFrame(.slot(index), isStatic: isStatic)
     }
 }
 
@@ -458,9 +533,8 @@ struct PilaShellFooter: View {
 
     private var status: String? {
         if store.isLoading { return loc("pilaShellSyncing") }
-        if [.cost, .tokens, .time].contains(store.selectedTab) && !store.isCurrentMonth { return loc("cachedData") }
         let timestamp = store.selectedTab == .subscription ? store.activePlanUpdatedAt : store.lastUpdate
-        return timestamp.map { String(format: loc("updated"), timeAgo($0, loc)) }
+        return timestamp.map { String(format: loc("pilaUpdatedFmt"), timeAgo($0, loc)) }
     }
 
     var body: some View {
@@ -469,23 +543,23 @@ struct PilaShellFooter: View {
             if showsWordmark { PilaWordmark().padding(.trailing, 5) }
             if store.isLoading { Circle().fill(theme.pila.ink).frame(width: 4, height: 4).padding(.trailing, 4) }
             if let status {
-                PilaType.micro.text(PilaType.uppercase(status, language: loc.language), language: loc.language)
+                let text = PilaType.uppercase(status, language: loc.language)
+                PilaType.micro.text(text, language: loc.language)
                     .foregroundStyle(theme.pila.inkQuiet).fixedSize()
+                    .shellFrame(.footerStatus(text), isStatic: isStatic)
             }
-            PilaType.micro.text((status == nil ? "" : " · ") + "⌘R · ⌘I · ⌘E", language: loc.language)
-                .foregroundStyle(theme.pila.inkMuted).fixedSize()
             Spacer(minLength: 0)
             HStack(spacing: 8) {
                 if isStatic {
                     PilaType.value.text(loc.language.pilaCode, language: loc.language)
                         .foregroundStyle(theme.pila.ink).frame(width: 24, height: 24)
-                    PilaDotGlyph(kind: .menu, size: 16).frame(width: 24, height: 24)
+                    PilaDotGlyph(kind: .menu, size: 18).frame(width: 24, height: 24)
                 } else {
                     LanguageSwitcher(store: store)
                     OptionsMenu(store: store, loc: loc, onClose: onClose)
-                        .overlay { PilaDotGlyph(kind: .menu, size: 16).allowsHitTesting(false) }
+                        .overlay { PilaDotGlyph(kind: .menu, size: 18).allowsHitTesting(false) }
                 }
-                icon(.refresh, help: loc(store.dataSources.hasMultipleSources ? "refreshAllSources" : "refresh")) {
+                icon(.refresh, help: loc(store.dataSources.hasMultipleSources ? "refreshAllSources" : "refresh") + " (⌘R)") {
                     store.refresh(force: true)
                 }
                 icon(.close, help: loc("quit"), action: onQuit)
@@ -496,7 +570,7 @@ struct PilaShellFooter: View {
 
     private func icon(_ kind: PilaDotGlyphKind, help: String, action: @escaping () -> Void) -> some View {
         PilaChromeButton(help: help, action: action) { _ in
-            PilaDotGlyph(kind: kind, size: 16).frame(width: 24, height: 24)
+            PilaDotGlyph(kind: kind, size: 18).frame(width: 24, height: 24)
         }
     }
 }
@@ -515,7 +589,7 @@ struct PilaUpdateBanner: View {
                 Spacer(minLength: 0)
                 PilaLink(title: loc("updateBannerView")) { service.openReleasePage() }
                 PilaChromeButton(help: loc("updateBannerSkip"), action: service.dismissAvailableUpdate) { _ in
-                    PilaDotGlyph(kind: .close, size: 16).frame(width: 24, height: 24)
+                    PilaDotGlyph(kind: .close, size: 18).frame(width: 24, height: 24)
                 }
             case .checking: note(loc("updateChecking"))
             case .upToDate(let v): note(String(format: loc("updateUpToDateFmt"), v.displayTag))

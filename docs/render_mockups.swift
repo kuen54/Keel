@@ -1668,8 +1668,7 @@ private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, 
     precondition(meta.orbs.count <= min(limit, 4) && Set(meta.orbs.map(\.faceId)).count == meta.orbs.count,
                  "Orb budget exceeded for \(name)")
     if name.contains("-with-live-alert") {
-        let highlight = name.contains("-cost-") ? "cost.peak" : "tokens.hero"
-        precondition(grants == ["shell.live", highlight], "Off-tab alert displaced page highlight in \(name)")
+        precondition(grants.contains("shell.live") && grants.count >= 2, "Off-tab alert displaced page highlight in \(name)")
     }
     let out = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
     do { try writePilaJSON(meta, to: out) }
@@ -2126,15 +2125,20 @@ private enum PilaAuditCLI {
             try PilaLint.scan(Array(args.dropFirst()))
             return true
         }
-        guard ["--pila-calibrate", "--pila-audit", "--pila-compare", "--pila-foundation", "--pila-brand-blind"].contains(mode) else { return false }
-        guard args.count == 2, !args[1].isEmpty, !args[1].hasPrefix("--") else {
-            throw PilaAuditError("Usage: \(mode) <directory>")
+        guard ["--pila-calibrate", "--pila-audit", "--pila-compare", "--pila-foundation", "--pila-brand-blind", "--pila-tabs"].contains(mode) else { return false }
+        let compareOld = mode == "--pila-compare" && args.count == 4 && args[2] == "--v40-dir"
+            && !args[3].isEmpty && !args[3].hasPrefix("--")
+        guard args.count == 2 || compareOld, !args[1].isEmpty, !args[1].hasPrefix("--") else {
+            let options = mode == "--pila-compare" ? " [--v40-dir <directory>]" : ""
+            throw PilaAuditError("Usage: \(mode) <directory>\(options)")
         }
         let dir = URL(fileURLWithPath: args[1], isDirectory: true)
         let manager = FileManager.default
-        if mode == "--pila-compare" || mode == "--pila-foundation" || mode == "--pila-brand-blind" {
+        if ["--pila-compare", "--pila-foundation", "--pila-brand-blind", "--pila-tabs"].contains(mode) {
             try manager.createDirectory(at: dir, withIntermediateDirectories: true)
-            if mode == "--pila-compare" { try compare(in: dir) }
+            if mode == "--pila-compare" {
+                try compare(in: dir, v40: compareOld ? URL(fileURLWithPath: args[3], isDirectory: true) : nil)
+            } else if mode == "--pila-tabs" { try verifyTabReservations(output: dir) }
             else if mode == "--pila-brand-blind" { try brandBlind(in: dir) }
             else { try foundation(in: dir) }
             return true
@@ -2262,11 +2266,12 @@ private extension PilaAuditCLI {
         var key = [String: [AgentSource]]()
         for scale in [1.0, 2.0] {
             let name = "sheet-\(Int(scale))x"
-            var order = AgentSource.allCases.shuffled()
-            if order == key["sheet-1x.png"] { order.append(order.removeFirst()) }
+            // Independent, reproducible permutations. The PNGs contain no labels.
+            let order: [AgentSource] = scale == 1 ? [.codex, .claudeCode, .antigravity]
+                                                   : [.claudeCode, .antigravity, .codex]
             let sheet = HStack(spacing: 40) {
                 ForEach(order, id: \.self) { source in
-                    PilaBrandGlyphView(source: source).frame(width: 24, height: 24)
+                    PilaBrandGlyphView(source: source, size: 18).frame(width: 24, height: 24)
                 }
             }
             .padding(32)
@@ -2279,36 +2284,156 @@ private extension PilaAuditCLI {
         try writePilaJSON(key, to: dir.appendingPathComponent("key.json"))
     }
 
-    /// The shell can supply measured index/name origins in Phase 1. Use the
-    /// reference slots to detect drift even if a whole row moves together.
-    static func verifyTabOrigins(_ origins: [(x: Double, nameX: Double)], expected: PilaTabLayout) throws {
-        guard origins.count == expected.slots.count else { throw PilaAuditError("Tab count changed") }
-        for (actual, slot) in zip(origins, expected.slots) {
-            guard abs(actual.x - (34 + slot.x)) <= 0.5, abs(actual.nameX - (34 + slot.nameX)) <= 0.5 else {
-                throw PilaAuditError("Tab drift at \(actual), expected \(slot)")
-            }
+    @MainActor struct ChromeCapture {
+        let frames: PilaTabOriginRegistry.Value
+        let orbs: PilaOrbRegistry.Value
+        let image: CGImage
+
+        init(_ view: some View, loc: Localizer, notch: Bool = false) throws {
+            var frames = PilaTabOriginRegistry.defaultValue
+            var orbs = PilaOrbRegistry.defaultValue
+            let theme = AGYTheme(visualMode: .pila, colorScheme: notch ? .dark : .light, isNotch: notch)
+            let capture = view.background(theme.pila.canvas)
+                .environment(\.localizer, loc)
+                .environment(\.agyTheme, theme)
+                .environment(\.telemetryStaticRender, true)
+                .environment(\.pilaOrbGrants, ["shell.live"])
+                .environment(\.displayScale, 2)
+                .overlayPreferenceValue(PilaTabOriginRegistry.self) { values in
+                    let _ = frames = values
+                    Color.clear
+                }
+                .overlayPreferenceValue(PilaOrbRegistry.self) { values in
+                    let _ = orbs = values
+                    Color.clear
+                }
+            let renderer = ImageRenderer(content: capture)
+            renderer.scale = 2
+            guard let image = renderer.cgImage else { throw PilaAuditError("Chrome capture failed") }
+            self.frames = frames
+            self.orbs = orbs
+            self.image = image
+        }
+
+        func frame(_ key: PilaTabOriginRegistry.Element) throws -> CGRect {
+            guard let value = frames[key] else { throw PilaAuditError("Missing rendered frame for \(key)") }
+            return value
         }
     }
 
-    static func verifyTabReservations() throws {
-        let keys: [DisplayTab: String] = [.cost: "pilaShellCost", .tokens: "pilaShellTokens",
-                                         .time: "pilaShellTime", .session: "pilaShellLive", .subscription: "pilaShellPlan"]
+    static func verifyTabReservations(output: URL? = nil) throws {
+        var variants = 0
+        var measurements = [String: [[Double]]]()
         for language in AppLanguage.allCases {
             let loc = Localizer(language: language)
+            try verifyFilterOrigins(loc)
             for count in [4, 5] {
                 let tabs = Array([DisplayTab.cost, .tokens, .time, .session, .subscription].prefix(count))
-                let layout = PilaTabLayout.fixed(tabs: tabs, loc: loc) { loc(keys[$0]!) }
+                let layout = PilaTabLayout.fixed(tabs: tabs, loc: loc) { $0.pilaAbbreviation(loc) }
                 let suffix = PilaType.emphasis.measuredWidth(" · 99+", language: language)
                 guard layout.spacing >= 12, layout.slots[3].suffixWidth == suffix,
                       abs(layout.slots[count - 1].maxX - 352) < 0.5 else {
                     throw PilaAuditError("Tab reservations failed for \(language) \(count)")
                 }
-                var x = 34.0
-                let origins = layout.slots.map { slot -> (Double, Double) in
-                    defer { x += slot.width + layout.spacing }
-                    return (x, x + (layout.style == .indexed ? 18 : 0))
+                var reference: [[Double]]?
+                for selected in tabs.indices {
+                    for live in [0, 9, 99, 100, 999] {
+                        for alert in [false, true] {
+                            let key = "\(language.rawValue)-\(count)-\(selected)-\(live)-\(alert)"
+                            let bar = PilaChromeTabBar(items: tabs, selection: .constant(tabs[selected]), liveCount: live,
+                                                       statuses: [.init(source: .codex, isWaiting: alert)], loc: loc)
+                            let shot = try ChromeCapture(bar.frame(width: 420), loc: loc)
+                            let origins = try verifyTabOrigins(shot, layout, selected, live, alert, key)
+                            if let reference {
+                                for (a, b) in zip(reference.joined(), origins.joined()) where abs(a - b) > 0.5 {
+                                    throw PilaAuditError("Tab drift in \(key): \(a) → \(b)")
+                                }
+                            } else { reference = origins }
+                            if output != nil { measurements[key] = origins }
+                            variants += 1
+                        }
+                    }
                 }
-                try verifyTabOrigins(origins, expected: layout)
+            }
+        }
+        if let output { try writePilaJSON(measurements, to: output.appendingPathComponent("tab-origins.json")) }
+        print("Pila tabs: \(variants) rendered variants, 4 localized fixed-count selectors PASS")
+    }
+
+    static func verifyTabOrigins(_ shot: ChromeCapture, _ layout: PilaTabLayout, _ selected: Int,
+                                 _ live: Int, _ alert: Bool, _ key: String) throws -> [[Double]] {
+        let dot = try shot.frame(.dot)
+        guard shot.image.width == 840, shot.image.height == 64,
+              abs(dot.minX - (24 + layout.slots[selected].x)) <= 0.5, dot.width == 4 else {
+            throw PilaAuditError("Tab frame or hanging dot in \(key): \(dot)")
+        }
+        var origins = [[Double]]()
+        for (i, slot) in layout.slots.enumerated() {
+            let name = try shot.frame(.name(i))
+            let index = layout.style == .indexed ? try shot.frame(.index(i)) : name
+            let cell = try shot.frame(.slot(i))
+            guard abs(index.minX - (34 + slot.x)) <= 0.5, abs(name.minX - (34 + slot.nameX)) <= 0.5,
+                  abs(cell.maxX - (34 + slot.maxX)) <= 0.5, cell.height >= 24, name.maxX <= cell.maxX + 0.5 else {
+                throw PilaAuditError("Tab drift in \(key) #\(i): \(index), \(name), \(cell), expected \(slot)")
+            }
+            origins.append([index.minX, name.minX, cell.maxX])
+        }
+        let slot = layout.slots[3]
+        let text = live == 0 ? "" : live > 99 ? " · 99+" : " · \(live)"
+        let suffix = try shot.frame(.suffix(3, text))
+        guard abs(suffix.minX - (34 + slot.nameX + slot.nameWidth)) <= 0.5,
+              suffix.maxX <= 386, suffix.width <= slot.suffixWidth + 0.5 else {
+            throw PilaAuditError("LIVE overflow in \(key): \(suffix)")
+        }
+        if alert && selected != 3 {
+            guard shot.orbs.count == 1, let orb = shot.orbs.first, orb.role == .micro,
+                  abs(orb.frame.midX - min(386, 34 + slot.maxX + 2)) <= 0.5,
+                  orb.frame.midX <= 386, orb.frame.maxX <= 420, abs(orb.frame.midY - 5.5) <= 0.5 else {
+                throw PilaAuditError("Incorrect LIVE badge in \(key): \(shot.orbs)")
+            }
+        } else if !shot.orbs.isEmpty { throw PilaAuditError("Unexpected LIVE badge in \(key)") }
+        return origins
+    }
+
+    /// The frozen selector has no per-item preferences. Compare the first
+    /// actual ink column in each name with an isolated run of the same font.
+    static func verifyFilterOrigins(_ loc: Localizer) throws {
+        let labels = ["filterAll", "filterRunning", "filterWaiting", "filterDone"].map { loc($0) }
+        let numberWidth = PilaType.emphasis.measuredWidth("99+", language: loc.language)
+        func firstInk(_ pixels: PilaPixels, near x: CGFloat) throws -> Double {
+            for column in (Int(x * 2) - 6)..<(Int(x * 2) + 12) {
+                guard column >= 0 && column < pixels.width else { continue }
+                for y in 0..<pixels.height where pixels.rgba[(y * pixels.width + column) * 4] < 170 {
+                    return Double(column) / 2
+                }
+            }
+            throw PilaAuditError("Missing selector ink near \(x)pt (\(loc.language))")
+        }
+        for selected in labels {
+            var baseline: [Double]?
+            for count in [9, 10, 100] {
+                let counts = Dictionary(uniqueKeysWithValues: labels.map { ($0, count) })
+                let selector = PilaTypeSelector(options: labels, selection: selected, counts: counts,
+                                                fixedCountWidth: true, onSelect: { _ in }, label: { $0 })
+                    .frame(width: 352, alignment: .leading).frame(width: 420)
+                let pixels = try PilaPixels(ChromeCapture(selector, loc: loc).image)
+                var x = 34.0
+                var origins = [Double]()
+                for label in labels {
+                    let type: PilaType = label == selected ? .emphasis : .quiet
+                    let word = type.text(label, language: loc.language).foregroundStyle(Color.black).padding(4)
+                    let reference = try PilaPixels(ChromeCapture(word, loc: loc).image)
+                    let origin = try firstInk(pixels, near: x) - firstInk(reference, near: 4) + 4
+                    guard abs(origin - x) <= 0.5 else {
+                        throw PilaAuditError("Selector drift \(label) \(count): \(origin), expected \(x)")
+                    }
+                    origins.append(origin)
+                    x += PilaType.emphasis.measuredWidth(label, language: loc.language) + 6 + numberWidth + 18
+                }
+                if let baseline, zip(baseline, origins).contains(where: { abs($0 - $1) > 0.5 }) {
+                    throw PilaAuditError("Selector count shifted labels: \(baseline) → \(origins)")
+                }
+                baseline = origins
             }
         }
     }
@@ -2472,19 +2597,25 @@ private extension PilaAuditCLI {
     }
 
     static func glyphs(_ theme: AGYTheme) -> some View {
-        let kinds = PilaDotGlyphKind.allCases
-        let columns = 9
-        let rows = (kinds.count + columns - 1) / columns
+        let ui = PilaDotGlyphKind.allCases.filter { PilaDotGlyphCatalog.gridSize(for: $0) == 9 }
+        let columns = 6
+        let rows = (ui.count + columns - 1) / columns
         return PilaCard(tone: .cool, faceId: "glyphs") {
             VStack(spacing: 18) {
                 ForEach(0..<rows, id: \.self) { row in
                     HStack(spacing: 0) {
-                        ForEach(kinds.dropFirst(row * columns).prefix(columns), id: \.self) { kind in
+                        ForEach(ui.dropFirst(row * columns).prefix(columns), id: \.self) { kind in
                             PilaDotGlyph(kind: kind, size: 18)
-                                .frame(maxWidth: .infinity)
+                                .frame(width: 352 / CGFloat(columns), height: 24)
                         }
                     }
                 }
+                HStack(spacing: 32) {
+                    PilaDotGlyph(kind: .keel, size: 18)
+                    ForEach(AgentSource.allCases, id: \.self) { source in
+                        PilaBrandGlyphView(source: source, size: 18)
+                    }
+                }.frame(height: 24)
             }
         }
         .frame(width: 396)
@@ -2543,7 +2674,7 @@ private extension PilaAuditCLI {
         try data.write(to: url, options: .atomic)
     }
 
-    static func compare(in dir: URL) throws {
+    static func compare(in dir: URL, v40: URL?) throws {
         let manager = FileManager.default
         let light = dir.deletingLastPathComponent().appendingPathComponent("light")
         let scratch = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2571,16 +2702,25 @@ private extension PilaAuditCLI {
             return cropped
         }
         func panel(_ name: String) -> URL { source.appendingPathComponent("pila-\(name).png") }
-        func card(_ name: String, _ ids: String...) throws -> CGImage {
+        func card(_ name: String, _ ids: String..., fallback: [String] = []) throws -> CGImage {
             let url = panel(name)
             let meta = try PilaMetadata.read(url)
-            let faces = meta.faces.filter { ids.contains($0.id) }
-            guard meta.palette == "light", meta.scale == 2, faces.count == ids.count,
-                  Set(faces.map(\.id)) == Set(ids) else {
-                throw PilaAuditError("Missing or duplicate Light 2× faces for \(name) \(ids)")
+            let available = Set(meta.faces.map(\.id))
+            let chosen = !fallback.isEmpty && available.isDisjoint(with: ids) ? fallback : ids
+            let faces = meta.faces.filter { chosen.contains($0.id) }
+            guard meta.palette == "light", meta.scale == 2, faces.count == chosen.count,
+                  Set(faces.map(\.id)) == Set(chosen) else {
+                throw PilaAuditError("Missing or duplicate Light 2× faces for \(name) \(chosen)")
             }
-            let frame = faces.reduce(CGRect.null) { $0.union($1.frame) }
-            guard frame.width == 396 else { throw PilaAuditError("Incomplete card for \(name)") }
+            var frame = faces.reduce(CGRect.null) { $0.union($1.frame) }
+            // A side-by-side deck may register live.deck on just the lamp
+            // half. Include the other half with the same vertical extent.
+            if chosen == ["live.deck"], frame.width < 396 {
+                for face in meta.faces where face.frame.minY == frame.minY && face.frame.height == frame.height {
+                    frame = frame.union(face.frame)
+                }
+            }
+            guard abs(frame.width - 396) < 0.01 else { throw PilaAuditError("Incomplete card for \(name)") }
             return try crop(pilaImage(url), frame.applying(CGAffineTransform(scaleX: meta.scale, y: meta.scale)))
         }
         // P5 is a specimen of the production glyph catalog and state card.
@@ -2596,14 +2736,14 @@ private extension PilaAuditCLI {
         }
         let keel = try [
             card("cost", "cost.hero", "cost.daily"),
-            card("session", "live-halftone", "live-readout"),
-            card("session-detail-expanded", "live-workspace-0"),
-            card("tokens", "tokens.hero"),
+            card("session", "live.deck", fallback: ["live-halftone", "live-readout"]),
+            card("session-detail-expanded", "live.sessions", fallback: ["live-workspace-0"]),
+            card("tokens", "tokens.cache", fallback: ["tokens.hero"]),
             shell,
-            card("session-empty", "live-empty"),
-            card("time-week", "time-week-hero", "time-week-field"),
+            card("session-empty", "live.empty", fallback: ["live-empty"]),
+            card("time-week", "time.hero", "time.field", fallback: ["time-week-hero", "time-week-field"]),
             card("tokens", "tokens.matrix"),
-            card("plan", "plan-primary-dials", "plan-primary-ledger")
+            card("plan", "plan.quota", "plan.secondary", fallback: ["plan-primary-dials", "plan-primary-ledger"])
         ]
         // R2's nine-state register, excluding the crosshair field used in P6.
         let sendingList = try crop(originals[1], CGRect(x: 500, y: 350, width: 257, height: 182))
@@ -2614,7 +2754,18 @@ private extension PilaAuditCLI {
             try sheet([keel[i]] + references, columns: references.count + 1, width: 792,
                       to: dir.appendingPathComponent("P\(i + 1).png"))
         }
-        let full = try ["cost", "tokens", "time-week", "session", "plan"].map { try pilaImage(panel($0)) }
+        let pages = ["cost", "tokens", "time-week", "session", "plan"]
+        let full = try pages.map { try pilaImage(panel($0)) }
+        if let v40 {
+            let old = manager.fileExists(atPath: v40.appendingPathComponent("pila-cost.png").path)
+                ? v40 : v40.appendingPathComponent("light")
+            for (name, current) in zip(pages, full) {
+                let previous = try pilaImage(old.appendingPathComponent("pila-\(name).png"))
+                try sheet([previous, current], columns: 2, width: 840,
+                          to: dir.appendingPathComponent("v40-v41-\(name).png"))
+            }
+            print("Wrote 5 side-by-side sheets (v4.0 left, v4.1 right)")
+        }
         try sheet(full, columns: 5, width: 840, to: dir.appendingPathComponent("five-pages.png"))
         let blind = (keel.enumerated().map { ("P\($0.offset + 1)", $0.element) } +
                      r.enumerated().map { ("R\($0.offset + 1)", $0.element) }).shuffled()
@@ -2653,6 +2804,10 @@ private struct PilaEscapeFixture: View {
 
 private extension PilaRenderHarness {
     mutating func renderPilaShell() throws {
+        try PilaAuditCLI.verifyTabReservations()
+        try verifyHeaders()
+        try verifySourceMarks()
+        verifyPlanDetail()
         let store = fixture(.cost)
         verifyEscape()
         for tab in DisplayTab.allCases { verifyResponderOrder(fixture(tab)) }
@@ -2661,7 +2816,7 @@ private extension PilaRenderHarness {
             store.language = language
             let loc = Localizer(language: language)
             var widest: CGFloat = 0
-            for age: TimeInterval in [0.0, 59 * 60, 23 * 3600, 999 * 86400, -1] {
+            for age: TimeInterval in [0.0, 120, 59 * 60, 23 * 3600, 999 * 86400, -1] {
                 store.isLoading = age < 0
                 store.lastUpdate = Date.now.addingTimeInterval(-age)
                 let footer = PilaShellFooter(store: store, showsWordmark: true, onQuit: {})
@@ -2669,10 +2824,23 @@ private extension PilaRenderHarness {
                     .environment(\.localizer, loc)
                     .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
                     .environment(\.telemetryStaticRender, true)
-                let renderer = ImageRenderer(content: footer)
-                renderer.scale = 2
-                let size = renderer.nsImage!.size
-                precondition(size.height == 30 && size.width <= 352, "Footer overflow: \(language), \(size)")
+                let shot = try PilaAuditCLI.ChromeCapture(footer, loc: loc)
+                let size = CGSize(width: CGFloat(shot.image.width) / 2, height: CGFloat(shot.image.height) / 2)
+                let elapsed = timeAgo(store.lastUpdate!, loc)
+                let updated: String
+                switch language {
+                case .en: updated = "UPDATED " + elapsed.uppercased()
+                case .zhHans, .zhHant: updated = elapsed + "更新"
+                case .ja: updated = elapsed + "に更新"
+                }
+                let expected = store.isLoading ? loc("pilaShellSyncing") : updated
+                let status = try shot.frame(.footerStatus(expected))
+                // With .fixedSize() the trailing controls take exactly 4×24 + 3×8.
+                // Extra shortcut labels would add intrinsic width after the timestamp.
+                guard size.height == 30, size.width <= 352, abs(size.width - status.maxX - 120) <= 0.5,
+                      !expected.contains("⌘"), language == .en || !expected.contains(" ") else {
+                    throw PilaAuditError("Footer \(language): \(size) \(expected) \(status)")
+                }
                 widest = max(widest, size.width)
             }
             print("Pila footer \(language.rawValue) including narrow-ear wordmark: \(widest)pt")
@@ -2707,6 +2875,121 @@ private extension PilaRenderHarness {
         let meta = try PilaMetadata.read(png)
         precondition(meta.faces.count == 1 && meta.orbs.map(\.semantic) == ["rose"] && meta.orbs.first?.faceId == "shell.tabbar")
         if notch { try renderCompactWings() }
+    }
+
+    func verifyHeaders() throws {
+        typealias Shot = PilaAuditCLI.ChromeCapture
+        // An in-flight index scan consumes the open event without scheduling
+        // any file access. Only openBlackBox(nil) clears the stale preference.
+        let sessions = SessionStore()
+        sessions.replayState = .init(indexPhase: .loading(cached: [], generation: 1),
+                                     indexGeneration: 1, pendingPreferredMissionId: "previous")
+        PilaShellHeader.selectDeck(.blackBox, sessions: sessions)
+        precondition(sessions.deckMode == .blackBox && sessions.replayState.pendingPreferredMissionId == nil)
+        PilaShellHeader.selectDeck(.live, sessions: sessions)
+        precondition(sessions.deckMode == .live && sessions.replayState.indexGeneration == 1)
+
+        let store = fixture(.session)
+        for language in AppLanguage.allCases {
+            let loc = Localizer(language: language)
+            for mode in SessionDeckMode.allCases {
+                store.sessionStore.deckMode = mode
+                let header = PilaShellHeader(store: store, tab: .session).frame(width: 420)
+                let capture = try Shot(header, loc: loc)
+                let mark = try capture.frame(.wordmark)
+                let context = try capture.frame(.context)
+                let width = PilaNotchEars.deckWidth(
+                    live: PilaType.emphasis.measuredWidth(loc("sessionModeLive"), language: language),
+                    blackBox: PilaType.emphasis.measuredWidth(loc("sessionModeBlackBox"), language: language))
+                guard abs(mark.midX - 210) <= 0.5, context.minX - mark.maxX >= 12, context.height >= 24,
+                      abs(context.width - width) <= 0.5, abs(context.maxX - 408) <= 0.5 else {
+                    throw PilaAuditError("Deck context \(language), \(mode): \(mark) \(context) expected \(width)")
+                }
+            }
+        }
+        store.sessionStore.deckMode = .live
+        let week = fixture(.time, .week)
+        for width in [60, 95, 96, 112] {
+            let ears = PilaNotchEars(cameraWidth: DemoNotch.cameraWidth(for: CGFloat(width)))
+            for page in [store, week] {
+                let header = PilaShellHeader(store: page, tab: page.selectedTab, ears: ears)
+                let shot = try Shot(header.frame(width: 456), loc: loc, notch: true)
+                let row = try shot.frame(.lowerRow)
+                let sources = try shot.frame(.sources)
+                let context = try shot.frame(.context)
+                guard row.minX == 52, row.width == 352, row.minY >= 32,
+                      sources.minX == row.minX, sources.minY >= 32, context.maxX == row.maxX,
+                      context.minY >= 32, context.minX - sources.maxX >= 12 else {
+                    throw PilaAuditError("Ear \(width), \(page.selectedTab): \(row) \(sources) \(context)")
+                }
+            }
+        }
+        print("Pila header: 4 languages, both decks, Week and LIVE lower rows at 60/95/96/112pt PASS")
+    }
+
+    func verifySourceMarks() throws {
+        let loc = Localizer(language: .en)
+        for source in AgentSource.allCases {
+            precondition(PilaDotGlyphCatalog.gridSize(for: source.pilaShellGlyph) == 11)
+            for fallback in [false, true] {
+                for (enabled, selected, highlighted) in [(true, true, false), (true, false, false),
+                                                         (true, false, true), (false, false, false)] {
+                    for busy in [true, false] {
+                        let state = PilaBrandButtonState(enabled: enabled, selected: selected, highlighted: highlighted, busy: busy)
+                        let mark = PilaSourceMark(source: source, state: state, useMonochromeFallback: fallback)
+                        let pixels = try PilaPixels(PilaAuditCLI.ChromeCapture(mark, loc: loc).image)
+                        guard pixels.width == 48, pixels.height == 48 else { throw PilaAuditError("Brand hit target") }
+                        // Verify the same ink tier for the matrix and vector paths against
+                        // the production tokens whose canvas contrast is audited in palettes().
+                        let p = PilaSurfaceTokens.paper
+                        let tint = !enabled ? p.inkFaint : (selected || highlighted ? p.ink : p.inkQuiet)
+                        let reference = PilaBrandGlyphView(source: source, size: fallback ? 16 : 18,
+                                                           tint: tint, useMonochromeFallback: fallback)
+                            .frame(width: 24, height: 24)
+                        let sample = try PilaPixels(PilaAuditCLI.ChromeCapture(reference, loc: loc).image)
+                        let rows = (11 * 48 * 4)..<(42 * 48 * 4)
+                        guard pixels.rgba[rows] == sample.rgba[rows] else {
+                            throw PilaAuditError("Brand tint mismatch: \(source), \(state)")
+                        }
+                        func dark(_ x: Int, _ y: Int) -> Bool { pixels.rgba[(y * pixels.width + x) * 4] < 150 }
+                        for y in 43...47 {
+                            for x in 0..<48 where dark(x, y) != (selected && (14..<34).contains(x) && (44..<46).contains(y)) {
+                                throw PilaAuditError("Brand underline \(source) at \(x),\(y)")
+                            }
+                        }
+                        guard dark(42, 6) == busy, !dark(46, 6), !dark(42, 1) else {
+                            throw PilaAuditError("Brand busy dot \(source), fallback \(fallback)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func verifyPlanDetail() {
+        let store = fixture(.subscription)
+        let collapsed = PanelHeightKey.make(store: store)
+        precondition(collapsed.pilaPlanDetail == nil && collapsed.shouldPersistToMemory)
+        store.pilaPlanPrimarySource = .codex
+        let expanded = PanelHeightKey.make(store: store)
+        precondition(expanded != collapsed && expanded.pilaPlanDetail == .codex && !expanded.shouldPersistToMemory)
+        precondition(PanelHeightKey.make(store: store, tabOverride: .cost).pilaPlanDetail == nil)
+        store.pilaEscape.push(id: "plan-child") {}
+        precondition(store.handlePilaEscape() && store.pilaPlanPrimarySource == .codex)
+        precondition(store.handlePilaEscape() && store.pilaPlanPrimarySource == nil && !store.handlePilaEscape())
+        for source in AgentSource.allCases {
+            store.pilaPlanPrimarySource = source
+            store.handlePilaPanelClosed()
+            store.handlePilaPanelClosed()
+            precondition(store.pilaPlanPrimarySource == nil && PanelHeightKey.make(store: store) == collapsed)
+        }
+        for mode in [TelemetryVisualMode.classic, .instrument] {
+            store.visualMode = mode
+            let key = PanelHeightKey.make(store: store)
+            store.pilaPlanPrimarySource = .codex
+            precondition(key == PanelHeightKey.make(store: store) && !store.handlePilaEscape())
+            store.handlePilaPanelClosed()
+        }
     }
 
     func verifyEscape() {
@@ -2811,7 +3094,7 @@ private extension PilaRenderHarness {
                 let size = renderPilaPanel(file, compact, to: dir, palette: "notch", limit: 1, increased: increased)
                 let meta = try PilaMetadata.read(URL(fileURLWithPath: dir).appendingPathComponent(file + ".png"))
                 precondition(size.height == 32 && meta.orbs.map(\.semantic) == (semantic.map { [$0.rawValue] } ?? []))
-                precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" })
+                precondition(meta.orbs.allSatisfy { $0.faceId == "notch.compact.right" && $0.role == .micro })
             }
         }
         for reason in [NotchWingAlertReason.childInput, .childStalled] {

@@ -530,4 +530,20 @@ extension NotchStateTests {
             #expect(ears.compactDate == (width < 96))
         }
     }
+
+    @Test("Week and English deck controls clear the camera in all four narrow ears")
+    func pilaLowerRow() {
+        #expect(PilaNotchEars.lowerRowWidth == 352)
+        #expect(PilaNotchEars.lowerRowInnerOriginX == 34)
+        #expect(PilaNotchEars.lowerRowOuterOriginX == 52)
+        #expect(PilaNotchEars.deckWidth(live: 25, blackBox: 56) == 109)
+        for width in [60.0, 95, 96, 112, 160] {
+            let ears = PilaNotchEars(cameraWidth: 420 - 2 * width - 12)
+            #expect(ears.requiresLowerRow(measuredWidth: 116.2) == (width < 160))
+            for deck in [108.6, 109, 119] {
+                #expect(ears.requiresLowerRow(measuredWidth: deck + PilaNotchEars.deckFocusClearance) == (width < 160))
+            }
+            #expect(ears.requiresLowerRow(measuredWidth: .nan))
+        }
+    }
 }

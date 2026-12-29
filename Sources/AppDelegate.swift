@@ -256,7 +256,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case .toggleNotch:                 notchController?.toggle()
             case .syncPanelVisibility(let visible):
                 if visible { dispatchBrainWatcher(.reconcileWatchPaths(candidatePaths: candidateBrainWatchPaths(), now: Date())) }
-                else { MainActor.assumeIsolated { PointingCursorCoordinator.shared.releaseAll() } }
+                else {
+                    store.handlePilaPanelClosed()
+                    MainActor.assumeIsolated { PointingCursorCoordinator.shared.releaseAll() }
+                }
                 store.setSessionMonitorActive(visible)
             case .registerHotkey:
                 if !hotKeyManager.register(onTrigger: { [weak self] in self?.dispatchPresentation(.globalHotkeyTriggered) }) { dispatchPresentation(.hotkeyRegistrationFailed) }

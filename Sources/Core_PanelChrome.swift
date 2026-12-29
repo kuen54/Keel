@@ -136,23 +136,16 @@ struct PilaTabLayout: Equatable, Sendable {
     static let liveReservation = " · 99+"
 
     struct Width: Equatable, Sendable {
-        let index, label, short, adornments: Double
+        let label, short, liveSuffix: Double
 
         init(label: Double, short: Double, liveSuffix: Double = 0) {
-            self.init(index: indexWidth + indexGap, label: ceil(label), short: ceil(short),
-                      adornments: ceil(liveSuffix))
-        }
-
-        // Compatibility with the v4.0 chrome until the fixed slots are mounted.
-        init(index: Double, label: Double, short: Double, adornments: Double) {
-            self.index = index
-            self.label = label
-            self.short = short
-            self.adornments = adornments
+            self.label = ceil(label)
+            self.short = ceil(short)
+            self.liveSuffix = ceil(liveSuffix)
         }
 
         func total(_ style: Style) -> Double {
-            adornments + (style == .indexed ? index : 0) + (style == .short ? short : label)
+            liveSuffix + (style == .indexed ? indexWidth + indexGap : 0) + (style == .short ? short : label)
         }
     }
 
@@ -170,7 +163,7 @@ struct PilaTabLayout: Equatable, Sendable {
 
     /// Adornments are projected after layout and never enter the width inputs.
     func items(selected: Int, liveCount: Int, hasAlert: Bool) -> [Item] {
-        let right = slots.last?.maxX ?? 0
+        let right = min(352, slots.last?.maxX ?? 0)
         return slots.enumerated().map { index, slot in
             let live = slot.suffixWidth > 0
             let showAlert = live && hasAlert && index != selected
@@ -200,14 +193,26 @@ struct PilaTabLayout: Equatable, Sendable {
         slots = items.map { item in
             let span = item.total(style)
             defer { origin += span + gap }
-            return Slot(x: origin, nameX: origin + (style == .indexed ? item.index : 0),
+            return Slot(x: origin, nameX: origin + (style == .indexed ? Self.indexWidth + Self.indexGap : 0),
                         width: span, nameWidth: style == .short ? item.short : item.label,
-                        suffixWidth: item.adornments)
+                        suffixWidth: item.liveSuffix)
         }
     }
 }
 
 struct PilaNotchEars: Equatable, Sendable {
+    static let lowerRowWidth = 352.0
+    static let lowerRowInnerOriginX = (420 - lowerRowWidth) / 2
+    static let lowerRowOuterOriginX = (456 - lowerRowWidth) / 2
+
+    // Leave room for the leading focus ring next to the camera. The
+    // selector's own width already includes its 10pt hanging dot.
+    static func deckWidth(live: Double, blackBox: Double) -> Double {
+        10 + live + 18 + blackBox
+    }
+
+    static let deckFocusClearance = 6.0
+
     let width: Double
     var showsWordmark: Bool { width >= 96 }
     var compactDate: Bool { !showsWordmark }
@@ -218,5 +223,36 @@ struct PilaNotchEars: Equatable, Sendable {
 
     init(cameraWidth: Double) {
         width = cameraWidth > 0 ? max(0, (456 - (cameraWidth + 12)) * 0.5 - 18) : 160
+    }
+}
+
+/// The two S1 rendering paths share the same selection and activity marks.
+struct PilaBrandButtonState: Equatable, Sendable {
+    enum Ink: Sendable { case ink, inkQuiet, inkFaint }
+    static let target = 24.0
+    static let busyX = 21.0, busyY = 3.0, busyDiameter = 4.0
+    static let underlineY = 22.5, underlineWidth = 10.0, underlineHeight = 1.0
+
+    let ink: Ink
+    let underlined: Bool
+    let busy: Bool
+
+    init(enabled: Bool, selected: Bool, highlighted: Bool, busy: Bool) {
+        underlined = enabled && selected
+        ink = !enabled ? .inkFaint : (selected || highlighted ? .ink : .inkQuiet)
+        self.busy = busy
+    }
+}
+
+enum PilaPlanDetail {
+    static func expandedSource(_ source: AgentSource?, mode: TelemetryVisualMode, onPlan: Bool) -> AgentSource? {
+        mode == .pila && onPlan ? source : nil
+    }
+
+    @discardableResult
+    static func dismiss(_ source: inout AgentSource?) -> Bool {
+        guard source != nil else { return false }
+        source = nil
+        return true
     }
 }

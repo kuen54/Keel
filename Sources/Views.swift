@@ -55,10 +55,13 @@ struct PanelHeightKey: Hashable, Sendable {
     let hasLegacyImportBanner: Bool
     let planBucket: PlanFlatLayoutBucket?
     let planDisclosureExpanded: Bool
+    let pilaPlanDetail: AgentSource?
     let tokenModelRows: Int
 
     // Week expansion belongs to the mounted page. Never replay that measurement on a new page.
     var hasTransientWeekHeight: Bool { visualMode == .pila && tab == .time && timeRange == .week }
+
+    var hasTransientHeight: Bool { hasTransientWeekHeight || pilaPlanDetail != nil }
 
     static func isReplayTransientLoading(_ s: ReplayStoreState) -> Bool {
         s.timelinePhase.isLoading || (s.indexPhase.isLoading && s.missions.isEmpty && s.timelinePhase.timeline == nil)
@@ -93,7 +96,7 @@ struct PanelHeightKey: Hashable, Sendable {
     var shouldPersistToMemory: Bool {
         contentPhase == 0
             && !hasDrillDown
-            && !planDisclosureExpanded && !hasTransientWeekHeight
+            && !planDisclosureExpanded && !hasTransientHeight
             && !(tab == .session && sessionDeckMode == .live && (hasLiveJumpHint || liveLayoutSignature?.shouldPersistSharedHeight == false))
             && !(tab == .session && sessionDeckMode == .blackBox && hasReplayTargetNotice)
     }
@@ -168,6 +171,8 @@ struct PanelHeightKey: Hashable, Sendable {
             hasLegacyImportBanner: store.legacyImportState.showsBanner,
             planBucket: planBucket,
             planDisclosureExpanded: tab == .subscription && store.dataSources.isActive(.codex) && store.isPlanAuthDisclosureExpanded,
+            pilaPlanDetail: PilaPlanDetail.expandedSource(store.pilaPlanPrimarySource, mode: store.visualMode,
+                                                          onPlan: tab == .subscription),
             tokenModelRows: tokenRows
         )
     }
@@ -478,6 +483,7 @@ struct PopoverView: View {
             shortcutMonitor.configure(store: store, onClose: onClose, active: !isStaticRender && store.isPanelVisible)
         }
         .onChange(of: store.isPanelVisible) { visible in
+            if !visible && !isStaticRender { store.handlePilaPanelClosed() }
             shortcutMonitor.configure(store: store, onClose: onClose, active: !isStaticRender && visible)
         }
         .onDisappear {
@@ -491,7 +497,7 @@ struct PopoverView: View {
     private func handleMeasuredHeights(_ heights: [PanelHeightKey: CGFloat]) {
         let activeKey = currentHeightKey
         guard !(tabTransition.activeId == .session && sessionDeckMode == .blackBox && isReplayLoading) else { return }
-        for (key, h) in heights where !key.hasTransientWeekHeight && h.isFinite && h > 1 {
+        for (key, h) in heights where !key.hasTransientHeight && h.isFinite && h > 1 {
             if let existing = latestContentHeights[key], abs(existing - h) <= 0.5 { continue }
             if latestContentHeights[key] == nil && latestContentHeights.count >= Self.maxLocalHeightCacheEntries {
                 latestContentHeights = latestContentHeights.filter { $0.key == activeKey }
@@ -505,7 +511,7 @@ struct PopoverView: View {
             _ = nextState.switchKey(to: activeKey, allowsAnimation: allowsPanelHeightAnimation)
         }
         let update = nextState.recordMeasurement(for: activeKey, height: Double(next), allowsAnimation: allowsPanelHeightAnimation,
-                                                 remember: !activeKey.hasTransientWeekHeight)
+                                                 remember: !activeKey.hasTransientHeight)
         if activeKey.shouldPersistToMemory, let recorded = nextState.memory[activeKey] { PopoverHeightMemory.record(recorded, for: activeKey) }
         guard nextState != heightState else { return }
         if update?.animate == true { withAnimation(panelHeightAnimation) { heightState = nextState } } else { heightState = nextState }
