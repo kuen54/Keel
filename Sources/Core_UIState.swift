@@ -251,6 +251,9 @@ public struct LiveWorkspaceSection: Equatable, Identifiable, Sendable {
     public let label: String
     public let groups: [LiveRootGroupProjection]
     public let passthroughRows: [LiveRelayPassthroughRow]
+    // Slice of orderedRowKeys, including children whose root moved to ATTENTION.
+    fileprivate(set) var pilaRowRange = 0..<0
+    fileprivate(set) var pilaContinuationCount = 0
 
     public init(cwd: String, label: String, groups: [LiveRootGroupProjection], passthroughRows: [LiveRelayPassthroughRow] = []) {
         self.passthroughRows = passthroughRows
@@ -367,6 +370,16 @@ public struct LiveProjection: Equatable, Sendable {
     public let hasAnyDelegation: Bool
     public let totalTopLevelCount: Int
     public let layoutSignature: LiveLayoutSignature
+
+    func pilaDetailPage(for row: LiveRowKey) -> (index: Int, count: Int) {
+        guard case .delegation = row, let owner = parentKeyByRowKey[row] else { return (1, 1) }
+        var index = 0, count = 0
+        for sibling in orderedRowKeys where sibling.delegationKey != nil && parentKeyByRowKey[sibling] == owner {
+            count += 1
+            if sibling == row { index = count }
+        }
+        return index > 0 ? (index, count) : (1, 1)
+    }
 
     public static let empty = LiveProjection(
         filter: .all,
@@ -729,15 +742,21 @@ public struct LiveProjection: Equatable, Sendable {
         let workspaceRelays = Dictionary(grouping: visibleRelays.filter {
             pila ? !promotedChildren.contains($0.id) : !$0.isAttentionPromoted
         }) { $0.parentSession.cwd }
+        // Move only the alerted root. Its ordinary children and MORE control
+        // remain together under their workspace, even if it has no other roots.
+        let continuations = Dictionary(grouping: attentionGroups.filter {
+            pila && !$0.visibleChildren.isEmpty
+        }) { $0.session.cwd }
         var byCwd: [String: [SessionInfo]] = [:]
         for s in workspacePool {
             byCwd[s.cwd, default: []].append(s)
         }
         func isBusyWorkspace(_ cwd: String) -> Bool {
             (byCwd[cwd] ?? []).contains { $0.status == .busy }
+                || (continuations[cwd] ?? []).contains { $0.visibleChildren.contains(where: \.isRunningOrStalled) }
                 || (workspaceRelays[cwd] ?? []).contains { $0.item.isRunningOrStalled }
         }
-        let sortedCwds = Set(byCwd.keys).union(workspaceRelays.keys).sorted { ca, cb in
+        let sortedCwds = Set(byCwd.keys).union(workspaceRelays.keys).union(continuations.keys).sorted { ca, cb in
             let aBusy = isBusyWorkspace(ca), bBusy = isBusyWorkspace(cb)
             if aBusy != bBusy { return aBusy }
             let la = (byCwd[ca] ?? []) + (workspaceRelays[ca] ?? []).map(\.parentSession)
@@ -747,7 +766,7 @@ public struct LiveProjection: Equatable, Sendable {
             if aStart != bStart { return aStart < bStart }
             return ca < cb
         }
-        let workspaceSections: [LiveWorkspaceSection] = sortedCwds.map { cwd in
+        var workspaceSections: [LiveWorkspaceSection] = sortedCwds.map { cwd in
             let label = labels[cwd] ?? SessionLogic.basename(cwd)
             let members = (byCwd[cwd] ?? []).sorted(by: stableRootOrder)
             let rootGroups = members.map { makeRootProjection($0, isAttentionPromoted: false) }
@@ -785,7 +804,7 @@ public struct LiveProjection: Equatable, Sendable {
             }
         }
 
-        func ingestGroup(_ g: LiveRootGroupProjection) {
+        func ingestRoot(_ g: LiveRootGroupProjection) {
             let rk = g.session.sessionKey
             let rootRow = LiveRowKey.root(rk)
             orderedRowKeys.append(rootRow)
@@ -794,7 +813,11 @@ public struct LiveProjection: Equatable, Sendable {
             radarInteractiveKeys.insert(rk)
             radarNodeToVisibleRow[rk] = rootRow
             visibleParentCount += 1
+        }
 
+        func ingestChildren(_ g: LiveRootGroupProjection) {
+            let rk = g.id
+            let rootRow = LiveRowKey.root(rk)
             var visChildKeys = Set<DelegationKey>()
             for child in g.visibleChildren {
                 visChildKeys.insert(child.key)
@@ -821,16 +844,30 @@ public struct LiveProjection: Equatable, Sendable {
             var groups = attentionGroups.makeIterator()
             var children = attentionRelays.makeIterator()
             for key in attentionOrder {
-                if case .root = key, let root = groups.next() { ingestGroup(root) }
+                if case .root = key, let root = groups.next() { ingestRoot(root) }
                 if case .delegation = key, let row = children.next() { ingestChild(row.item, parentKey: row.parentSessionKey) }
             }
         } else {
-            for g in attentionGroups { ingestGroup(g) }
+            for g in attentionGroups {
+                ingestRoot(g)
+                ingestChildren(g)
+            }
             for row in attentionRelays { ingestChild(row.item, parentKey: row.parentSessionKey) }
         }
-        for sec in workspaceSections {
-            for g in sec.groups { ingestGroup(g) }
+        for index in workspaceSections.indices {
+            let sec = workspaceSections[index]
+            let start = orderedRowKeys.count
+            let deferred = continuations[sec.cwd] ?? []
+            for group in deferred { ingestChildren(group) }
+            for group in sec.groups {
+                ingestRoot(group)
+                ingestChildren(group)
+            }
             for row in sec.passthroughRows { ingestChild(row.item, parentKey: row.parentSessionKey) }
+            if pila {
+                workspaceSections[index].pilaRowRange = start..<orderedRowKeys.count
+                workspaceSections[index].pilaContinuationCount = deferred.count
+            }
         }
 
         let sectionCount = (attentionGroups.isEmpty && attentionRelays.isEmpty ? 0 : 1) + workspaceSections.count

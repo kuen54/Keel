@@ -170,7 +170,7 @@ struct PanelHeightKey: Hashable, Sendable {
             activeSourcesMask: store.dataSources.activeSourcesMask,
             hasLegacyImportBanner: store.legacyImportState.showsBanner,
             planBucket: planBucket,
-            planDisclosureExpanded: tab == .subscription && store.dataSources.isActive(.codex) && store.isPlanAuthDisclosureExpanded,
+            planDisclosureExpanded: tab == .subscription && store.isPlanAuthDisclosureExpanded,
             pilaPlanDetail: PilaPlanDetail.expandedSource(store.pilaPlanPrimarySource, mode: store.visualMode,
                                                           onPlan: tab == .subscription),
             tokenModelRows: tokenRows
@@ -573,6 +573,17 @@ struct PopoverView: View {
                     case .subscription:
                         if store.visualMode == .pila {
                             PilaPlanDeckView(store: store)
+                                .onChange(of: store.pilaPlanPrimarySource) { source in
+                                    guard let source, !isStaticRender else { return }
+                                    // Wait for the detail and its new content height to reach the outer scroll view.
+                                    DispatchQueue.main.async {
+                                        guard store.isPanelVisible, store.selectedTab == .subscription,
+                                              store.visualMode == .pila, store.pilaPlanPrimarySource == source else { return }
+                                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                            scrollProxy.scrollTo("plan-detail", anchor: .top)
+                                        }
+                                    }
+                                }
                         } else {
                             SubscriptionView(store: store)
                         }

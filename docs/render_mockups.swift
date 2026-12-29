@@ -1920,6 +1920,7 @@ private struct PilaMeasurement: Codable {
 }
 
 private struct PilaAuditReport: Codable {
+    var s1MonochromeFallbacks = AgentSource.allCases.filter(PilaBrandStyle.usesVector).map(\.rawValue)
     var images: [PilaMeasurement] = []
     var contrast: [String: Double] = [:]
     var failures: [String] = []
@@ -2194,6 +2195,7 @@ private enum PilaAuditCLI {
         }
         report.finish()
         if mode == "--pila-audit" {
+            print("S1 monochrome fallback: \(report.s1MonochromeFallbacks.joined(separator: ", "))")
             try writePilaJSON(report, to: dir.appendingPathComponent("audit.json"))
         }
         for failure in report.failures { print("FAIL \(failure)") }
@@ -2955,19 +2957,20 @@ private extension PilaRenderHarness {
         let loc = Localizer(language: .en)
         for source in AgentSource.allCases {
             precondition(PilaDotGlyphCatalog.gridSize(for: source.pilaShellGlyph) == 11)
-            for fallback in [false, true] {
+            for override: Bool? in [false, true, nil] {
+                let fallback = override ?? (source == .claudeCode)
                 for (enabled, selected, highlighted) in [(true, true, false), (true, false, false),
                                                          (true, false, true), (false, false, false)] {
                     for busy in [true, false] {
                         let state = PilaBrandButtonState(enabled: enabled, selected: selected, highlighted: highlighted, busy: busy)
-                        let mark = PilaSourceMark(source: source, state: state, useMonochromeFallback: fallback)
+                        let mark = PilaSourceMark(source: source, state: state, useMonochromeFallback: override)
                         let pixels = try PilaPixels(PilaAuditCLI.ChromeCapture(mark, loc: loc).image)
                         guard pixels.width == 48, pixels.height == 48 else { throw PilaAuditError("Brand hit target") }
                         // Verify the same ink tier for the matrix and vector paths against
                         // the production tokens whose canvas contrast is audited in palettes().
                         let p = PilaSurfaceTokens.paper
                         let tint = !enabled ? p.inkFaint : (selected || highlighted ? p.ink : p.inkQuiet)
-                        let reference = PilaBrandGlyphView(source: source, size: fallback ? 16 : 18,
+                        let reference = PilaBrandGlyphView(source: source, size: 18,
                                                            tint: tint, useMonochromeFallback: fallback)
                             .frame(width: 24, height: 24)
                         let sample = try PilaPixels(PilaAuditCLI.ChromeCapture(reference, loc: loc).image)
@@ -2997,10 +3000,41 @@ private extension PilaRenderHarness {
         store.pilaPlanPrimarySource = .codex
         let expanded = PanelHeightKey.make(store: store)
         precondition(expanded != collapsed && expanded.pilaPlanDetail == .codex && !expanded.shouldPersistToMemory)
+        precondition(!collapsed.hasTransientHeight && expanded.hasTransientHeight)
+        var heights = PanelHeightState(initialKey: collapsed, defaultHeight: 277)
+        _ = heights.recordMeasurement(for: collapsed, height: 277, remember: !collapsed.hasTransientHeight)
+        _ = heights.switchKey(to: expanded)
+        _ = heights.recordMeasurement(for: expanded, height: 610, remember: !expanded.hasTransientHeight)
+        precondition(heights.currentHeight == 610 && heights.memory == [collapsed: 277])
+        precondition(heights.switchKey(to: collapsed)?.height == 277)
         precondition(PanelHeightKey.make(store: store, tabOverride: .cost).pilaPlanDetail == nil)
         store.pilaEscape.push(id: "plan-child") {}
         precondition(store.handlePilaEscape() && store.pilaPlanPrimarySource == .codex)
         precondition(store.handlePilaEscape() && store.pilaPlanPrimarySource == nil && !store.handlePilaEscape())
+        // Exercise the store and shared stack without a SwiftUI mount between events.
+        store.togglePlanOverflow(for: .antigravity)
+        store.pilaPlanPrimarySource = .codex
+        store.isPlanAuthDisclosureExpanded = true
+        store.togglePlanOverflow(for: .claudeCode)
+        precondition(store.handlePilaEscape() && store.expandedPlanSources == [.antigravity])
+        precondition(PanelHeightKey.make(store: store).planDisclosureExpanded)
+        precondition(store.handlePilaEscape() && !store.isPlanAuthDisclosureExpanded)
+        precondition(store.handlePilaEscape() && store.pilaPlanPrimarySource == nil)
+        precondition(store.handlePilaEscape() && store.expandedPlanSources.isEmpty && !store.handlePilaEscape())
+
+        store.setPreviewMultiSource(state: .init(enabledSources: [.codex]))
+        store.isPlanAuthDisclosureExpanded = true
+        precondition(PanelHeightKey.make(store: store).planDisclosureExpanded)
+        store.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: demoSources))
+        precondition(!store.isPlanAuthDisclosureExpanded && !PanelHeightKey.make(store: store).planDisclosureExpanded)
+        precondition(!store.handlePilaEscape())
+        for replacement in [AgentSource.antigravity, nil] {
+            store.pilaPlanPrimarySource = .codex
+            store.isPlanAuthDisclosureExpanded = true
+            precondition(PanelHeightKey.make(store: store).planDisclosureExpanded)
+            store.pilaPlanPrimarySource = replacement
+            precondition(!store.isPlanAuthDisclosureExpanded && !PanelHeightKey.make(store: store).planDisclosureExpanded)
+        }
         for source in AgentSource.allCases {
             store.pilaPlanPrimarySource = source
             store.handlePilaPanelClosed()

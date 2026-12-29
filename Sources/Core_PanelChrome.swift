@@ -226,6 +226,15 @@ struct PilaNotchEars: Equatable, Sendable {
     }
 }
 
+enum PilaBrandStyle {
+    static func usesVector(_ source: AgentSource) -> Bool { source == .claudeCode }
+
+    // S1 uses 16pt in the top bar and PLAN detail, 14pt in compact rows.
+    static func vectorSize(for matrixSize: Double) -> Double {
+        matrixSize == 18 || matrixSize == 20 ? 16 : 14
+    }
+}
+
 /// The two S1 rendering paths share the same selection and activity marks.
 struct PilaBrandButtonState: Equatable, Sendable {
     enum Ink: Sendable { case ink, inkQuiet, inkFaint }

@@ -232,6 +232,16 @@ extension PilaRenderHarness {
             .codex: codex, .claudeCode: .ready(snapshot: claude, source: .live, updatedAt: now, notice: .none)
         ])
         precondition(pair.planSourceSummaries(now: now).map(\.activeWindows.count) == [1, 2, 1])
+        func liveHeight() -> CGFloat {
+            let cards = PilaPlanDeckView(store: pair)
+                .frame(width: AGYTheme.panelWidth)
+                .environment(\.localizer, loc)
+                .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
+                .environment(\.telemetryPanelVisible, true)
+                .environment(\.telemetryStaticRender, false)
+            return NSHostingView(rootView: cards).fittingSize.height
+        }
+        let collapsedHeight = liveHeight()
         let collapsed = PanelHeightKey.make(store: pair)
         precondition(collapsed.pilaPlanDetail == nil && collapsed.shouldPersistToMemory)
         pair.pilaPlanPrimarySource = .codex
@@ -239,6 +249,8 @@ extension PilaRenderHarness {
         // The quota layout stays fixed while the detail uses a transient height key.
         precondition(expanded.planBucket == collapsed.planBucket && expanded.pilaPlanDetail == .codex)
         precondition(expanded != collapsed && !expanded.shouldPersistToMemory)
+        let expandedHeight = liveHeight()
+        precondition(expandedHeight >= collapsedHeight + 300, "PLAN detail clipped: \(collapsedHeight) -> \(expandedHeight)")
         capture("plan-expanded", pair)
         checkFaces("plan-expanded", ids: ["plan.quota", "plan.ledger", "plan-detail"], lamp: .mint)
         let redacted = staticPlanImage(pair, at: now)

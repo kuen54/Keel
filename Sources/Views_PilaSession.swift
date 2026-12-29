@@ -188,23 +188,45 @@ struct PilaLiveRenderedView: View, Equatable {
                 if !p.pilaAttentionKeys.isEmpty {
                     sectionHeader(loc("pilaLiveAttention"))
                     ForEach(p.pilaAttentionKeys, id: \.self) { row in
-                        if let key = row.rootSessionKey, let group = p.rootGroupByKey[key] {
-                            PilaRootRow(input: rows, group: group, face: face)
-                        } else if let key = row.delegationKey, let relay = p.passthroughByKey[key] {
-                            PilaRelayRow(input: rows, item: relay.item, face: face, parent: relay.viaSource, passthrough: true)
-                        }
+                        registerRow(row, input: rows, face: face)
                     }
                 }
                 ForEach(Array(p.workspaceSections.enumerated()), id: \.element.id) { index, workspace in
                     sectionHeader(workspace.label, cwd: workspace.cwd,
-                                  count: workspace.groups.count + workspace.passthroughRows.count)
+                                  count: workspace.groups.count + workspace.passthroughRows.count + workspace.pilaContinuationCount)
                         .padding(.top, index == 0 && p.pilaAttentionKeys.isEmpty ? 0 : PilaLiveGeometry.sectionGap)
-                    ForEach(workspace.groups) { group in
-                        PilaRootRow(input: rows, group: group, face: face)
+                    ForEach(p.orderedRowKeys[workspace.pilaRowRange], id: \.self) { row in
+                        registerRow(row, input: rows, face: face)
                     }
-                    ForEach(workspace.passthroughRows) { relay in
-                        PilaRelayRow(input: rows, item: relay.item, face: face, parent: relay.viaSource, passthrough: true)
-                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func registerRow(_ row: LiveRowKey, input: PilaLiveRows, face: String) -> some View {
+        let p = input.snapshot.projection
+        switch row {
+        case .root(let key):
+            if let group = p.rootGroupByKey[key] {
+                PilaRootRow(input: input, group: group, face: face)
+            }
+        case .delegation(let key):
+            if let item = p.delegationByKey[key], let owner = p.parentKeyByRowKey[row] {
+                let group = p.rootGroupByKey[owner]
+                PilaRelayRow(input: input, item: item, face: face, parent: owner.source,
+                             passthrough: p.passthroughByKey[key] != nil || group?.isAttentionPromoted == true,
+                             continues: group?.visibleChildren.last?.key != key)
+            }
+        case .more(let key):
+            if let group = p.rootGroupByKey[key] {
+                if group.hiddenOrdinaryCount > 0 {
+                    PilaLink(title: String(format: loc("pilaMoreItemsFormat"), group.hiddenOrdinaryCount)) {
+                        input.router.actions.onExpandMore(key)
+                    }.padding(.leading, 18).id(row)
+                } else {
+                    PilaLink(title: loc("pilaShowLess"), arrow: "↑") { input.router.actions.onCollapseMore(key) }
+                        .padding(.leading, 18).id(row)
                 }
             }
         }
@@ -477,20 +499,6 @@ private struct PilaRootRow: View {
             if expanded, let orphan = group.orphanDelegation {
                 PilaContactDetails(input: input, item: orphan, rowKey: row)
             }
-            ForEach(group.visibleChildren, id: \.key) { item in
-                PilaRelayRow(input: input, item: item, face: face, parent: key.source,
-                             continues: item.key != group.visibleChildren.last?.key)
-            }
-            if group.hiddenOrdinaryCount > 0 {
-                let more = LiveRowKey.more(parentKey: key)
-                PilaLink(title: String(format: loc("pilaMoreItemsFormat"), group.hiddenOrdinaryCount)) {
-                    input.router.actions.onExpandMore(key)
-                }
-                .padding(.leading, 18).id(more)
-            } else if group.canCollapseMore {
-                PilaLink(title: loc("pilaShowLess"), arrow: "↑") { input.router.actions.onCollapseMore(key) }
-                    .padding(.leading, 18).id(LiveRowKey.more(parentKey: key))
-            }
         }
     }
 }
@@ -665,18 +673,8 @@ private struct PilaContactDetails: View {
 
     private var page: String {
         let p = input.snapshot.projection
-        var siblings = [item]
-        if let owner = item.parentSessionKey {
-            siblings = p.attentionPassthroughRows.filter { $0.parentSessionKey == owner }.map(\.item)
-            if let group = p.rootGroupByKey[owner] {
-                siblings += group.allChildren
-            } else {
-                let other = p.workspaceSections.flatMap(\.passthroughRows)
-                siblings += other.filter { $0.parentSessionKey == owner }.map(\.item)
-            }
-        }
-        let index = siblings.firstIndex { $0.key == item.key } ?? 0
-        return String(format: "(%02d / %02d) · R%d", index + 1, siblings.count, item.round)
+        let page = p.pilaDetailPage(for: rowKey)
+        return String(format: "(%02d / %02d) · R%d", page.index, page.count, item.round)
     }
 
     private var fields: [PilaRegister.Row] {

@@ -894,7 +894,7 @@ struct PilaBrandGlyphView: View {
     let source: AgentSource
     var size: CGFloat = 18
     var tint: Color? = nil
-    var useMonochromeFallback = false
+    var useMonochromeFallback: Bool? = nil
     @Environment(\.agyTheme) private var theme
 
     private var kind: PilaDotGlyphKind {
@@ -906,9 +906,9 @@ struct PilaBrandGlyphView: View {
     }
 
     var body: some View {
-        if useMonochromeFallback {
+        if useMonochromeFallback ?? PilaBrandStyle.usesVector(source) {
             // pila-lint: allow brandFallback
-            AgentSourceIcon(source: source, size: size, color: tint ?? theme.pila.ink)
+            AgentSourceIcon(source: source, size: PilaBrandStyle.vectorSize(for: size), color: tint ?? theme.pila.ink)
         } else {
             PilaDotGlyph(kind: kind, size: size, tint: tint)
         }

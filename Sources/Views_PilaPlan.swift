@@ -191,26 +191,16 @@ struct PilaPlanDeckView: View {
         let deck = PilaPlanDeck(snapshots.map(\.summary), now: now)
         let expandedSource = deck.expanded(store.pilaPlanPrimarySource, visible: visible || exporting)
         let routers = sources.map { routes.bind($0, store: store) }
-        let activeOverflows = deck.columns.filter { $0.hidden > 0 && store.expandedPlanSources.contains($0.summary.source) }
+        let overflowSources = Set(deck.columns.filter { $0.hidden > 0 }.map(\.summary.source))
         PilaPlanCards(deck: deck, snapshots: snapshots, routers: routers, expanded: expandedSource) { source in
-            if store.isPlanAuthDisclosureExpanded { store.isPlanAuthDisclosureExpanded = false }
             store.pilaPlanPrimarySource = source
         }
         .equatable()
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-        .pilaEscapeEntry(id: "plan-detail", active: expandedSource != nil, ownerTrack: "track-b") {
-            store.pilaPlanPrimarySource = nil
-            if store.isPlanAuthDisclosureExpanded { store.isPlanAuthDisclosureExpanded = false }
-        }
-        .pilaEscapeEntry(id: "plan-overflow", active: !activeOverflows.isEmpty, ownerTrack: "track-b") {
-            for column in activeOverflows { store.togglePlanOverflow(for: column.summary.source) }
-        }
-        .onAppear { reconcile(expandedSource) }
-        .onChange(of: expandedSource) { reconcile($0) }
-        .onChange(of: sources) { _ in reconcile(expandedSource) }
-        .onChange(of: visible) { if !$0 { reconcile(nil) } }
-        .onDisappear { reconcile(nil) }
+        .onAppear { reconcile(expandedSource, overflowSources) }
+        .onChange(of: expandedSource) { reconcile($0, overflowSources) }
+        .onChange(of: overflowSources) { reconcile(expandedSource, $0) }
         .task(id: boundary) {
             guard let boundary else { return }
             while boundary > Date() {
@@ -222,10 +212,9 @@ struct PilaPlanDeckView: View {
         }
     }
 
-    private func reconcile(_ expanded: AgentSource?) {
-        guard !exporting, store.pilaPlanPrimarySource != expanded else { return }
-        store.pilaPlanPrimarySource = expanded
-        if store.isPlanAuthDisclosureExpanded { store.isPlanAuthDisclosureExpanded = false }
+    private func reconcile(_ expanded: AgentSource?, _ overflowSources: Set<AgentSource>) {
+        guard !exporting, visible else { return }
+        store.updatePlanExpansion(.availability(detail: expanded, overflow: overflowSources))
     }
 
     private func renderSnapshot(_ summary: PlanSourceSummary, single: Bool) -> PilaPlanSourceRenderSnapshot {
@@ -268,9 +257,8 @@ private struct PilaPlanCards: View, Equatable {
         let grid = PilaPlanGrid(deck)
         let upper = sections.count == 1 ? sections[0].detailHeight : 24 + 16 + grid.height
         let lower = ledger.reduce(CGFloat.zero) { $0 + $1.ledgerHeight + (ledger.count > 1 ? 17 : 0) }
-        let height = upper + 40 + (lower > 0 ? 40 + PilaBridgeTicketMetrics().seamGap + lower : 0)
         let detail = sections.first { $0.source == expanded }
-        let cards = VStack(spacing: 10) {
+        VStack(spacing: 10) {
             if let single = sections.first {
                 let face = deck.lamp == .none ? "plan-state" : "plan.quota"
                 if ledger.isEmpty {
@@ -297,18 +285,6 @@ private struct PilaPlanCards: View, Equatable {
                 }.id("plan-detail")
             }
         }.environment(\.pilaPlanEpoch, deck.now)
-        // The shell caches the measured height, not just the layout key.
-        // A temporary detail must scroll inside the collapsed footprint.
-        if let expanded, !exporting {
-            ScrollViewReader { reader in
-                ScrollView(.vertical, showsIndicators: false) { cards }
-                    .frame(height: height)
-                    .onAppear { reader.scrollTo("plan-detail", anchor: .bottom) }
-                    .onChange(of: expanded) { _ in reader.scrollTo("plan-detail", anchor: .bottom) }
-            }
-        } else {
-            cards
-        }
     }
 
     @ViewBuilder
@@ -482,9 +458,6 @@ private struct PilaPlanSection {
             }
         }
         .frame(maxWidth: .infinity)
-        .pilaEscapeEntry(id: "plan-login", active: expandedLogin, ownerTrack: "track-b") {
-            router.actions.onToggleAuthDisclosure()
-        }
     }
 
     @ViewBuilder

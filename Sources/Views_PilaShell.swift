@@ -164,7 +164,7 @@ struct PilaSourceMark: View {
     typealias Metrics = PilaBrandButtonState
     let source: AgentSource
     let state: PilaBrandButtonState
-    var useMonochromeFallback = false
+    var useMonochromeFallback: Bool? = nil
     @Environment(\.agyTheme) private var theme
 
     private var tint: Color {
@@ -176,7 +176,7 @@ struct PilaSourceMark: View {
     }
 
     var body: some View {
-        PilaBrandGlyphView(source: source, size: useMonochromeFallback ? 16 : 18,
+        PilaBrandGlyphView(source: source, size: 18,
                            tint: tint, useMonochromeFallback: useMonochromeFallback)
             .frame(width: Metrics.target, height: Metrics.target)
             .overlay {

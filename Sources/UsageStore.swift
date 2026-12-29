@@ -14,7 +14,7 @@ class UsageStore: ObservableObject {
     @Published var selectedTab: DisplayTab = .cost {
         didSet {
             guard selectedTab != oldValue else { return }
-            if isPlanAuthDisclosureExpanded { isPlanAuthDisclosureExpanded = false }
+            updatePlanExpansion(.close)
             syncActiveLoadingFlag()
             syncCostDrillDownScope()
             if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
@@ -69,7 +69,7 @@ class UsageStore: ObservableObject {
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
     let pilaEscape = PilaEscapeStackBox()
-    @Published var pilaPlanPrimarySource: AgentSource? = nil
+    @Published private var planExpansion = PlanExpansionState()
     @Published var pilaIncreasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     private var pilaContrastObserver: NSObjectProtocol?
 
@@ -77,7 +77,7 @@ class UsageStore: ObservableObject {
     @Published var visualMode: TelemetryVisualMode = .instrument {
         didSet {
             if oldValue != visualMode {
-                if !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+                if oldValue == .pila || visualMode == .pila { handlePilaPanelClosed() }
                 syncPilaDayScope()
                 syncPilaUsageEscape()
             }
@@ -100,8 +100,8 @@ class UsageStore: ObservableObject {
                 }
                 panelOpenStaggerWorkItem = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
-            } else if isPlanAuthDisclosureExpanded {
-                isPlanAuthDisclosureExpanded = false
+            } else {
+                handlePilaPanelClosed()
             }
         }
     }
@@ -115,9 +115,7 @@ class UsageStore: ObservableObject {
     @Published private(set) var dataSources: DataSourceSelectionState {
         didSet {
             if oldValue.effectiveUsageSources != dataSources.effectiveUsageSources { syncPilaDayScope() }
-            if !expandedPlanSources.isSubset(of: dataSources.activeSources) {
-                expandedPlanSources.formIntersection(dataSources.activeSources)
-            }
+            if oldValue.activeSources != dataSources.activeSources { updatePlanExpansion(.sourcesChanged) }
         }
     }
     @Published private(set) var detectedLocalSources: Set<AgentSource> = []
@@ -137,7 +135,6 @@ class UsageStore: ObservableObject {
     @Published var quotaRetryAt: Date?
     @Published private(set) var quotaBurnStore = MultiSourceQuotaBurnStore()
     @Published private(set) var quotaClockRevision: UInt64 = 0
-    @Published var isPlanAuthDisclosureExpanded = false
     var onRefreshTriggered: ((Date) -> Void)?
 
     struct ScannerHooks: @unchecked Sendable {
@@ -1329,11 +1326,35 @@ class UsageStore: ObservableObject {
         dataSources.orderedActiveSources.map { planSourceSummary(for: $0, now: now) }
     }
 
-    @Published private(set) var expandedPlanSources: Set<AgentSource> = []
+    var expandedPlanSources: Set<AgentSource> { planExpansion.overflows }
+
+    var pilaPlanPrimarySource: AgentSource? {
+        get { planExpansion.detail }
+        set { updatePlanExpansion(.select(newValue)) }
+    }
+
+    var isPlanAuthDisclosureExpanded: Bool {
+        get { planExpansion.login }
+        set { updatePlanExpansion(.disclose(newValue)) }
+    }
 
     func togglePlanOverflow(for source: AgentSource) {
-        guard visualMode == .pila, dataSources.activeSources.contains(source) else { return }
-        expandedPlanSources.formSymmetricDifference([source])
+        updatePlanExpansion(.toggleOverflow(source))
+    }
+
+    func updatePlanExpansion(_ event: PlanExpansionState.Event) {
+        var next = planExpansion
+        next.apply(event, active: dataSources.activeSources, mode: visualMode, onPlan: selectedTab == .subscription)
+        guard next != planExpansion else { return }
+        let changes = next.changes(from: planExpansion)
+        planExpansion = next
+        for layer in changes.remove { pilaEscape.remove(id: layer.id) }
+        guard visualMode == .pila else { return }
+        for layer in changes.push {
+            pilaEscape.push(id: layer.id, ownerTrack: "track-b") { [weak self] in
+                self?.updatePlanExpansion(.dismiss(layer))
+            }
+        }
     }
 
     // Share structural snapshots until data changes or a time boundary invalidates them.
@@ -2144,10 +2165,6 @@ class UsageStore: ObservableObject {
                 refreshGitOutcomesIfNeeded(force: false)
             }
             bumpSpecimenRevision()
-        }
-
-        if !next.isEnabled(.codex) && isPlanAuthDisclosureExpanded {
-            isPlanAuthDisclosureExpanded = false
         }
 
         if next.enabledSources != prev.enabledSources {

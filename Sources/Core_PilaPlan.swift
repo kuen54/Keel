@@ -409,6 +409,74 @@ struct PilaPlanGrid: Equatable, Sendable {
     }
 }
 
+/// The shared Escape stack owns chronology. Each transition adds at most one
+/// layer and removes only invalidated entries, leaving other sources in place.
+struct PlanExpansionState: Equatable, Sendable {
+    enum Layer: Hashable, Sendable {
+        case overflow(AgentSource), detail(AgentSource), login
+
+        var id: String {
+            switch self {
+            case .overflow(let source): "plan-overflow-\(source.rawValue)"
+            case .detail: "plan-detail"
+            case .login: "plan-login"
+            }
+        }
+    }
+
+    enum Event: Equatable, Sendable {
+        case toggleOverflow(AgentSource)
+        case select(AgentSource?)
+        case disclose(Bool)
+        case dismiss(Layer)
+        case close
+        case sourcesChanged
+        case availability(detail: AgentSource?, overflow: Set<AgentSource>)
+    }
+
+    private(set) var overflows = Set<AgentSource>()
+    private(set) var detail: AgentSource?
+    private(set) var login = false
+
+    func changes(from old: Self) -> (remove: Set<Layer>, push: Set<Layer>) {
+        let before = old.layers, after = layers
+        return (before.subtracting(after), after.subtracting(before))
+    }
+
+    private var layers: Set<Layer> {
+        var result = Set(overflows.map(Layer.overflow))
+        if let detail { result.insert(.detail(detail)) }
+        if login { result.insert(.login) }
+        return result
+    }
+
+    mutating func apply(_ event: Event, active: Set<AgentSource>, mode: TelemetryVisualMode, onPlan: Bool) {
+        guard onPlan, event != .close else {
+            self = Self()
+            return
+        }
+        switch event {
+        case .toggleOverflow(let source): overflows.formSymmetricDifference([source])
+        case .select(let source): detail = source
+        case .disclose(let expanded): login = expanded
+        case .dismiss(.overflow(let source)): overflows.remove(source)
+        case .dismiss(.detail(let source)):
+            if detail == source { PilaPlanDetail.dismiss(&detail) }
+        case .dismiss(.login): login = false
+        case .availability(let expanded, let overflow):
+            if expanded == nil { detail = nil }
+            overflows.formIntersection(overflow)
+        case .close, .sourcesChanged: break
+        }
+        overflows.formIntersection(mode == .pila ? active : [])
+        if let detail, mode != .pila || active.count < 2 || !active.contains(detail) {
+            self.detail = nil
+        }
+        let codexVisible = active.contains(.codex) && (mode != .pila || active.count == 1 || detail == .codex)
+        if !codexVisible { login = false }
+    }
+}
+
 enum PilaPlanAccordion {
     static func showsLoginInfo(hasIdentity: Bool, isStaticRender: Bool) -> Bool {
         hasIdentity && !isStaticRender
