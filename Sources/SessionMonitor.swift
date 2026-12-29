@@ -1100,26 +1100,37 @@ final class SessionMonitor {
             home: homeDir,
             envDelegationsDir: AGYLocator.resolvedDelegationsEnvDir(environment: ProcessInfo.processInfo.environment)
         )
-        guard let dirSt = AppFS.stat(dir), dirSt.isDir else {
+        guard let (dirFd, dirSt) = AppFS.openPinnedDirectory(at: dir) else {
             delegationDirCache = nil
             return []
         }
+        defer { Darwin.close(dirFd) }
 
         typealias Cache = DelegationDirectoryCache
-        func stamp(_ stat: AppFS.Stat) -> Cache.Stamp {
-            Cache.Stamp(inode: stat.inode, size: stat.size, mtime: stat.mtime)
+        func stamp(_ stat: AppFS.PinnedFileStamp) -> Cache.Stamp {
+            Cache.Stamp(device: stat.device, inode: stat.inode, size: stat.size, mtime: stat.mtime)
         }
         let directory = stamp(dirSt)
         let audit = delegationDirCache?.audit(dirPath: dir, directory: directory, now: now)
-        let listing = audit == .recheck ? nil : AppFS.listDirectoryInodes(at: dir)
+        let listing = audit == .recheck ? nil : AppFS.listDirectoryInodes(dirFd: dirFd)
         let targets = Cache.begin(&delegationDirCache, dirPath: dir, directory: directory, now: now, listing: listing)
         var observations: [String: Cache.File] = [:]
         for name in targets {
-            let path = (dir as NSString).appendingPathComponent(name)
-            let file = AppFS.stat(path).flatMap { $0.isDir ? nil : stamp($0) }
-            guard delegationDirCache?.needsObservation(name: name, stamp: file) == true else { continue }
-            let data = file?.readableSize == true ? try? Data(contentsOf: URL(fileURLWithPath: path)) : nil
-            observations[name] = .observed(name: name, dirPath: dir, stamp: file, data: data)
+            let preStamp = AppFS.statRegularFileNoFollow(inDirFd: dirFd, name: name).map(stamp)
+            guard delegationDirCache?.needsObservation(name: name, stamp: preStamp) == true else { continue }
+            guard preStamp != nil else {
+                observations[name] = .unreadableTransient
+                continue
+            }
+            // The entry may have been replaced since fstatat. Only cache the opened file's stamp.
+            switch AppFS.readBoundedRegularFile(inDirFd: dirFd, name: name, maxBytes: Int(Cache.maxManifestBytes)) {
+            case .ok(let data, let actual):
+                observations[name] = .observed(name: name, dirPath: dir, stamp: stamp(actual), data: data)
+            case .oversized(let actual):
+                observations[name] = .oversized(stamp(actual))
+            case .rejected, .missing, .transientError:
+                observations[name] = .unreadableTransient
+            }
         }
         delegationDirCache?.finish(observations, now: now)
         return delegationDirCache?.latestRecords ?? []

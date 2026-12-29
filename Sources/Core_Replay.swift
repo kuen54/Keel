@@ -112,6 +112,7 @@ public struct ReplayBeamEvent: Equatable, Identifiable, Sendable {
     public let delegationJobId: String?
     public let delegationRound: Int?
     public let hasVerifiableRoundDispatch: Bool
+    public let delegationLineage: DelegationLineage?
 
     /// Native spawns carry dispatch evidence. Only job-qualified messages are returns.
     public var isDelegationConnector: Bool {
@@ -149,13 +150,15 @@ public struct ReplayBeamEvent: Equatable, Identifiable, Sendable {
         delegationChildSource: AgentSource? = nil,
         delegationJobId: String? = nil,
         delegationRound: Int? = nil,
-        hasVerifiableRoundDispatch: Bool = true
+        hasVerifiableRoundDispatch: Bool = true,
+        delegationLineage: DelegationLineage? = nil
     ) {
         (self.id, self.timestampSec, self.fromTrackId, self.toTrackId, self.kind, self.summary) = (id, timestampSec, fromTrackId, toTrackId, kind, summary)
         self.delegationChildSource = delegationChildSource
         self.delegationJobId = delegationJobId.flatMap(CoreKit.nonEmpty)
         self.delegationRound = delegationRound.flatMap { $0 > 0 ? $0 : nil }
         self.hasVerifiableRoundDispatch = hasVerifiableRoundDispatch
+        self.delegationLineage = delegationLineage
     }
 }
 
@@ -277,19 +280,22 @@ public struct ReplayTrack: Equatable, Identifiable, Sendable {
     public let anatomy: ReplayPhaseAnatomy?
     public let source: AgentSource
     public let isSyntheticManifestOnly: Bool
+    public let delegationLineage: DelegationLineage?
     public var hasMeasuredTelemetry: Bool { !isSyntheticManifestOnly }
     public init(
         id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
         modelClass: ModelClass, segments: [ReplaySegment], totalTokens: Int, outputTokens: Int,
         estimatedCostUSD: Double, retryCount: Int, retryWasteUSD: Double, anatomy: ReplayPhaseAnatomy? = nil,
         source: AgentSource = .antigravity,
-        isSyntheticManifestOnly: Bool = false
+        isSyntheticManifestOnly: Bool = false,
+        delegationLineage: DelegationLineage? = nil
     ) {
         (self.id, self.name, self.roleLabel, self.kind, self.parentTrackId, self.depth, self.modelClass) = (id, name, roleLabel, kind, parentTrackId, depth, modelClass)
         (self.segments, self.totalTokens, self.outputTokens, self.estimatedCostUSD, self.retryCount, self.retryWasteUSD, self.anatomy) =
             (segments, totalTokens, outputTokens, estimatedCostUSD, retryCount, retryWasteUSD, anatomy)
         self.source = source
         self.isSyntheticManifestOnly = isSyntheticManifestOnly
+        self.delegationLineage = delegationLineage
     }
     public var totalStepCount: Int { segments.reduce(0) { $0 + max(0, $1.stepCount) } }
     public var shouldSuggestEpisodeFolding: Bool { segments.count >= 10 || totalStepCount >= 28 }
@@ -649,7 +655,7 @@ public struct ReplayDelegatedTrackInput: Equatable, Sendable {
     public let parentTrackId: String?
     public let childRawSteps: [ReplayRawStep]
     public let descendants: [ReplayChildInput]
-    /// Explicit verifiable dispatch timestamp for `manifest.round` (required for precise seek on `round > 1`).
+    /// Explicit dispatch evidence takes precedence over the manifest's round timing.
     public let roundDispatchTimestamp: Double?
 
     public init(
@@ -672,7 +678,8 @@ public struct ReplayDelegatedTrackInput: Equatable, Sendable {
         self.parentTrackId = parentTrackId.flatMap(CoreKit.nonEmpty)
         self.childRawSteps = childRawSteps
         self.descendants = descendants
-        self.roundDispatchTimestamp = roundDispatchTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        // Keep invalid evidence distinct from absence. Zero is an invalid epoch that compares equal to itself.
+        self.roundDispatchTimestamp = roundDispatchTimestamp.map { $0.isNaN ? 0 : $0 }
     }
 }
 
@@ -2434,7 +2441,8 @@ public enum ReplayLogic {
                 parentTrackId: track.parentTrackId, depth: track.depth, modelClass: track.modelClass,
                 segments: track.segments, totalTokens: track.totalTokens, outputTokens: track.outputTokens,
                 estimatedCostUSD: track.estimatedCostUSD, retryCount: track.retryCount, retryWasteUSD: track.retryWasteUSD,
-                anatomy: sq.anatomy
+                anatomy: sq.anatomy, source: track.source, isSyntheticManifestOnly: track.isSyntheticManifestOnly,
+                delegationLineage: track.delegationLineage
             )
         }
 
@@ -2530,7 +2538,8 @@ public enum ReplayLogic {
             parentTrackId: track.parentTrackId, depth: track.depth, modelClass: track.modelClass,
             segments: enrichedSegments, totalTokens: track.totalTokens, outputTokens: track.outputTokens,
             estimatedCostUSD: track.estimatedCostUSD, retryCount: track.retryCount, retryWasteUSD: track.retryWasteUSD,
-            anatomy: sq.anatomy
+            anatomy: sq.anatomy, source: track.source, isSyntheticManifestOnly: track.isSyntheticManifestOnly,
+            delegationLineage: track.delegationLineage
         )
     }
 
@@ -2809,6 +2818,39 @@ public enum ReplayLogic {
         )
     }
 
+    private static func validEpoch(_ timestamp: Double?) -> Double? {
+        guard let timestamp, timestamp.isFinite, timestamp > 0 else { return nil }
+        return timestamp
+    }
+
+    private static func verifiableRoundDispatchEpoch(for input: ReplayDelegatedTrackInput) -> Double? {
+        let m = input.manifest
+        guard !m.hasMalformedTimingFields else { return nil }
+        let spawn = m.timings?.spawnedAt?.timeIntervalSince1970
+        let turn = m.timings?.turnStartedAt?.timeIntervalSince1970
+        // Both sources must fit the job window, in either order relative to each other.
+        for candidate in [turn, input.roundDispatchTimestamp] {
+            var previous = 0.0
+            for case let timestamp? in [m.startedAtEpoch, spawn, candidate, m.endedAtEpoch] {
+                guard validEpoch(timestamp) != nil, timestamp >= previous else { return nil }
+                previous = timestamp
+            }
+        }
+        let resumed = m.round > 1 && CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server"
+        let dispatch = input.roundDispatchTimestamp ?? (resumed ? turn : nil)
+        // Only R1 can anchor at the job start, before spawn, without separate dispatch evidence.
+        return dispatch ?? (m.round == 1 ? m.startedAtEpoch : nil)
+    }
+
+    private static func lineageNote(_ lineage: DelegationLineage?) -> String {
+        guard let lineage else { return "" }
+        let kind = lineage.kind == .fork ? "Fork" : "Handoff"
+        // Timestamp-prefixed job IDs are distinguished by their final random suffix.
+        let id = lineage.sourceJobId
+        let shortId = id.count <= 16 ? id : "…\(id.suffix(12))"
+        return " · \(kind) from \(shortId)"
+    }
+
     /// Pure cross-harness Black Box Replay merge:
     /// Merges delegated child timeline(s) (e.g. Codex rollout tracks) into a parent AGY `ReplayTimeline`,
     /// synthesizes `AGY → CDX` dispatch and `CDX → AGY` return beams, and recomputes combined totals.
@@ -2838,15 +2880,27 @@ public enum ReplayLogic {
                 byJob[key] = item
             }
         }
+        func sortEpoch(_ input: ReplayDelegatedTrackInput) -> Double {
+            verifiableRoundDispatchEpoch(for: input) ?? validEpoch(input.manifest.startedAtEpoch)
+                ?? input.childOriginTimestamp ?? .greatestFiniteMagnitude
+        }
         let sortedInputs = byJob.values.sorted { a, b in
-            let at = a.roundDispatchTimestamp ?? a.manifest.startedAtEpoch ?? a.childOriginTimestamp ?? .greatestFiniteMagnitude
-            let bt = b.roundDispatchTimestamp ?? b.manifest.startedAtEpoch ?? b.childOriginTimestamp ?? .greatestFiniteMagnitude
+            let at = sortEpoch(a), bt = sortEpoch(b)
             if at != bt { return at < bt }
             if a.manifest.round != b.manifest.round { return a.manifest.round < b.manifest.round }
             if a.manifest.jobId != b.manifest.jobId { return a.manifest.jobId < b.manifest.jobId }
             return a.manifest.childSource.rawValue < b.manifest.childSource.rawValue
         }
         guard !sortedInputs.isEmpty else { return parent }
+
+        func authorizedLineage(for manifest: DelegationManifestRecord) -> DelegationLineage? {
+            // byJob indexes exactly the authorized sortedInputs, including later dispatches.
+            guard let lineage = manifest.lineage, !lineage.sourceJobId.isEmpty,
+                  lineage.sourceJobId != manifest.jobId,
+                  byJob[DelegJobKey(childSource: manifest.childSource, jobId: lineage.sourceJobId)] != nil
+            else { return nil }
+            return lineage
+        }
 
         // Distinct grouping identities so a threadless manifest job (`jobId == x`) NEVER merges
         // with or inherits measured rollout telemetry from a real thread (`threadId == x`) (R2 P0-4).
@@ -2904,9 +2958,10 @@ public enum ReplayLogic {
         var rawByGroup: [DelegatedTrackGroupKey: [ReplayRawStep]] = [:]
         var windowsByGroup: [DelegatedTrackGroupKey: [DelegationManifestRecord]] = [:]
         var nestedSpecs: [NestedDescendantSpec] = []
-        var groupsWithDescendants = Set<DelegatedTrackGroupKey>()
+        var groupsWithRawEvidence = Set<DelegatedTrackGroupKey>()
 
         func appendSteps(_ steps: [ReplayRawStep], for gk: DelegatedTrackGroupKey, manifest: DelegationManifestRecord) {
+            if !steps.isEmpty { groupsWithRawEvidence.insert(gk) }
             windowsByGroup[gk, default: []].append(manifest)
             if let existing = rawByGroup[gk] {
                 if existing != steps {
@@ -2921,10 +2976,10 @@ public enum ReplayLogic {
         for input in sortedInputs {
             let gk = groupKey(input)
             appendSteps(input.childRawSteps, for: gk, manifest: input.manifest)
+            if !input.descendants.isEmpty { groupsWithRawEvidence.insert(gk) }
             // Only real verified threads can own/share nested descendant rollout sub-threads.
             if gk.isVerifiedThread, !input.descendants.isEmpty {
-                groupsWithDescendants.insert(gk)
-                let fallbackRaw = input.manifest.startedAtEpoch ?? input.childOriginTimestamp
+                let fallbackRaw = validEpoch(input.manifest.startedAtEpoch) ?? input.childOriginTimestamp
                 for child in input.descendants {
                     let cKey = descendantThreadKey(for: child)
                     let pKey = descendantParentThreadKey(for: child, fallbackOwner: gk)
@@ -2939,13 +2994,28 @@ public enum ReplayLogic {
                 }
             }
         }
-        for (gk, rounds) in windowsByGroup where rounds.count > 1 {
-            rawByGroup[gk] = rawByGroup[gk]?.filter { step in
-                rounds.contains { round in
-                    step.timestamp >= (round.startedAtEpoch ?? 0) &&
-                    step.timestamp <= (round.endedAtEpoch ?? .greatestFiniteMagnitude)
-                }
+        // Keep exact union boundaries for shared threads. Single jobs need both
+        // evidence of ownership and at least one usable time boundary.
+        struct Window {
+            let lower, upper: Double
+            func contains(_ timestamp: Double) -> Bool { timestamp >= lower && timestamp <= upper }
+        }
+        let windows = windowsByGroup.compactMapValues { rounds -> [Window]? in
+            if rounds.count > 1 {
+                return rounds.map { Window(lower: $0.startedAtEpoch ?? 0, upper: $0.endedAtEpoch ?? .greatestFiniteMagnitude) }
             }
+            guard let m = rounds.first, m.hasV2HarnessContract || m.state == .humanTakeover ||
+                    m.lineage?.kind == .fork || m.handedBackAt != nil else { return nil }
+            let start = validEpoch(m.startedAtEpoch), end = validEpoch(m.endedAtEpoch)
+            guard start != nil || end != nil else { return nil }
+            return [Window(lower: start.map { max(0, $0 - 2) } ?? 0, upper: end ?? .greatestFiniteMagnitude)]
+        }
+        func attributedOrigin(_ timestamp: Double?, for group: DelegatedTrackGroupKey) -> Double? {
+            guard let timestamp, let intervals = windows[group] else { return timestamp }
+            return intervals.contains { $0.contains(timestamp) } ? timestamp : nil
+        }
+        for (gk, intervals) in windows {
+            rawByGroup[gk] = rawByGroup[gk]?.filter { step in intervals.contains { $0.contains(step.timestamp) } }
         }
         var seenResponses = Set<CodexResponseKey>()
         for gk in rawByGroup.keys.sorted(by: { $0.preferredTrackId < $1.preferredTrackId }) {
@@ -2954,7 +3024,14 @@ public enum ReplayLogic {
                 return seenResponses.insert(response).inserted
             }
         }
-        let delegatedTimes = rawByGroup.values.flatMap { $0.map(\.timestamp) }
+        var delegatedTimes = rawByGroup.values.flatMap { $0.compactMap { validEpoch($0.timestamp) } }
+        for input in sortedInputs {
+            let m = input.manifest
+            // The service supplies the first *unclipped* step as childOriginTimestamp.
+            let origin = attributedOrigin(input.childOriginTimestamp, for: groupKey(input))
+            delegatedTimes += [origin, verifiableRoundDispatchEpoch(for: input), m.startedAtEpoch,
+                               m.lastEventAtEpoch, m.endedAtEpoch].compactMap(validEpoch)
+        }
         let effectiveParentTopology: SessionTopologyKind = (parent.topology == .solo) ? .subagentTree : parent.topology
         let baseParentTracks: [ReplayTrack] = {
             guard parent.tracks.isEmpty else { return parent.tracks }
@@ -2988,51 +3065,17 @@ public enum ReplayLogic {
         let fallbackRootId = baseParentTracks.first(where: { $0.kind == .root })?.id ?? baseParentTracks.first?.id ?? parent.id
 
         let validParentRaw = parentRawTimestamps.filter { $0.isFinite && $0 > 0 }
-        let earliestDelegatedTs: Double? = {
-            var minTs: Double? = nil
-            func consider(_ t: Double?) {
-                guard let v = t, v.isFinite, v > 0 else { return }
-                if let cur = minTs { if v < cur { minTs = v } } else { minTs = v }
-            }
-            for input in sortedInputs {
-                consider(input.childOriginTimestamp)
-                consider(input.manifest.startedAtEpoch)
-                consider(input.manifest.lastEventAtEpoch)
-                consider(input.manifest.endedAtEpoch)
-            }
-            for timestamp in delegatedTimes { consider(timestamp) }
-            return minTs
-        }()
-        let validOrigin: Double? = parentOriginTimestamp.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-            ?? validParentRaw.min()
-            ?? earliestDelegatedTs
+        let validOrigin = validEpoch(parentOriginTimestamp) ?? validParentRaw.min() ?? delegatedTimes.min()
 
         // Extend TimeWarp ONLY with delegated raw timestamps strictly > parentMaxRaw so:
         // 1. Every parent timestamp (<= parentMaxRaw) maps bit-identically to the parent timeline's own warp.
         // 2. Long (>30m) delegated runs extending past parentMaxRaw get proper gap compression and global monotonicity.
         let warp: TimeWarp? = {
-            if !validParentRaw.isEmpty {
-                let parentMaxRaw = validParentRaw.max() ?? 0.0
-                var combined = validParentRaw
-                combined.append(contentsOf: delegatedTimes.filter { $0.isFinite && $0 > parentMaxRaw })
-                for input in sortedInputs {
-                    for ts in [input.childOriginTimestamp, input.manifest.startedAtEpoch, input.manifest.lastEventAtEpoch, input.manifest.endedAtEpoch] {
-                        if let t = ts, t.isFinite, t > parentMaxRaw { combined.append(t) }
-                    }
-                }
-                return TimeWarp(rawTimestamps: combined)
+            if let parentMaxRaw = validParentRaw.max() {
+                return TimeWarp(rawTimestamps: validParentRaw + delegatedTimes.filter { $0 > parentMaxRaw })
             }
-            if let orig = validOrigin {
-                var combined = [orig]
-                combined.append(contentsOf: delegatedTimes.filter { $0.isFinite && $0 > 0 })
-                for input in sortedInputs {
-                    for ts in [input.childOriginTimestamp, input.manifest.startedAtEpoch, input.manifest.lastEventAtEpoch, input.manifest.endedAtEpoch] {
-                        if let t = ts, t.isFinite, t > 0 { combined.append(t) }
-                    }
-                }
-                return combined.count > 1 ? TimeWarp(rawTimestamps: combined) : nil
-            }
-            return nil
+            guard let validOrigin, !delegatedTimes.isEmpty else { return nil }
+            return TimeWarp(rawTimestamps: [validOrigin] + delegatedTimes)
         }()
         func mapEpochToSec(_ raw: Double) -> Double {
             guard raw.isFinite, raw > 0 else { return 0 }
@@ -3103,6 +3146,7 @@ public enum ReplayLogic {
 
             // Clean track label, e.g. `CDX · R1`, `CDX · R1–R2`, or `CDX · R1 ×2` when multiple jobs share a track
             let sharedJobs = jobs[gk] ?? [first]
+            let lineage = sharedJobs.lazy.compactMap { authorizedLineage(for: $0.manifest) }.first
             let sharedRounds = sharedJobs.map(\.manifest.round)
             let minRound = sharedRounds.min() ?? m.round
             let maxRound = sharedRounds.max() ?? m.round
@@ -3127,43 +3171,47 @@ public enum ReplayLogic {
             let roleLabel = m.title.map { "\(roleParts.joined(separator: " · ")) — \(shortLabel($0, maxLen: 48))" }
                 ?? roleParts.joined(separator: " · ")
 
-            let rawDispatch = m.startedAtEpoch ?? input.childOriginTimestamp ?? validOrigin
+            let origin = attributedOrigin(input.childOriginTimestamp, for: gk)
+            let rawDispatch = validEpoch(m.startedAtEpoch) ?? verifiableRoundDispatchEpoch(for: first) ?? origin ?? validOrigin
             let dispatchSec = rawDispatch.map(mapEpochToSec) ?? 0.0
-            let rawChildStart = input.childOriginTimestamp ?? m.startedAtEpoch ?? validOrigin
+            let rawChildStart = origin ?? rawDispatch
             let childOffsetSec = max(0.0, rawChildStart.map(mapEpochToSec) ?? dispatchSec)
 
             // Rebuild directly in parent time with the same catalog as standalone
             // replay. A thread can be empty after clipping to the union of job windows.
-            if let warp, !input.childRawSteps.isEmpty || groupsWithDescendants.contains(gk) || rawByGroup[gk]?.isEmpty == false {
+            if let warp, let steps = rawByGroup[gk], !steps.isEmpty {
                 let direct = buildTrack(id: trackId, name: trackName, roleLabel: roleLabel, kind: .subagent,
                     parentTrackId: resolvedParentId, depth: parentDepth + 1,
-                    steps: sortSteps(rawByGroup[gk] ?? []), warp: warp, source: childSource, pricing: pricing)
+                    steps: sortSteps(steps), warp: warp, source: childSource, pricing: pricing,
+                    delegationLineage: lineage)
                 mergedChildTracks.append(direct)
                 trackDepthById[trackId] = direct.depth
                 continue
             }
 
-            // Timeline-only inputs (older callers) have no raw steps to reprice.
-            let srcTracks: [ReplayTrack] = input.childTimeline.tracks
+            // Only legacy timeline-only inputs may reuse precomputed telemetry. If all raw
+            // evidence was clipped or deduplicated, fall through to the manifest span.
+            let timeline = groupsWithRawEvidence.contains(gk) ? nil : input.childTimeline
+            let srcTracks = timeline?.tracks ?? []
             let calibratedTokens: Int = {
                 let fromTracks = srcTracks.reduce(0) { acc, t in
                     acc.addingReportingOverflow(max(0, t.totalTokens)).overflow ? Int.max : (acc + max(0, t.totalTokens))
                 }
-                return fromTracks > 0 ? fromTracks : max(0, input.childTimeline.totalTokens)
+                return fromTracks > 0 ? fromTracks : max(0, timeline?.totalTokens ?? 0)
             }()
             let calibratedOutputTokens = srcTracks.reduce(0) { acc, t in
                 acc.addingReportingOverflow(max(0, t.outputTokens)).overflow ? Int.max : (acc + max(0, t.outputTokens))
             }
             let calibratedCost: Double = {
                 let fromTracks = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.estimatedCostUSD) }
-                return fromTracks > 0 ? fromTracks : CoreKit.nonNeg(input.childTimeline.totalCostUSD)
+                return fromTracks > 0 ? fromTracks : CoreKit.nonNeg(timeline?.totalCostUSD ?? 0)
             }()
             let calibratedRetryCount = srcTracks.reduce(0) { $0 + max(0, $1.retryCount) }
             let calibratedRetryWaste = srcTracks.reduce(0.0) { $0 + CoreKit.nonNeg($1.retryWasteUSD) }
             let calibratedModelClass = srcTracks.first?.modelClass
                 ?? m.model.map { ExternalModelBucket.classify($0, source: childSource).fallbackModelClass }
                 ?? .other
-            let calibratedAnatomy = aggregateAnatomy(from: srcTracks) ?? input.childTimeline.anatomy
+            let calibratedAnatomy = aggregateAnatomy(from: srcTracks) ?? timeline?.anatomy
 
             var shiftedSegments: [ReplaySegment]
             do {
@@ -3232,7 +3280,7 @@ public enum ReplayLogic {
             let childTrack = ReplayTrack(
                 id: trackId,
                 name: trackName,
-                roleLabel: roleLabel,
+                roleLabel: roleLabel + lineageNote(lineage),
                 kind: .subagent,
                 parentTrackId: resolvedParentId,
                 depth: parentDepth + 1,
@@ -3245,7 +3293,8 @@ public enum ReplayLogic {
                 retryWasteUSD: isSyntheticManifestOnly ? 0 : calibratedRetryWaste,
                 anatomy: isSyntheticManifestOnly ? nil : calibratedAnatomy,
                 source: childSource,
-                isSyntheticManifestOnly: isSyntheticManifestOnly
+                isSyntheticManifestOnly: isSyntheticManifestOnly,
+                delegationLineage: lineage
             )
             mergedChildTracks.append(childTrack)
             trackDepthById[trackId] = childTrack.depth
@@ -3255,14 +3304,24 @@ public enum ReplayLogic {
         // and emit spawn beams linking parent thread -> single canonical child track for ALL nested edges.
         var usedBeamIds = Set(parent.beams.map(\.id))
         if let warp, !nestedSpecs.isEmpty {
-            let orderedNested = nestedSpecs.sorted { a, b in
+            // Walk upward from surviving groups to keep intermediate parents, even
+            // if inputs arrive out of depth order. The set also bounds cyclic chains.
+            let byChild = Dictionary(grouping: nestedSpecs, by: \.childGroup)
+            var retained = Set(byChild.keys.filter { rawByGroup[$0]?.isEmpty == false })
+            var pending = Array(retained)
+            while let child = pending.popLast() {
+                for spec in byChild[child] ?? [] where retained.insert(spec.parentGroup).inserted {
+                    pending.append(spec.parentGroup)
+                }
+            }
+            // A direct manifest can retain a track in Pass 1, but cannot establish a nested edge.
+            let orderedNested = nestedSpecs.filter { retained.contains($0.childGroup) }.sorted { a, b in
                 if a.descriptor.depth != b.descriptor.depth { return a.descriptor.depth < b.descriptor.depth }
                 return a.childGroup.preferredTrackId < b.childGroup.preferredTrackId
             }
             var emittedNestedEdges = Set<String>()
             for spec in orderedNested {
-                guard let ownerTrackId = trackIdsByGroup[spec.ownerGroup] else { continue }
-                let parentTrackId = trackIdsByGroup[spec.parentGroup] ?? ownerTrackId
+                guard let parentTrackId = trackIdsByGroup[spec.parentGroup] else { continue }
                 let child = spec.descriptor
                 let targetTrackId: String
                 if let existingId = trackIdsByGroup[spec.childGroup] {
@@ -3270,7 +3329,7 @@ public enum ReplayLogic {
                 } else {
                     let preferredNestedId = spec.childGroup.preferredTrackId
                     guard usedTrackIds.insert(preferredNestedId).inserted else { continue }
-                    let parentDepth = trackDepthById[parentTrackId] ?? (trackDepthById[ownerTrackId] ?? 1)
+                    let parentDepth = trackDepthById[parentTrackId] ?? 1
                     let steps = sortSteps(rawByGroup[spec.childGroup] ?? [])
                     let nested = buildTrack(
                         id: preferredNestedId,
@@ -3293,7 +3352,8 @@ public enum ReplayLogic {
                 let edgeKey = "\(parentTrackId)\u{001F}\(targetTrackId)"
                 if emittedNestedEdges.insert(edgeKey).inserted {
                     let targetTrack = mergedChildTracks.first { $0.id == targetTrackId } ?? parentTrackById[targetTrackId]
-                    let fallbackSec = (spec.fallbackDispatchRaw ?? validOrigin).map(mapEpochToSec) ?? 0.0
+                    let fallback = attributedOrigin(spec.fallbackDispatchRaw, for: spec.ownerGroup)
+                    let fallbackSec = (fallback ?? validOrigin).map(mapEpochToSec) ?? 0.0
                     let spawnTs = targetTrack?.segments.first?.startSec ?? fallbackSec
                     let baseSpawnId = "spawn-\(targetTrackId)"
                     let beamId = usedBeamIds.insert(baseSpawnId).inserted
@@ -3319,20 +3379,11 @@ public enum ReplayLogic {
             let resolvedParentId = parentId(for: input)
             let gk = groupKey(input)
             guard let trackId = trackIdsByGroup[gk], trackId != resolvedParentId else { continue }
-            // Verifiable round dispatch timestamp (P0-11):
-            // - R1: explicit roundDispatchTimestamp or manifest.startedAtEpoch (> 0).
-            // - R2+: requires explicit roundDispatchTimestamp (v1 cumulative startedAt is R1's start, NOT R2's!).
-            let verifiableRawDispatch: Double? = {
-                if let explicit = input.roundDispatchTimestamp, explicit.isFinite, explicit > 0 {
-                    return explicit
-                }
-                if m.round == 1, let started = m.startedAtEpoch, started.isFinite, started > 0 {
-                    return started
-                }
-                return nil
-            }()
+            let lineage = authorizedLineage(for: m)
+            let verifiableRawDispatch = verifiableRoundDispatchEpoch(for: input)
             let hasVerifiableDispatch = verifiableRawDispatch != nil
-            let dispatchSec = (verifiableRawDispatch ?? m.startedAtEpoch ?? input.childOriginTimestamp ?? validOrigin).map(mapEpochToSec) ?? 0
+            let origin = attributedOrigin(input.childOriginTimestamp, for: gk)
+            let dispatchSec = (verifiableRawDispatch ?? validEpoch(m.startedAtEpoch) ?? origin ?? validOrigin).map(mapEpochToSec) ?? 0
             let rawEndSec = (m.endedAtEpoch ?? m.lastEventAtEpoch).map(mapEpochToSec)
             // 1. Synthesize handoff dispatch beam: AGY -> CDX/CC
             let baseDispatchId = "deleg-dispatch-\(m.jobId)"
@@ -3347,11 +3398,12 @@ public enum ReplayLogic {
                 fromTrackId: resolvedParentId,
                 toTrackId: trackId,
                 kind: .spawn,
-                summary: shortLabel("AGY → \(childSource.badgeCode) · R\(m.round)\(dispatchTitleSuffix)", maxLen: 96),
+                summary: shortLabel("AGY → \(childSource.badgeCode) · R\(m.round)\(lineageNote(lineage))\(dispatchTitleSuffix)", maxLen: 96),
                 delegationChildSource: childSource,
                 delegationJobId: m.jobId,
                 delegationRound: m.round,
-                hasVerifiableRoundDispatch: hasVerifiableDispatch
+                hasVerifiableRoundDispatch: hasVerifiableDispatch,
+                delegationLineage: lineage
             ))
 
             // 2. Synthesize return / completion beam: CDX/CC -> AGY (when completed/terminal)
@@ -3360,6 +3412,14 @@ public enum ReplayLogic {
                 let end = (jobs[gk]?.count ?? 0) > 1 ? (rawEndSec ?? lastSegEnd) : max(lastSegEnd, rawEndSec ?? 0)
                 let returnSec = max(dispatchSec + 0.5, end)
                 let stateLabel: String = {
+                    switch m.derivedProtectionState(supervisorAlive: nil) {
+                    case .quarantined:     return "Quarantined"
+                    case .stopUnconfirmed: return "Stop Unconfirmed"
+                    case .takeoverPending: return "Takeover Pending"
+                    case .handedBack:      return "Handed Back"
+                    case .humanHeld:       return "Takeover"
+                    case .normal, .malformed: break
+                    }
                     switch m.state {
                     case .done:            return "Done"
                     case .needParentInput: return "Input Needed"
@@ -3515,7 +3575,8 @@ public enum ReplayLogic {
     private static func buildTrack(
         id: String, name: String, roleLabel: String, kind: ReplayTrackKind, parentTrackId: String?, depth: Int,
         steps: [ReplayRawStep], warp: TimeWarp, sqliteData: ReplaySQLiteTrackData? = nil,
-        source: AgentSource = .antigravity, pricing: NativePricingCatalog = .fallback
+        source: AgentSource = .antigravity, pricing: NativePricingCatalog = .fallback,
+        delegationLineage: DelegationLineage? = nil
     ) -> ReplayTrack {
         let modelClass = dominantModelClass(for: steps, source: source)
         var ratesByModel: [String: ExternalTokenRates] = [:]
@@ -3714,11 +3775,12 @@ public enum ReplayLogic {
             )
         }()
 
+        // Lineage is display-only. Job IDs must never influence isVerifyIdentity.
         return ReplayTrack(
-            id: id, name: name, roleLabel: roleLabel, kind: kind, parentTrackId: parentTrackId, depth: depth,
+            id: id, name: name, roleLabel: roleLabel + lineageNote(delegationLineage), kind: kind, parentTrackId: parentTrackId, depth: depth,
             modelClass: modelClass, segments: segments, totalTokens: totalTok, outputTokens: outTok,
             estimatedCostUSD: totalCost, retryCount: retryCount, retryWasteUSD: retryWaste,
-            anatomy: trackAnatomy, source: source
+            anatomy: trackAnatomy, source: source, delegationLineage: delegationLineage
         )
     }
 

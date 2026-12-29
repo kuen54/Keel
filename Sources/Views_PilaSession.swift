@@ -652,6 +652,7 @@ private struct PilaRelayRow: View {
 }
 
 private struct PilaCopyLink: View {
+    @Environment(\.telemetryStaticRender) private var isStatic
     let input: PilaLiveRows
     let rowKey: LiveRowKey
     let action: LiveCopyAction
@@ -684,7 +685,7 @@ private struct PilaCopyLink: View {
         case .copied: loc("pilaLiveCopied")
         case .failed: loc("delegationActionCopyFailed")
         case .taskUpdated: loc("delegationActionUpdatedShort")
-        case nil: loc(labelKey)
+        case nil: loc(action.delegationLabelKey)
         }
         if action == .compact || outcome != nil {
             HStack(spacing: 4) {
@@ -693,20 +694,11 @@ private struct PilaCopyLink: View {
             }
             .frame(minWidth: 24, minHeight: 24)
             .modifier(PilaLiveTap(label: text, help: loc(helpKey), onHover: onHover, action: activate))
+        } else if isStatic {
+            PilaLink(title: text, action: activate)
         } else {
             PilaLink(title: text, action: activate).help(loc(helpKey))
                 .onHover { onHover?($0) }
-        }
-    }
-
-    private var labelKey: String {
-        switch action {
-        case .compact: "contextCompactHint"
-        case .watch: "delegationCopyWatch"
-        case .steer: "delegationCopySteer"
-        case .takeover: "delegationCopyTakeover"
-        case .resume: "delegationCopyResume"
-        case .handoffOnly: "delegationCopyHandoff"
         }
     }
 
@@ -716,7 +708,8 @@ private struct PilaCopyLink: View {
         case .takeover: "delegationRiskTakeover"
         case .resume: "delegationRiskResume"
         case .handoffOnly: "delegationRiskHandoffOnly"
-        case .watch, .steer: labelKey
+        case .watch: action.delegationLabelKey
+        case .steer: "delegationSteerTemplateHelp"
         }
     }
 }
@@ -731,13 +724,10 @@ private struct PilaContactDetails: View {
     @State private var previewAction: LiveCopyAction?
 
     private var command: String? {
-        if let previewAction, let value = SessionLogic.resolvedCopyCommand(for: item, action: previewAction) {
-            return value
+        if previewAction == nil, case .copy(let action) = item.rowAction(codexAvailable: input.snapshot.codexAvailable) {
+            return item.drawerCommand(preview: action)
         }
-        if case .copy(let action) = item.rowAction(codexAvailable: input.snapshot.codexAvailable) {
-            return SessionLogic.resolvedCopyCommand(for: item, action: action)
-        }
-        return item.actionCapability.copyableCommand ?? item.handoffOnlyCommand ?? item.watchCommand ?? item.steerCommand
+        return item.drawerCommand(preview: previewAction)
     }
 
     private var page: String {
@@ -765,11 +755,48 @@ private struct PilaContactDetails: View {
         return result
     }
 
+    private func note(_ key: String, lines: Int) -> some View {
+        Text(loc(key)).font(PilaType.quiet.font(language: loc.language))
+            .foregroundStyle(theme.pila.inkMuted)
+            .lineLimit(lines).minimumScaleFactor(0.9)
+            .frame(height: Double(lines) * 17, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var delegationDetails: some View {
+        let metadata = item.compactMetadata(localize: loc.callAsFunction)
+        if item.protectionBadgeKey != nil || !metadata.text.isEmpty || item.compactLineage != nil {
+            VStack(alignment: .leading, spacing: 0) {
+                if let badge = item.protectionBadgeKey, let key = item.protectionNoteKey {
+                    PilaRegister(style: .pillKey, rows: [
+                        .init(key: loc("delegationProtection"), value: PilaType.uppercase(loc(badge)))
+                    ])
+                    note(key, lines: 2)
+                }
+                if !metadata.text.isEmpty {
+                    HStack(spacing: 0) {
+                        PilaBadgeKey(text: loc("delegationContext")).frame(width: 104, alignment: .leading)
+                        PilaType.value.text(metadata.text, language: loc.language)
+                            .lineLimit(1).truncationMode(.tail)
+                            .modifier(DelegationMetadataHint(text: metadata.text, recommended: metadata.handoffRecommended))
+                    }
+                    .frame(height: 17)
+                }
+                if let lineage = item.compactLineage {
+                    PilaRegister(style: .pillKey, rows: [
+                        .init(key: loc("delegationLineage"), value: loc(lineage.prefixKey) + " " + lineage.shortJobId)
+                    ])
+                }
+                if let key = item.readOnlyTakeoverNoteKey { note(key, lines: 3) }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 PilaLiveDash()
-                PilaType.label.text(page).foregroundStyle(theme.pila.inkMuted)
+                PilaType.label.text(page).foregroundStyle(theme.pila.inkMuted).lineLimit(1)
+                    .modifier(DelegationMetadataHint(text: page, recommended: item.handoffHintWithoutStrip))
                 Spacer()
                 if item.isWorktree || item.managedWorktree { PilaBadgeKey(text: loc("delegationDetailWorktreeTag")) }
                 if item.backend == "app-server" { PilaBadgeKey(text: loc("delegationServerTag")) }
@@ -794,13 +821,14 @@ private struct PilaContactDetails: View {
                     }
                 }
             }
+            delegationDetails
             PilaFlowLayout {
                 if item.parentSessionKey != nil {
                     PilaLink(title: loc("pilaLiveParent"), arrow: "↗") { open(.parent) }
                 }
                 if input.snapshot.codexAvailable && item.codexThreadURL != nil {
-                    PilaLink(title: AgentSource.codex.displayName, arrow: "↗") { open(.codex) }
-                        .help(loc(item.state == .running ? "delegationCodexRisk" : "delegationCodexHelp"))
+                    let link = PilaLink(title: AgentSource.codex.displayName, arrow: "↗") { open(.codex) }
+                    if isStatic { link } else { link.help(loc(item.codexLinkTooltipKey())) }
                 }
                 if input.snapshot.replayableDelegations.contains(item.key) {
                     PilaReplayLink(input: input, row: rowKey, item: item)

@@ -35,6 +35,12 @@ struct LiveSessionSnapshot: Equatable {
         enabledSources: [.antigravity]
     )
 
+    func interactiveTarget(for key: SessionKey) -> SessionTarget? {
+        guard let target = targetsByKey[key],
+              SessionLogic.devTTY(target.tty) != nil || target.appPid != nil || target.terminal != .unknown else { return nil }
+        return target
+    }
+
     var sessions: [SessionInfo] { resolution.sessions }
     var topLevelSessions: [SessionInfo] { SessionLogic.topLevelSessions(resolution.sessions) }
     var anyDoneUnseen: Bool { !doneUnseenKeys.isEmpty }
@@ -103,7 +109,8 @@ final class SessionStore: ObservableObject {
     var replayMissions: [ReplayMissionSummary] { replayState.missions }
     var alertSnapshotsForNotch: [NotchWingSessionSnapshot] {
         NotchLiveWingMachine.alertSnapshots(from: liveSnapshot.resolution, labels: liveSnapshot.labels,
-                                            doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources)
+                                            doneUnseenKeys: liveSnapshot.doneUnseenKeys, enabledSources: enabledSources,
+                                            sourceAuthEpoch: liveSnapshot.sourceAuthEpoch)
     }
     var selectedReplayMissionId: String? { replayState.selectedMissionId }
     var activeReplay: ReplayTimeline? { replayState.activeReplay }
@@ -277,7 +284,7 @@ final class SessionStore: ObservableObject {
         assign(\.activeRelayEdges, status.activeRelayEdges)
         let projection = LiveProjection.build(
             resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
-            filter: .all, activeSources: activeSources
+            filter: .all, activeSources: activeSources, sourceAuthEpoch: snapshot.sourceAuthEpoch
         )
         assign(\.filteredLiveCount, projection.filteredLiveCount)
     }
@@ -514,7 +521,8 @@ final class SessionStore: ObservableObject {
         switch SessionLogic.verifyDelegationReplayTarget(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedOpenReplay(let target, _):
             invalidateReplayNavigation()
@@ -527,11 +535,6 @@ final class SessionStore: ObservableObject {
         case .verifiedCopy, .verifiedJumpParent, .verifiedFocusChild:
             return false
         }
-    }
-
-    @discardableResult
-    func openBlackBoxForDelegation(_ expected: DelegationItem) -> Bool {
-        openBlackBoxForDelegation(expected.actionFingerprint)
     }
 
     private func standaloneProbeKey(_ item: DelegationItem) -> SessionKey? {
@@ -591,7 +594,8 @@ final class SessionStore: ObservableObject {
         switch SessionLogic.verifyDelegationReplayTarget(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedOpenReplay(let target, let current):
             guard let standalone = target.standaloneChildMissionId,
@@ -621,7 +625,8 @@ final class SessionStore: ObservableObject {
                       case .verifiedOpenReplay(let liveTarget, _) = SessionLogic.verifyDelegationReplayTarget(
                         fingerprint: fingerprint,
                         currentResolution: self.liveSnapshot.resolution,
-                        enabledSources: self.enabledSources
+                        enabledSources: self.enabledSources,
+                        currentSourceAuthEpoch: ticket.authEpoch
                       ),
                       let liveStandalone = liveTarget.standaloneChildMissionId,
                       liveStandalone == standalone else {
@@ -640,11 +645,6 @@ final class SessionStore: ObservableObject {
         case .verifiedCopy, .verifiedJumpParent, .verifiedFocusChild:
             return false
         }
-    }
-
-    @discardableResult
-    func openStandaloneDelegationReplay(for expected: DelegationItem, onVerifiedOpen: (() -> Void)? = nil) -> Bool {
-        openStandaloneDelegationReplay(for: expected.actionFingerprint, onVerifiedOpen: onVerifiedOpen)
     }
 
     func selectReplayMission(_ id: String, force: Bool = false) {
@@ -738,9 +738,12 @@ final class SessionStore: ObservableObject {
         let box = replayGenBox
         while !Task.isCancelled, epoch == sourceAuthEpoch, enabledSources.contains(key.childSource),
               let item = liveSnapshot.resolution.itemByKey[key], let root = item.manifestDir {
-            let entries = await reader.preview(root: root, key: key) { box.matchesAuthEpoch(epoch) }
+            let entries = await reader.preview(root: root, key: key, backend: item.backend, runId: item.runId) {
+                box.matchesAuthEpoch(epoch)
+            }
             guard !Task.isCancelled, epoch == sourceAuthEpoch, enabledSources.contains(key.childSource),
-                  liveSnapshot.resolution.itemByKey[key]?.manifestDir == root else { return }
+                  let latestItem = liveSnapshot.resolution.itemByKey[key], latestItem.manifestDir == root else { return }
+            guard latestItem.backend == item.backend, latestItem.runId == item.runId else { continue }
             update(entries)
             do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
         }
@@ -752,7 +755,8 @@ final class SessionStore: ObservableObject {
             fingerprint: fingerprint,
             action: action,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedCopy(let cmd):
             return cmd
@@ -764,16 +768,13 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    func verifiedCopyCommand(for expected: DelegationItem, action: LiveCopyAction) -> String? {
-        verifiedCopyCommand(for: expected.actionFingerprint, action: action)
-    }
-
     /// Re-verifies full fingerprint and secondary-focuses parent AGY session (no markSeen, preserves panel open) (P0-04/P0-05).
     @discardableResult
     func jumpToVerifiedDelegationParent(for fingerprint: DelegationActionFingerprint) -> Bool {
         switch SessionLogic.verifyDelegationJumpParent(
             fingerprint: fingerprint,
-            currentResolution: liveSnapshot.resolution
+            currentResolution: liveSnapshot.resolution,
+            currentSourceAuthEpoch: sourceAuthEpoch
         ) {
         case .verifiedJumpParent(let parentKey):
             return focusSession(sessionKey: parentKey, intent: .secondaryFocus)
@@ -785,14 +786,8 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    @discardableResult
-    func jumpToVerifiedDelegationParent(for expected: DelegationItem) -> Bool {
-        jumpToVerifiedDelegationParent(for: expected.actionFingerprint)
-    }
-
     private func hasInteractiveTarget(for sessionKey: SessionKey) -> Bool {
-        guard let target = liveSnapshot.targetsByKey[sessionKey] else { return false }
-        return SessionLogic.devTTY(target.tty) != nil || target.appPid != nil || target.terminal != .unknown
+        liveSnapshot.interactiveTarget(for: sessionKey) != nil
     }
 
     /// True iff a live delegated child (or orphan) has a verified interactive terminal TTY or GUI app target.
@@ -803,43 +798,30 @@ final class SessionStore: ObservableObject {
         return hasInteractiveTarget(for: ck)
     }
 
-    /// True iff a top-level root session (including lockless `proc-` roots and authorized interactive orphans)
-    /// can be focused in an OS window or terminal (R2 P1-1).
-    func canFocusInteractiveSession(_ sessionKey: SessionKey) -> Bool {
-        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
-        return SessionLogic.canFocusInteractiveSession(
-            session: session,
-            resolution: liveSnapshot.resolution,
-            hasInteractiveTarget: hasInteractiveTarget(for: sessionKey),
-            enabledSources: enabledSources
-        )
-    }
-
-    /// Secondary-focuses an interactive delegated child only after full fingerprint re-verification (P0-04/P0-05).
+    /// Orphan roots retain primary jump semantics. Drawer actions use secondary focus.
     @discardableResult
-    func focusInteractiveChild(for fingerprint: DelegationActionFingerprint) -> Bool {
+    func focusInteractiveChild(
+        for fingerprint: DelegationActionFingerprint, intent: SessionFocusIntent = .secondaryFocus
+    ) -> Bool {
         switch SessionLogic.verifyDelegationFocusChild(
             fingerprint: fingerprint,
             currentResolution: liveSnapshot.resolution,
-            enabledSources: enabledSources
+            enabledSources: enabledSources,
+            currentSourceAuthEpoch: sourceAuthEpoch,
+            hasInteractiveTarget: fingerprint.childSessionKey.flatMap(liveSnapshot.interactiveTarget) != nil
         ) {
         case .verifiedFocusChild(let ck):
-            guard hasInteractiveTarget(for: ck) else {
+            guard let child = liveSnapshot.sessions.first(where: { $0.sessionKey == ck }) else {
                 setJumpHint("taskUpdated")
                 return false
             }
-            return focusSession(sessionKey: ck, intent: .secondaryFocus)
+            return performFocus(child, intent: intent)
         case .stale(let reason):
             setJumpHint(reason)
             return false
         case .verifiedCopy, .verifiedJumpParent, .verifiedOpenReplay:
             return false
         }
-    }
-
-    @discardableResult
-    func focusInteractiveChild(for expected: DelegationItem) -> Bool {
-        focusInteractiveChild(for: expected.actionFingerprint)
     }
 
     /// True iff `sessionKey` is on a known interactive surface that supports `/compact` command paste.
@@ -861,42 +843,44 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    func jump(sessionKey: SessionKey) {
-        _ = focusSession(sessionKey: sessionKey, intent: .primaryRootJump)
+    @discardableResult
+    func jump(sessionKey: SessionKey) -> Bool {
+        focusSession(sessionKey: sessionKey, intent: .primaryRootJump)
     }
 
     /// Transition-period legacy raw-ID jump: refuses to jump if multiple sources share `sessionId`!
-    func jump(legacySessionId sessionId: String) {
+    @discardableResult
+    func jump(legacySessionId sessionId: String) -> Bool {
         let matches = liveSnapshot.sessions.filter { $0.sessionId == sessionId }
-        guard matches.count == 1, let only = matches.first else { return }
-        _ = focusSession(only, intent: .primaryRootJump)
+        guard matches.count == 1, let only = matches.first else { return false }
+        return jump(sessionKey: only.sessionKey)
     }
 
-    func jump(_ session: SessionInfo) {
-        _ = focusSession(session, intent: .primaryRootJump)
+    @discardableResult
+    func jump(_ session: SessionInfo) -> Bool {
+        jump(sessionKey: session.sessionKey)
     }
 
     @discardableResult
     func focusSession(sessionKey: SessionKey, intent: SessionFocusIntent) -> Bool {
-        guard let match = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
+        guard SessionLogic.canFocusWithoutFingerprint(sessionKey, in: liveSnapshot.resolution) else {
+            setJumpHint("taskUpdated")
+            return false
+        }
+        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
             ?? sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
-        return focusSession(match, intent: intent)
+        guard !session.isDelegatedChild else {
+            setJumpHint("taskUpdated")
+            return false
+        }
+        return performFocus(session, intent: intent)
     }
 
-    @discardableResult
-    private func focusSession(_ session: SessionInfo, intent: SessionFocusIntent) -> Bool {
+    private func performFocus(_ effective: SessionInfo, intent: SessionFocusIntent) -> Bool {
         // R2 P1-1: Never allow an earlier secondary focus exemption to leak across a primary jump.
         if intent == .primaryRootJump {
             cancelInFlightSecondaryFocusIfNeeded()
         }
-
-        let effective: SessionInfo = {
-            guard session.isDelegatedChild, let pk = session.parentSessionKey,
-                  let parent = liveSnapshot.sessions.first(where: { $0.sessionKey == pk })
-                      ?? sessions.first(where: { $0.sessionKey == pk }) else { return session }
-            let isHeadless = !hasInteractiveTarget(for: session.sessionKey)
-            return isHeadless ? parent : session
-        }()
 
         // R2 P1-1: Judge interactive jumpability by source, object kind, delegation resolution & real target
         // (never rejecting ordinary lockless `proc-`/`codex-proc-`/`cc-proc-` roots merely by prefix).
@@ -1017,8 +1001,10 @@ final class SessionStore: ObservableObject {
 /// One cache per drawer. Only the serial queue accesses cached file metadata and entries.
 private final class DelegationTailReader: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.kuen54.Keel.delegation-tail", qos: .utility)
-    private struct Stamp: Equatable {
+    private struct Stamp: Equatable, Sendable {
         let key: DelegationKey
+        let runId: String?
+        let fileKind: DelegationTailFileKind
         let device: dev_t
         let inode: ino_t
         let seconds: time_t
@@ -1027,49 +1013,76 @@ private final class DelegationTailReader: @unchecked Sendable {
     }
     private var cache: (Stamp, [DelegationStreamPreviewEntry])?
 
-    func preview(root: String, key: DelegationKey, authorized: @escaping @Sendable () -> Bool) async -> [DelegationStreamPreviewEntry] {
+    func preview(
+        root: String, key: DelegationKey, backend: String?, runId: String? = nil,
+        authorized: @escaping @Sendable () -> Bool
+    ) async -> [DelegationStreamPreviewEntry] {
         await withCheckedContinuation { continuation in
             queue.async {
-                let result = authorized() ? self.readTail(root: root, key: key, authorized: authorized) : []
+                let result = self.readTail(root: root, key: key, backend: backend, runId: runId, authorized: authorized)
                 continuation.resume(returning: result)
             }
         }
     }
 
-    private func readTail(root: String, key: DelegationKey, authorized: () -> Bool) -> [DelegationStreamPreviewEntry] {
-        guard SessionLogic.isSafeAgy2CodexJobId(key.jobId) else { return [] }
-        // Root comes only from the scanner's AGYLocator. Pin each directory descriptor
-        // so replacing a directory with a symlink between checks cannot redirect the read.
-        // Darwin rejects O_NOFOLLOW_ANY combined with O_NOFOLLOW (EINVAL).
-        let readFlags = O_RDONLY | O_NONBLOCK | O_CLOEXEC
-        let flags = readFlags | O_NOFOLLOW
-        let base = Darwin.open(root, readFlags | O_DIRECTORY | O_NOFOLLOW_ANY)
-        guard base >= 0 else { return [] }
+    private func readTail(
+        root: String, key: DelegationKey, backend: String?, runId: String?, authorized: () -> Bool
+    ) -> [DelegationStreamPreviewEntry] {
+        func unavailable() -> [DelegationStreamPreviewEntry] {
+            cache = nil
+            return []
+        }
+        // Root comes only from the scanner's AGYLocator. Pin every directory before opening children.
+        guard authorized(), key.round >= 1, SessionLogic.isSafeAgy2CodexJobId(key.jobId),
+              let (base, _) = AppFS.openPinnedDirectory(at: root, noFollowAny: true) else { return unavailable() }
         defer { Darwin.close(base) }
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
         let jobs = Darwin.openat(base, "jobs", flags | O_DIRECTORY)
-        guard jobs >= 0 else { return [] }
+        guard jobs >= 0 else { return unavailable() }
         defer { Darwin.close(jobs) }
         let job = Darwin.openat(jobs, key.jobId, flags | O_DIRECTORY)
-        guard job >= 0 else { return [] }
+        guard job >= 0 else { return unavailable() }
         defer { Darwin.close(job) }
-        var fd = Darwin.openat(job, "stream.jsonl", flags)
-        if fd < 0 && errno == ENOENT { fd = Darwin.openat(job, "events.jsonl", flags) }
-        guard fd >= 0 else { return [] }
-        defer { Darwin.close(fd) }
-        var info = stat()
-        guard Darwin.fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_size > 0, authorized() else { return [] }
-        let stamp = Stamp(key: key, device: info.st_dev, inode: info.st_ino, seconds: info.st_mtimespec.tv_sec,
-                          nanos: info.st_mtimespec.tv_nsec, size: info.st_size)
-        if let cache, cache.0 == stamp { return cache.1 }
-        let count = min(Int(info.st_size), 24 * 1024)
-        let offset = info.st_size - off_t(count)
-        guard Darwin.lseek(fd, offset, SEEK_SET) == offset else { return [] }
-        var bytes = Data(count: count)
-        let n = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, count) }
-        guard n == count, authorized() else { return [] }
-        let entries = SessionLogic.parseDelegationStreamTail(data: bytes, maxEntries: 5, round: key.round)
-        cache = (stamp, entries)
-        return entries
+        for candidate in DelegationTailPolicy.candidates(backend: backend, round: key.round) {
+            let fd = Darwin.openat(job, candidate.filename, flags)
+            guard fd >= 0 else {
+                if errno == ENOENT { continue }
+                return unavailable()
+            }
+            // Once a candidate exists, even an empty or unreadable file suppresses fallback.
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size > 0, authorized() else { return unavailable() }
+            let stamp = Stamp(key: key, runId: runId, fileKind: candidate.kind, device: info.st_dev,
+                              inode: info.st_ino, seconds: info.st_mtimespec.tv_sec,
+                              nanos: info.st_mtimespec.tv_nsec, size: info.st_size)
+            if let cache, cache.0 == stamp { return cache.1 }
+            let count = min(Int(info.st_size), 24 * 1024)
+            let offset = info.st_size - off_t(count)
+            guard Darwin.lseek(fd, offset, SEEK_SET) == offset else { return unavailable() }
+            var bytes = Data(count: count)
+            let complete = bytes.withUnsafeMutableBytes { buffer -> Bool in
+                guard let start = buffer.baseAddress else { return false }
+                var total = 0
+                while total < count {
+                    let n = Darwin.read(fd, start.advanced(by: total), count - total)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { return false }
+                    total += n
+                }
+                return true
+            }
+            guard complete, authorized() else { return unavailable() }
+            let entries = SessionLogic.parseDelegationStreamTail(
+                data: bytes, maxEntries: 5, round: key.round,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(
+                    fileKind: candidate.kind, round: key.round
+                )
+            )
+            cache = (stamp, entries)
+            return entries
+        }
+        return unavailable()
     }
 }

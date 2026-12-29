@@ -336,6 +336,29 @@ public struct BoundedAcousticDelegationFilter: Equatable, Sendable {
     }
 }
 
+public struct WaitingMenuEntry: Equatable, Sendable {
+    public let sessionKey: SessionKey
+    public let title: String
+    public let orphanFingerprint: DelegationActionFingerprint?
+
+    public static func entries(
+        from resolution: DelegationResolution, titlesByKey: [SessionKey: String],
+        labels: [String: String], sourceAuthEpoch: UInt64
+    ) -> [WaitingMenuEntry] {
+        SessionLogic.topLevelSessions(resolution.sessions).compactMap { session in
+            guard session.needsAttention else { return nil }
+            let key = session.sessionKey
+            return WaitingMenuEntry(
+                sessionKey: key,
+                title: titlesByKey[key] ?? labels[session.cwd] ?? SessionLogic.basename(session.cwd),
+                orphanFingerprint: resolution.orphanBySessionKey[key].map {
+                    DelegationActionFingerprint(item: $0, sourceAuthEpoch: sourceAuthEpoch)
+                }
+            )
+        }
+    }
+}
+
 public enum NotchWingAlertReason: String, Codable, Equatable, Hashable, Sendable {
     case parentConfirm
     case childError
@@ -371,6 +394,7 @@ public struct NotchWingAlertCandidate: Equatable, Hashable, Sendable {
     public let ownerSessionKey: SessionKey
     public let triggerSource: AgentSource
     public let delegationKey: DelegationKey?
+    public let orphanFingerprint: DelegationActionFingerprint?
     public let reason: NotchWingAlertReason
     public let needsConfirm: Bool
     public let toolTag: String?
@@ -379,6 +403,7 @@ public struct NotchWingAlertCandidate: Equatable, Hashable, Sendable {
         ownerSessionKey: SessionKey,
         triggerSource: AgentSource,
         delegationKey: DelegationKey? = nil,
+        orphanFingerprint: DelegationActionFingerprint? = nil,
         reason: NotchWingAlertReason,
         needsConfirm: Bool,
         toolTag: String? = nil
@@ -386,13 +411,15 @@ public struct NotchWingAlertCandidate: Equatable, Hashable, Sendable {
         self.ownerSessionKey = ownerSessionKey
         self.triggerSource = triggerSource
         self.delegationKey = delegationKey
+        self.orphanFingerprint = orphanFingerprint
         self.reason = reason
         self.needsConfirm = needsConfirm
         self.toolTag = toolTag.flatMap(CoreKit.nonEmpty)
     }
 
     public var alertKey: NotchDismissedAlertKey {
-        NotchDismissedAlertKey(ownerSessionKey: ownerSessionKey, reason: reason, delegationKey: delegationKey)
+        NotchDismissedAlertKey(ownerSessionKey: ownerSessionKey, reason: reason,
+                               delegationKey: delegationKey, orphanFingerprint: orphanFingerprint)
     }
 }
 
@@ -400,11 +427,16 @@ public struct NotchDismissedAlertKey: Equatable, Hashable, Sendable {
     public let ownerSessionKey: SessionKey
     public let reason: NotchWingAlertReason
     public let delegationKey: DelegationKey?
+    public let orphanFingerprint: DelegationActionFingerprint?
 
-    public init(ownerSessionKey: SessionKey, reason: NotchWingAlertReason, delegationKey: DelegationKey? = nil) {
+    public init(
+        ownerSessionKey: SessionKey, reason: NotchWingAlertReason, delegationKey: DelegationKey? = nil,
+        orphanFingerprint: DelegationActionFingerprint? = nil
+    ) {
         self.ownerSessionKey = ownerSessionKey
         self.reason = reason
         self.delegationKey = delegationKey
+        self.orphanFingerprint = orphanFingerprint
     }
 }
 
@@ -412,6 +444,7 @@ public struct NotchWingPresentation: Equatable, Hashable, Sendable {
     public let ownerSessionKey: SessionKey
     public let triggerSource: AgentSource
     public let delegationKey: DelegationKey?
+    public let orphanFingerprint: DelegationActionFingerprint?
     public let workspace: String
     public let surface: String?
     public let reason: NotchWingAlertReason
@@ -425,6 +458,7 @@ public struct NotchWingPresentation: Equatable, Hashable, Sendable {
         ownerSessionKey: SessionKey,
         triggerSource: AgentSource,
         delegationKey: DelegationKey? = nil,
+        orphanFingerprint: DelegationActionFingerprint? = nil,
         workspace: String,
         surface: String? = nil,
         reason: NotchWingAlertReason,
@@ -435,6 +469,7 @@ public struct NotchWingPresentation: Equatable, Hashable, Sendable {
         self.ownerSessionKey = ownerSessionKey
         self.triggerSource = triggerSource
         self.delegationKey = delegationKey
+        self.orphanFingerprint = orphanFingerprint
         self.workspace = workspace
         self.surface = surface
         self.reason = reason
@@ -446,6 +481,7 @@ public struct NotchWingPresentation: Equatable, Hashable, Sendable {
 
 public enum NotchWingTapRoute: Equatable, Sendable {
     case jumpOwner(SessionKey)
+    case jumpOrphan(DelegationActionFingerprint)
     case revealDelegation(ownerSessionKey: SessionKey, delegationKey: DelegationKey)
 }
 
@@ -457,6 +493,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
     public let ownerSessionKey: SessionKey
     public let triggerSource: AgentSource
     public let delegationKey: DelegationKey?
+    public let orphanFingerprint: DelegationActionFingerprint?
     public let reason: NotchWingAlertReason
     public let toolTag: String?
     /// Complete ordered list of all active alert candidates for this top-level session (P0-08:
@@ -474,6 +511,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
         ownerSessionKey: SessionKey? = nil,
         triggerSource: AgentSource? = nil,
         delegationKey: DelegationKey? = nil,
+        orphanFingerprint: DelegationActionFingerprint? = nil,
         reason: NotchWingAlertReason? = nil,
         toolTag: String? = nil,
         alertCandidates: [NotchWingAlertCandidate]? = nil
@@ -490,6 +528,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
         let resolvedTrigger = triggerSource ?? resolvedOwner.source
         self.triggerSource = resolvedTrigger
         self.delegationKey = delegationKey
+        self.orphanFingerprint = orphanFingerprint
         let resolvedReason = reason ?? (isWaiting ? (needsConfirm ? .parentConfirm : .parentInput) : .done)
         self.reason = resolvedReason
         let resolvedToolTag = toolTag.flatMap(CoreKit.nonEmpty)
@@ -497,7 +536,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
         if let explicit = alertCandidates {
             self.alertCandidates = explicit
         } else if isWaiting {
-            if delegationKey == nil && !pendingInputIds.isEmpty {
+            if delegationKey == nil && orphanFingerprint == nil && !pendingInputIds.isEmpty {
                 self.alertCandidates = pendingInputIds.sorted().map { req in
                     NotchWingAlertCandidate(
                         ownerSessionKey: resolvedOwner,
@@ -513,6 +552,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
                     ownerSessionKey: resolvedOwner,
                     triggerSource: resolvedTrigger,
                     delegationKey: delegationKey,
+                    orphanFingerprint: orphanFingerprint,
                     reason: resolvedReason,
                     needsConfirm: needsConfirm,
                     toolTag: resolvedToolTag
@@ -534,7 +574,8 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
         orphanDelegation: DelegationItem? = nil,
         workspace: String,
         isDoneUnseen: Bool,
-        includeDirectErrors: Bool = false
+        includeDirectErrors: Bool = false,
+        sourceAuthEpoch: UInt64 = 0
     ) -> NotchWingSessionSnapshot {
         let orig = originalParent ?? OriginalParentState(from: session)
         let ownerKey = session.sessionKey
@@ -544,6 +585,9 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
             delegations.filter { $0.state.needsParentInput }.map { "\($0.key.childSource.rawValue)\u{001F}\($0.key.jobId)\u{001F}\($0.key.round)" }
         )
 
+        let orphanFingerprint = orphanDelegation.map {
+            DelegationActionFingerprint(item: $0, sourceAuthEpoch: sourceAuthEpoch)
+        }
         var candidates: [NotchWingAlertCandidate] = []
         let isOrphanRoot = orphanDelegation != nil || (delegations.isEmpty && session.isDelegatedChild && session.parentSessionKey == nil)
 
@@ -576,7 +620,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
             candidates.append(NotchWingAlertCandidate(
                 ownerSessionKey: ownerKey,
                 triggerSource: session.source,
-                delegationKey: nil,
+                orphanFingerprint: orphanFingerprint,
                 reason: .parentError,
                 needsConfirm: false,
                 toolTag: nil
@@ -598,7 +642,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
             candidates.append(NotchWingAlertCandidate(
                 ownerSessionKey: ownerKey,
                 triggerSource: session.source,
-                delegationKey: nil,
+                orphanFingerprint: orphanFingerprint,
                 reason: .parentStalled,
                 needsConfirm: false,
                 toolTag: "stalled"
@@ -618,7 +662,7 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
             candidates.append(NotchWingAlertCandidate(
                 ownerSessionKey: ownerKey,
                 triggerSource: session.source,
-                delegationKey: nil,
+                orphanFingerprint: orphanFingerprint,
                 reason: .parentInput,
                 needsConfirm: false,
                 toolTag: session.waitingToolName
@@ -636,37 +680,29 @@ public struct NotchWingSessionSnapshot: Equatable, Sendable {
             ))
         }
 
-        if let primary = candidates.first {
-            return NotchWingSessionSnapshot(
-                sessionId: session.sessionId,
-                workspace: ws,
-                surface: surf,
-                isWaiting: true,
-                needsConfirm: primary.needsConfirm,
-                isDoneUnseen: isDoneUnseen,
-                pendingInputIds: pendingIds,
-                ownerSessionKey: ownerKey,
-                triggerSource: primary.triggerSource,
-                delegationKey: primary.delegationKey,
-                reason: primary.reason,
-                toolTag: primary.toolTag,
-                alertCandidates: candidates
-            )
-        }
+        let primary = candidates.first
         return NotchWingSessionSnapshot(
             sessionId: session.sessionId,
             workspace: ws,
             surface: surf,
-            isWaiting: false,
-            needsConfirm: false,
+            isWaiting: primary != nil,
+            needsConfirm: primary?.needsConfirm ?? false,
             isDoneUnseen: isDoneUnseen,
             pendingInputIds: pendingIds,
             ownerSessionKey: ownerKey,
-            triggerSource: session.source,
-            delegationKey: nil,
-            reason: .done,
-            toolTag: nil,
-            alertCandidates: []
+            triggerSource: primary?.triggerSource ?? session.source,
+            delegationKey: primary?.delegationKey,
+            orphanFingerprint: orphanFingerprint,
+            reason: primary?.reason ?? .done,
+            toolTag: primary?.toolTag,
+            alertCandidates: candidates
+        )
+    }
+
+    fileprivate var donePresentation: NotchWingPresentation {
+        NotchWingPresentation(
+            ownerSessionKey: ownerSessionKey, triggerSource: triggerSource, orphanFingerprint: orphanFingerprint,
+            workspace: workspace, surface: surface, reason: .done, needsConfirm: false, isDone: true
         )
     }
 }
@@ -757,6 +793,7 @@ public enum NotchLiveWingMachine {
     public static let doneHoldDuration: TimeInterval = 5.0
 
     public static func tapRoute(for presentation: NotchWingPresentation) -> NotchWingTapRoute {
+        if let fingerprint = presentation.orphanFingerprint { return .jumpOrphan(fingerprint) }
         if !presentation.isDone, let dk = presentation.delegationKey {
             return .revealDelegation(ownerSessionKey: presentation.ownerSessionKey, delegationKey: dk)
         }
@@ -777,7 +814,8 @@ public enum NotchLiveWingMachine {
         let alertKey = NotchDismissedAlertKey(
             ownerSessionKey: presentation.ownerSessionKey,
             reason: presentation.reason,
-            delegationKey: presentation.delegationKey
+            delegationKey: presentation.delegationKey,
+            orphanFingerprint: presentation.orphanFingerprint
         )
         state.dismissedAlertKeys.insert(alertKey)
         if let dk = presentation.delegationKey {
@@ -829,17 +867,7 @@ public enum NotchLiveWingMachine {
                     snap.isDoneUnseen && (activeKey.map { $0 == snap.ownerSessionKey } ?? (snap.sessionId == activeId))
                 }) {
                     state.activeWing = .done(sessionId: u.sessionId, workspace: u.workspace, surface: u.surface)
-                    state.activePresentation = NotchWingPresentation(
-                        ownerSessionKey: u.ownerSessionKey,
-                        triggerSource: u.triggerSource,
-                        delegationKey: nil,
-                        workspace: u.workspace,
-                        surface: u.surface,
-                        reason: .done,
-                        needsConfirm: false,
-                        toolTag: nil,
-                        isDone: true
-                    )
+                    state.activePresentation = u.donePresentation
                     return []
                 }
                 (state.activeWing, state.activePresentation, state.doneBannerExpiresAt, clearedDone) = (nil, nil, nil, true)
@@ -849,17 +877,7 @@ public enum NotchLiveWingMachine {
                 state.announcedDoneKeys.insert(fresh.ownerSessionKey)
                 syncLegacyMirrors(&state)
                 state.activeWing = .done(sessionId: fresh.sessionId, workspace: fresh.workspace, surface: fresh.surface)
-                state.activePresentation = NotchWingPresentation(
-                    ownerSessionKey: fresh.ownerSessionKey,
-                    triggerSource: fresh.triggerSource,
-                    delegationKey: nil,
-                    workspace: fresh.workspace,
-                    surface: fresh.surface,
-                    reason: .done,
-                    needsConfirm: false,
-                    toolTag: nil,
-                    isDone: true
-                )
+                state.activePresentation = fresh.donePresentation
                 state.doneBannerExpiresAt = now.addingTimeInterval(doneHoldDuration)
                 return [.scheduleDoneRetract(after: doneHoldDuration)]
             }
@@ -962,6 +980,7 @@ public enum NotchLiveWingMachine {
             ownerSessionKey: cand.ownerSessionKey,
             triggerSource: cand.triggerSource,
             delegationKey: cand.delegationKey,
+            orphanFingerprint: cand.orphanFingerprint,
             workspace: snap.workspace,
             surface: snap.surface,
             reason: cand.reason,
@@ -1127,7 +1146,8 @@ public enum CollapsedScopeBadge: Equatable, Hashable, Sendable {
 public extension NotchLiveWingMachine {
     /// Alerts follow authorization, independently of the current display selection.
     static func alertSnapshots(from resolution: DelegationResolution, labels: [String: String],
-                               doneUnseenKeys: Set<SessionKey>, enabledSources: Set<AgentSource>) -> [NotchWingSessionSnapshot] {
+                               doneUnseenKeys: Set<SessionKey>, enabledSources: Set<AgentSource>,
+                               sourceAuthEpoch: UInt64 = 0) -> [NotchWingSessionSnapshot] {
         SessionLogic.topLevelSessions(resolution.sessions).compactMap { session in
             let key = session.sessionKey
             let enabled = enabledSources.contains(key.source)
@@ -1138,7 +1158,8 @@ public extension NotchLiveWingMachine {
                          originalParent: enabled ? resolution.rootState(for: session) : OriginalParentState(status: .idle),
                          delegations: children, orphanDelegation: resolution.orphanBySessionKey[key],
                          workspace: labels[session.cwd] ?? SessionLogic.basename(session.cwd),
-                         isDoneUnseen: enabled && doneUnseenKeys.contains(key), includeDirectErrors: enabled)
+                         isDoneUnseen: enabled && doneUnseenKeys.contains(key), includeDirectErrors: enabled,
+                         sourceAuthEpoch: sourceAuthEpoch)
         }
     }
 }

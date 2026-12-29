@@ -126,25 +126,51 @@ struct ProcExecCacheEntry: Equatable, Sendable {
     }
 }
 
+enum PinnedDirectoryPath: Equatable, Sendable {
+    /// A trailing slash would make the final symlink an intermediate component for O_NOFOLLOW.
+    static func normalized(_ path: String) -> String {
+        var result = path
+        while result != "/" && result.hasSuffix("/") { result.removeLast() }
+        return result
+    }
+
+    // Some Darwin versions report ENOTDIR before checking O_NOFOLLOW.
+    static func openError(_ error: Int32, isSymlink: Bool) -> Int32 {
+        error == POSIXErrorCode.ENOTDIR.rawValue && isSymlink ? POSIXErrorCode.ELOOP.rawValue : error
+    }
+}
+
 /// A listing determines membership. Only verified file observations contribute
 /// records. Both indexes below are derived from the table and updated together.
 struct DelegationDirectoryCache: Equatable, Sendable {
+    static let maxManifestBytes: Int64 = 512 * 1024
+
     struct Stamp: Equatable, Sendable {
+        let device: UInt64
         let inode: UInt64
         let size: Int64
         let mtime: Double
 
-        var readableSize: Bool { size > 0 && size <= 256 * 1024 }
+        init(device: UInt64 = 0, inode: UInt64, size: Int64, mtime: Double) {
+            self.device = device
+            self.inode = inode
+            self.size = size
+            self.mtime = mtime
+        }
+
+        var readableSize: Bool { size > 0 && size <= DelegationDirectoryCache.maxManifestBytes }
+        var isOversized: Bool { size > DelegationDirectoryCache.maxManifestBytes }
     }
 
     enum File: Equatable, Sendable {
         case verified(Stamp, DelegationManifestRecord)
+        case oversized(Stamp)
         case parseFailed(Stamp)
         case unreadableTransient
 
         var stamp: Stamp? {
             switch self {
-            case .verified(let stamp, _), .parseFailed(let stamp): return stamp
+            case .verified(let stamp, _), .oversized(let stamp), .parseFailed(let stamp): return stamp
             case .unreadableTransient: return nil
             }
         }
@@ -162,7 +188,9 @@ struct DelegationDirectoryCache: Equatable, Sendable {
         }
 
         static func observed(name: String, dirPath: String, stamp: Stamp?, data: Data?) -> File {
-            guard let stamp, stamp.readableSize, let data, data.count == stamp.size else {
+            guard let stamp else { return .unreadableTransient }
+            if stamp.isOversized { return .oversized(stamp) }
+            guard stamp.readableSize, let data, Int64(data.count) == stamp.size else {
                 return .unreadableTransient
             }
             guard let record = SessionLogic.parseDelegationManifestJSON(
@@ -180,8 +208,12 @@ struct DelegationDirectoryCache: Equatable, Sendable {
     private(set) var latestRecords: [DelegationManifestRecord] = []
     private(set) var recheckFilenames: Set<String> = []
 
+    private func matchesDirectory(_ path: String, _ stamp: Stamp) -> Bool {
+        dirPath == path && directory.device == stamp.device && directory.inode == stamp.inode
+    }
+
     func audit(dirPath: String, directory: Stamp, now: Double) -> Audit {
-        guard dirPath == self.dirPath, directory.inode == self.directory.inode,
+        guard matchesDirectory(dirPath, directory),
               (0..<60).contains(now - lastFullCheckAt) else { return .full }
         return directory == self.directory ? .recheck : .incremental
     }
@@ -197,7 +229,7 @@ struct DelegationDirectoryCache: Equatable, Sendable {
                 cache = nil
                 return []
             }
-            if cache?.dirPath != dirPath || cache?.directory.inode != directory.inode {
+            if cache?.matchesDirectory(dirPath, directory) != true {
                 cache = Self(dirPath: dirPath, directory: directory, lastFullCheckAt: now)
             }
             cache?.directory = directory
@@ -244,7 +276,9 @@ struct DelegationDirectoryCache: Equatable, Sendable {
     }
 
     func needsObservation(name: String, stamp: Stamp?) -> Bool {
-        guard let stamp, stamp.readableSize else { return files[name] != .unreadableTransient }
+        guard let stamp else { return files[name] != .unreadableTransient }
+        if stamp.isOversized { return files[name] != .oversized(stamp) }
+        guard stamp.readableSize else { return files[name] != .unreadableTransient }
         return files[name]?.stamp != stamp
     }
 
@@ -261,6 +295,32 @@ struct DelegationDirectoryCache: Equatable, Sendable {
 
     private mutating func rebuildLatest() {
         latestRecords = SessionLogic.latestDelegations(files.values.compactMap(\.record))
+    }
+}
+
+enum DelegationTailFileKind: Equatable, Hashable, Sendable {
+    case stream, roundEvents, cumulativeEvents
+}
+
+struct DelegationTailCandidate: Equatable, Hashable, Sendable {
+    let filename: String
+    let kind: DelegationTailFileKind
+}
+
+enum DelegationTailPolicy: Equatable, Sendable {
+    static func candidates(backend: String?, round: Int) -> [DelegationTailCandidate] {
+        guard round >= 1 else { return [] }
+        var result: [DelegationTailCandidate] = []
+        if backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "app-server" {
+            result.append(.init(filename: "stream.jsonl", kind: .stream))
+        }
+        result.append(.init(filename: "round-\(round)-events.jsonl", kind: .roundEvents))
+        result.append(.init(filename: "events.jsonl", kind: .cumulativeEvents))
+        return result
+    }
+
+    static func requiresExplicitRoundMatch(fileKind: DelegationTailFileKind, round: Int) -> Bool {
+        round > 1 && fileKind != .roundEvents
     }
 }
 

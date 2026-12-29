@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import KeelCore
@@ -96,9 +97,8 @@ struct MonitorStateTests {
     func transientManifestEvidence() {
         let stamp = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
         let empty = Cache.Stamp(inode: 20, size: 0, mtime: 50)
-        let oversized = Cache.Stamp(inode: 20, size: 256 * 1024 + 1, mtime: 50)
         let failures: [(Cache.Stamp?, Data?)] = [
-            (nil, nil), (empty, Data()), (oversized, nil), (stamp, nil), (stamp, Data(running.dropLast()))
+            (nil, nil), (empty, Data()), (stamp, nil), (stamp, Data(running.dropLast())), (stamp, running + Data([32]))
         ]
         let good = Cache.File.observed(name: file, dirPath: "/jobs", stamp: stamp, data: running)
         #expect(good.record?.state == .running)
@@ -129,6 +129,191 @@ struct MonitorStateTests {
                 }
             }
         }
+    }
+
+    @Test("512 KiB is inclusive. Oversized observations evict commands, skip unchanged reads and recover")
+    func manifestLimitAndRecovery() throws {
+        let limit: Int64 = 512 * 1024
+        #expect(Cache.maxManifestBytes == limit)
+        let exact = Cache.Stamp(device: 1, inode: 20, size: limit, mtime: 50)
+        let over = Cache.Stamp(device: 1, inode: 20, size: limit + 1, mtime: 50)
+        #expect(exact.readableSize && !exact.isOversized)
+        #expect(over.isOversized && !over.readableSize)
+        let data = running + Data(repeating: 32, count: Int(limit) - running.count)
+        let good = Cache.File.observed(name: file, dirPath: "/jobs", stamp: exact, data: data)
+        let record = try #require(good.record)
+        #expect(good == .verified(exact, record))
+        #expect(record.jobId == "job" && record.state == .running)
+        let oversized = Cache.File.observed(name: file, dirPath: "/jobs", stamp: over, data: nil)
+        #expect(oversized == .oversized(over))
+        #expect(oversized != .parseFailed(over) && oversized != .unreadableTransient)
+        #expect(oversized.stamp == over && oversized.record == nil)
+        #expect(Cache.File.observed(name: file, dirPath: "/jobs", stamp: over, data: data + Data([32])) == oversized)
+
+        var cache: Cache?
+        _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: exact.inode])
+        #expect(cache?.needsObservation(name: file, stamp: over) == true)
+        cache?.finish([file: good], now: 100)
+        #expect(cache?.latestRecords == [record])
+        #expect(cache?.needsObservation(name: file, stamp: over) == true)
+        cache?.finish([file: oversized], now: 101)
+        #expect(cache?.latestRecords.isEmpty == true)
+        #expect(cache?.recheckFilenames == [file])
+        let next = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 102, listing: nil)
+        #expect(next == [file])
+        #expect(cache?.needsObservation(name: file, stamp: over) == false)
+        for replacement in [
+            Cache.Stamp(device: 2, inode: 20, size: limit + 1, mtime: 50),
+            Cache.Stamp(device: 1, inode: 21, size: limit + 1, mtime: 50),
+            Cache.Stamp(device: 1, inode: 20, size: limit + 2, mtime: 50),
+            Cache.Stamp(device: 1, inode: 20, size: limit + 1, mtime: 50.000000001)
+        ] {
+            #expect(cache?.needsObservation(name: file, stamp: replacement) == true)
+        }
+        #expect(cache?.needsObservation(name: file, stamp: exact) == true)
+        cache?.finish([file: good], now: 103)
+        #expect(cache?.latestRecords == [record])
+
+        let malformed = Cache.Stamp(device: 1, inode: 21, size: 1, mtime: 51)
+        let failed = Cache.File.observed(name: file, dirPath: "/jobs", stamp: malformed, data: Data([123]))
+        #expect(failed == .parseFailed(malformed))
+        cache?.finish([file: failed], now: 104)
+        #expect(cache?.latestRecords.isEmpty == true)
+        #expect(cache?.needsObservation(name: file, stamp: over) == true)
+        cache?.finish([file: oversized], now: 105)
+        let replaced = Cache.Stamp(device: 2, inode: 22, size: Int64(done.count), mtime: 52)
+        #expect(cache?.needsObservation(name: file, stamp: replaced) == true)
+        cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: replaced, data: done)], now: 106)
+        #expect(cache?.latestRecords.map(\.state) == [.done])
+        #expect(cache?.files[file]?.stamp == replaced)
+    }
+
+    @Test("Missing files, symlinks and FIFOs have no regular stamp. Empty files also invalidate previous observations")
+    func manifestRejectedReplacement() {
+        let valid = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
+        let good = Cache.File.observed(name: file, dirPath: "/jobs", stamp: valid, data: running)
+        let over = Cache.Stamp(inode: 21, size: Cache.maxManifestBytes + 1, mtime: 51)
+        let empty = Cache.Stamp(inode: 22, size: 0, mtime: 52)
+        for prior in [good, .oversized(over)] {
+            for rejected in [nil, empty] {
+                var cache: Cache?
+                _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: 20])
+                cache?.finish([file: prior], now: 100)
+                #expect(cache?.needsObservation(name: file, stamp: rejected) == true)
+                let failed = Cache.File.observed(name: file, dirPath: "/jobs", stamp: rejected, data: nil)
+                cache?.finish([file: failed], now: 101)
+                #expect(cache?.files[file] == .unreadableTransient)
+                #expect(cache?.latestRecords.isEmpty == true)
+                #expect(cache?.recheckFilenames == [file])
+                #expect(cache?.needsObservation(name: file, stamp: rejected) == false)
+                #expect(cache?.needsObservation(name: file, stamp: valid) == true)
+                cache?.finish([file: good], now: 102)
+                #expect(cache?.latestRecords.map(\.state) == [.running])
+            }
+        }
+    }
+
+    @Test("Device changes invalidate matching file inodes and reset the entire directory snapshot")
+    func manifestDeviceIdentity() {
+        let first = Cache.Stamp(inode: 20, size: Int64(running.count), mtime: 50)
+        let second = Cache.Stamp(device: 2, inode: first.inode, size: first.size, mtime: first.mtime)
+        for moved in [Cache.Stamp(device: 2, inode: directory.inode, size: directory.size, mtime: directory.mtime),
+                      Cache.Stamp(inode: 6, size: directory.size, mtime: directory.mtime)] {
+            var cache: Cache?
+            _ = Cache.begin(&cache, dirPath: "/jobs", directory: directory, now: 100, listing: [file: first.inode])
+            cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: first, data: running)], now: 100)
+            #expect(cache?.needsObservation(name: file, stamp: second) == true)
+            cache?.finish([file: .observed(name: file, dirPath: "/jobs", stamp: second, data: done)], now: 101)
+            #expect(cache?.latestRecords.map(\.state) == [.done])
+            #expect(cache?.audit(dirPath: "/jobs", directory: moved, now: 102) == .full)
+            let targets = Cache.begin(&cache, dirPath: "/jobs", directory: moved, now: 102, listing: [file: second.inode])
+            #expect(targets == [file])
+            #expect(cache?.latestRecords.isEmpty == true)
+            #expect(cache?.needsObservation(name: file, stamp: second) == true)
+        }
+    }
+
+    @Test("Darwin allows system parent symlinks for manifests but never a linked directory target")
+    func pinnedDirectorySymlinks() throws {
+        let root = "/tmp/keel-pin-\(UUID().uuidString)"
+        let directory = root + "/delegations"
+        let link = root + "/linked"
+        let files = FileManager.default
+        try files.createDirectory(atPath: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(atPath: root) }
+        try files.createDirectory(atPath: directory, withIntermediateDirectories: false)
+        try files.createSymbolicLink(atPath: link, withDestinationPath: directory)
+        let canonical = try #require(realpath(directory, nil))
+        defer { Darwin.free(canonical) }
+        let real = String(cString: canonical)
+        #expect(real.hasPrefix("/private/tmp/"))
+        #expect(PinnedDirectoryPath.normalized("///") == "/")
+        #expect(PinnedDirectoryPath.normalized(directory + "///") == directory)
+
+        func openError(_ path: String, noFollowAny: Bool = false) -> Int32 {
+            let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_DIRECTORY | (noFollowAny ? O_NOFOLLOW_ANY : O_NOFOLLOW)
+            let directory = PinnedDirectoryPath.normalized(path)
+            let fd = Darwin.open(directory, flags)
+            guard fd >= 0 else {
+                let error = errno
+                guard !noFollowAny, error == ENOTDIR else { return error }
+                var leaf = Darwin.stat()
+                let linked = Darwin.lstat(directory, &leaf) == 0 && leaf.st_mode & S_IFMT == S_IFLNK
+                return PinnedDirectoryPath.openError(error, isSymlink: linked)
+            }
+            Darwin.close(fd)
+            return 0
+        }
+        let file = root + "/regular"
+        try Data([1]).write(to: URL(fileURLWithPath: file))
+        #expect(openError(file) == ENOTDIR)
+        #expect(openError(directory) == 0)
+        #expect(openError(link) == ELOOP)
+        #expect(openError(link + "/") == ELOOP)
+        #expect(openError(directory, noFollowAny: true) == ELOOP)
+        #expect(openError(real, noFollowAny: true) == 0)
+    }
+
+    @Test("Only app-server probes stream first. Both cumulative logs need a round tag after R1")
+    func delegationTailCandidates() {
+        let stream = DelegationTailCandidate(filename: "stream.jsonl", kind: .stream)
+        let cumulative = DelegationTailCandidate(filename: "events.jsonl", kind: .cumulativeEvents)
+        for round in [1, 2, 12] {
+            let current = DelegationTailCandidate(filename: "round-\(round)-events.jsonl", kind: .roundEvents)
+            for backend in ["app-server", " \nAPP-Server\t"] {
+                #expect(DelegationTailPolicy.candidates(backend: backend, round: round) == [stream, current, cumulative])
+            }
+            for backend in ["exec", "legacy", nil, ""] {
+                #expect(DelegationTailPolicy.candidates(backend: backend, round: round) == [current, cumulative])
+            }
+            #expect(DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .cumulativeEvents, round: round) == (round > 1))
+            #expect(DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .stream, round: round) == (round > 1))
+            #expect(!DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: .roundEvents, round: round))
+        }
+        #expect(DelegationTailPolicy.candidates(backend: "app-server", round: 0).isEmpty)
+        #expect(DelegationTailPolicy.candidates(backend: nil, round: -1).isEmpty)
+    }
+
+    @Test("Cumulative logs keep only the requested integer round, even with malformed UTF-8 and truncated lines")
+    func delegationTailExplicitRound() {
+        let invalid = ["1", "3", "null", "false", "true", #""2""#, "2.5", "2.0", "2e0"]
+        let lines = [
+            #"fragment"}"#, #"{"type":"turn.failed"}"#,
+            #"{"round":2,"type":"turn.completed"}"#
+        ] + invalid.map { #"{"round":\#($0),"type":"turn.failed"}"# }
+        var bytes = Data((lines.joined(separator: "\n") + "\n").utf8)
+        bytes.append(contentsOf: [0xFF, 0xC3, 0x0A])
+        bytes.append(Data(#"{"round":2,"type":"turn"#.utf8))
+        for candidate in DelegationTailPolicy.candidates(backend: "app-server", round: 2) {
+            let entries = SessionLogic.parseDelegationStreamTail(
+                data: bytes, maxEntries: 20, round: 2,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: candidate.kind, round: 2)
+            )
+            let expected = candidate.filename == "round-2-events.jsonl" ? ["turn.failed", "turn.completed"] : ["turn.completed"]
+            #expect(entries.map(\.summary) == expected)
+        }
+        let bool = Data(#"{"round":true,"type":"turn.failed"}"#.utf8)
+        #expect(SessionLogic.parseDelegationStreamTail(data: bool, maxEntries: 5, round: 1).isEmpty)
     }
 
     @Test("Malformed JSON is stamped only after a complete read and same-size inode replacement is observed")

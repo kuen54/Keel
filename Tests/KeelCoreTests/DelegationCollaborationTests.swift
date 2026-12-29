@@ -2019,10 +2019,11 @@ extension DelegationCollaborationTests {
         let res1 = SessionLogic.reconcileDelegationsDetailed(sessions: [parent], manifests: [r1Manifest], alivePids: [1001, 4100], authorizedOrphanSources: [], now: now)
         let r1Item = try #require(res1.delegationsByParent[parent.sessionKey]?.first)
 
+        let rendered = DelegationActionFingerprint(item: r1Item, sourceAuthEpoch: 7)
         // While R1 is still current -> verified!
-        let okCopy = SessionLogic.verifyDelegationCopyAction(expected: r1Item, action: .takeover, currentResolution: res1, enabledSources: [.antigravity])
+        let okCopy = SessionLogic.verifyDelegationCopyAction(fingerprint: rendered, action: .takeover, currentResolution: res1, enabledSources: [.antigravity], currentSourceAuthEpoch: 7)
         #expect(okCopy == .verifiedCopy(command: "agy2codex takeover job-roll && codex resume --all --include-non-interactive tid-1"))
-        let okReplay = SessionLogic.verifyDelegationReplayTarget(expected: r1Item, currentResolution: res1, enabledSources: [.antigravity])
+        let okReplay = SessionLogic.verifyDelegationReplayTarget(fingerprint: rendered, currentResolution: res1, enabledSources: [.antigravity], currentSourceAuthEpoch: 7)
         if case .verifiedOpenReplay(let target, _) = okReplay {
             #expect(target.primaryMissionId == "agy-root-1")
             #expect(target.fallbackMissionId == "agy-parent-1")
@@ -2034,16 +2035,17 @@ extension DelegationCollaborationTests {
         // Now R2 arrives while R1 UI is still open -> R1 copy, jumpParent & replay MUST return .stale("taskUpdated")!
         let r2Manifest = Self.makeManifest(jobId: "job-roll", parentId: parent.sessionId, childThreadId: "tid-1", childPid: 4101, round: 2, state: .running, startedAtSec: now - 30, lastEventAtSec: now, harness: "agy2codex")
         let res2 = SessionLogic.reconcileDelegationsDetailed(sessions: [parent], manifests: [r2Manifest], alivePids: [1001, 4101], authorizedOrphanSources: [], now: now + 1)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: r1Item, action: .takeover, currentResolution: res2, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationJumpParent(expected: r1Item, currentResolution: res2) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationReplayTarget(expected: r1Item, currentResolution: res2, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: rendered, action: .takeover, currentResolution: res2, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationJumpParent(fingerprint: rendered, currentResolution: res2, currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationReplayTarget(fingerprint: rendered, currentResolution: res2, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
 
         // Orphan item becomes stale when its childSource is disabled
         let orphanM = Self.makeManifest(jobId: "job-orph", parentId: nil, rootId: nil, childSource: .codex, childThreadId: "tid-o", childPid: 4102, round: 1, state: .running, startedAtSec: now - 10, lastEventAtSec: now - 1, harness: "agy2codex")
         let resOrph = SessionLogic.reconcileDelegationsDetailed(sessions: [], manifests: [orphanM], alivePids: [4102], authorizedOrphanSources: [.codex], now: now)
         let orphItem = try #require(resOrph.orphanDelegations.first)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: orphItem, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity]) == .stale(reason: "taskUpdated"))
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: orphItem, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity, .codex]) == .verifiedCopy(command: "agy2codex takeover job-orph && codex resume --all --include-non-interactive tid-o"))
+        let orphan = DelegationActionFingerprint(item: orphItem, sourceAuthEpoch: 7)
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: orphan, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: orphan, action: .takeover, currentResolution: resOrph, enabledSources: [.antigravity, .codex], currentSourceAuthEpoch: 7) == .verifiedCopy(command: "agy2codex takeover job-orph && codex resume --all --include-non-interactive tid-o"))
     }
 
     @Test("Stage 2 P0: Source-qualified SessionKey preserves same-ID cross-source sessions, handles colon tokens, and rejects self-reference & cycles")
@@ -3149,8 +3151,8 @@ extension DelegationCollaborationTests {
         #expect(launchURL(invalid, 7, [.codex]) == nil)
         for action in [LiveCopyAction.watch, .steer] {
             let command = try #require(SessionLogic.resolvedCopyCommand(for: item, action: action))
-            #expect(SessionLogic.verifyDelegationCopyAction(expected: item, action: action, currentResolution: resolution,
-                                                             enabledSources: [.codex]) == .verifiedCopy(command: command))
+            #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: fingerprint, action: action, currentResolution: resolution,
+                                                             enabledSources: [.codex], currentSourceAuthEpoch: 7) == .verifiedCopy(command: command))
         }
         let changed = try #require(SessionLogic.parseDelegationManifest(data: Data(String(decoding: data, as: UTF8.self)
             .replacingOccurrences(of: "turn-1", with: "turn-2").utf8)))
@@ -3158,8 +3160,8 @@ extension DelegationCollaborationTests {
             sessions: [Self.makeSession(id: "parent")], manifests: [changed], alivePids: [1001,2002],
             authorizedOrphanSources: [], now: Self.baseEpoch)
         #expect(launchURL(next, 7, [.codex]) == nil)
-        #expect(SessionLogic.verifyDelegationCopyAction(expected: item, action: .steer, currentResolution: next,
-                                                       enabledSources: [.codex]) == .stale(reason: "taskUpdated"))
+        #expect(SessionLogic.verifyDelegationCopyAction(fingerprint: fingerprint, action: .steer, currentResolution: next,
+                                                       enabledSources: [.codex], currentSourceAuthEpoch: 7) == .stale(reason: "taskUpdated"))
     }
 
     @Test("M4 commands and deep links reject unsafe or synthetic identities")
@@ -3204,7 +3206,7 @@ extension DelegationCollaborationTests {
         }
     }
 
-    @Test("M4 tail filters noise, rounds, partial lines and secret payloads, preserving structured summaries")
+    @Test("Per-round R2 tail accepts untagged events and filters other rounds, noise and partial lines")
     func streamPreview() throws {
         let data = Data(#"""
         truncated"}}
@@ -3222,7 +3224,9 @@ extension DelegationCollaborationTests {
         {"type":"turn.completed"}
         {"type":"item.started"
         """#.utf8)
-        let all = SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 20, round: 2)
+        let all = SessionLogic.parseDelegationStreamTail(
+            data: data, maxEntries: 20, round: 2, requireExplicitRoundMatch: false
+        )
         #expect(all.map(\.kind) == [.command, .fileChange, .agent, .steer, .plan, .status])
         try #require(all.count == 6)
         #expect(all[0].timestamp != nil && all[0].summary.contains("swift test"))
@@ -3232,6 +3236,37 @@ extension DelegationCollaborationTests {
         #expect(SessionLogic.parseDelegationStreamTail(data: data).count == 5)
         #expect(SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 2).map(\.kind) == [.plan, .status])
         #expect(SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 0).isEmpty)
+    }
+
+    @Test("Cumulative R2 tail requires an explicit numeric round and breaks deltas at rejected lines")
+    func cumulativeStreamPreview() {
+        let old = Data(#"""
+        {"type":"item.completed","item":{"type":"agentMessage","text":"private R1"}}
+        {"type":"turn.failed","round":null}
+        {"type":"turn.failed","round":1}
+        {"type":"turn.failed","round":"2"}
+        {"type":"turn.failed","round":2.5}
+        {"type":"turn.failed","round":true}
+        """#.utf8)
+        func preview(_ data: Data, _ kind: DelegationTailFileKind) -> [String] {
+            SessionLogic.parseDelegationStreamTail(
+                data: data, maxEntries: 10, round: 2,
+                requireExplicitRoundMatch: DelegationTailPolicy.requiresExplicitRoundMatch(fileKind: kind, round: 2)
+            ).map(\.summary)
+        }
+        #expect(preview(old, .roundEvents) == ["private R1"])
+        let suffix = Data(#"""
+
+        {"type":"agent_message.delta","itemId":"a","round":2,"delta":"first"}
+        {"type":"agent_message.delta","itemId":"a","delta":"private R1"}
+        {"type":"agent_message.delta","itemId":"a","round":2,"delta":"second"}
+        """#.utf8)
+        let completed = Data("\n{\"type\":\"turn.completed\",\"round\":2}\n".utf8)
+        for kind in [DelegationTailFileKind.stream, .cumulativeEvents] {
+            #expect(preview(old, kind).isEmpty)
+            #expect(preview(old + suffix, kind) == ["first", "second"])
+            #expect(preview(old + completed + Data([0xE2, 0x82]), kind) == ["turn.completed"])
+        }
     }
 
     @Test("M4 delta-only fallback joins adjacent fragments per kind and item, with bounded summaries")
@@ -3248,5 +3283,636 @@ extension DelegationCollaborationTests {
         #expect(results.dropFirst().first?.summary == "next")
         #expect((results.last?.summary.count ?? 100) <= 88)
         #expect(!results.contains { $0.summary.contains("abc") })
+    }
+}
+
+extension DelegationCollaborationTests {
+    private static func parsedJob(_ overrides: [String: Any] = [:]) throws -> DelegationManifestRecord {
+        let defaults: [String: Any] = [
+            "schemaVersion": 1, "jobId": "job-v2", "parentConversationId": "parent",
+            "harness": " AGY2CODEX ", "state": "running", "supervisorPid": 2001,
+            "startedAt": iso(baseEpoch - 10), "lastEventAt": iso(baseEpoch - 1),
+            "backend": "app-server", "activeTurnId": "turn-1"
+        ]
+        let data = try JSONSerialization.data(withJSONObject: defaults.merging(overrides) { _, new in new })
+        return try #require(SessionLogic.parseDelegationManifestJSON(data))
+    }
+
+    private static func liveJobs(
+        _ manifests: [DelegationManifestRecord], children: [SessionInfo] = [], alive: Set<Int> = [2001]
+    ) -> DelegationResolution {
+        SessionLogic.reconcileDelegationsDetailed(
+            sessions: [makeSession(id: "parent")] + children, manifests: manifests, alivePids: alive,
+            authorizedOrphanSources: [.codex], now: baseEpoch
+        )
+    }
+
+    @Test("Only explicit v2 keys on agy2codex select the v2 contract, including null-valued keys")
+    func contractDetection() throws {
+        let keys = [
+            "resultSchemaVersion", "committedRounds", "checkoutRealpath", "takeoverPending", "takeover",
+            "quarantined", "abandoned", "handedBackAt", "handoffFromJobId", "forkedFromJobId",
+            "steerReceipts", "contextWindowFillPct", "handoffRecommended"
+        ]
+        for key in keys {
+            let job = try Self.parsedJob([key: NSNull()])
+            #expect(job.schemaVersion == 1 && job.hasV2HarnessContract, "\(key)")
+            #expect(!job.hasMalformedProtectionFields)
+            for harness in ["delegate-codex", "third-party", NSNull()] as [Any] {
+                let other = try Self.parsedJob(["harness": harness, key: true])
+                #expect(!other.hasV2HarnessContract)
+            }
+        }
+        let old = try Self.parsedJob(["repoRoot": "/repo"])
+        #expect(!old.hasV2HarnessContract && old.backend == "app-server")
+        #expect(old.checkoutIdentity == "/repo" && old.contextTelemetry == nil)
+        let newerSchema = try Self.parsedJob([
+            "schemaVersion": 2, "repoRoot": "/repo", "workDir": "/work", "runId": " run ",
+            "compactionCount": 2, "lastInputFillPct": 32, "remoteTurnConfirmedTerminal": false,
+            "stopPending": false, "other": ["committedRounds": 1]
+        ])
+        #expect(!newerSchema.hasV2HarnessContract && newerSchema.runId == "run")
+        #expect(newerSchema.checkoutIdentity == newerSchema.effectiveWorkDir)
+        let v2 = try Self.parsedJob(["checkoutRealpath": " /comparison ", "workDir": "/work", "resultSchemaVersion": 2])
+        #expect(v2.checkoutIdentity == "/comparison" && v2.effectiveWorkDir == "/work")
+        #expect(v2.resultSchemaVersion == 2 && v2.schemaVersion == 1)
+        for value in [true, "2", -1, 0, 2.2] as [Any] {
+            let job = try Self.parsedJob(["resultSchemaVersion": value, "checkoutRealpath": " ", "workDir": "/work"])
+            #expect(job.resultSchemaVersion == nil && job.hasV2HarnessContract && job.checkoutIdentity == "/work")
+        }
+    }
+
+    @Test("Malformed protection stays visible but cannot authorize mutations")
+    func strictProtectionFields() throws {
+        let flags = [
+            "stopPending", "childSpawnPending", "takeoverPending", "abandoned", "quarantined",
+            "physicalStopProven", "remoteTurnConfirmedTerminal", "remoteTurnSubmitUncertain"
+        ]
+        var invalid: [[String: Any]] = [
+            ["takeover": [String: Any]()], ["takeover": ["pid": 4242]],
+            ["runId": 42], ["runId": ""], ["runId": "   "],
+            ["stopPendingRunId": " "], ["stopPendingRunId": 2], ["takeover": []],
+            ["takeover": ["kind": "unknown"]], ["takeover": ["kind": false]],
+            ["takeover": ["epoch": " "]], ["takeover": ["epoch": 12]],
+            ["handedBackAt": "yesterday"], ["handedBackAt": 1], ["appServerUrl": true]
+        ]
+        for key in flags {
+            for bad in [0, 1, "false", "true"] as [Any] { invalid.append([key: bad]) }
+        }
+        for fields in invalid {
+            let job = try Self.parsedJob(fields)
+            #expect(job.hasMalformedProtectionFields && job.derivedProtectionState() == .malformed, "\(fields)")
+            #expect(!job.stopPending && !job.takeoverPending && !job.childSpawnPending && !job.remoteTurnSubmitUncertain)
+            #expect(job.physicalStopProven == nil && job.remoteTurnConfirmedTerminal == nil)
+            #expect(job.fullTakeoverCommand == nil)
+            let item = try #require(Self.liveJobs([job]).itemByKey.values.first)
+            #expect(item.protectionState == .malformed && item.actionCapability == .none)
+        }
+        let nullable = flags + ["runId", "stopPendingRunId", "takeover", "handedBackAt", "appServerUrl"]
+        let nulls = try Self.parsedJob(Dictionary(uniqueKeysWithValues: nullable.map { ($0, NSNull()) }))
+        #expect(!nulls.hasMalformedProtectionFields && nulls.derivedProtectionState() == .normal)
+        let emptyLease = try Self.parsedJob(["takeover": ["epoch": NSNull(), "kind": NSNull()]])
+        #expect(emptyLease.hasMalformedProtectionFields && emptyLease.derivedProtectionState() == .malformed)
+    }
+
+    @Test("Context telemetry preserves zero and discards malformed metrics independently")
+    func strictTelemetry() throws {
+        let zero = try Self.parsedJob(["contextWindowFillPct": 0.0, "lastInputFillPct": 0, "compactionCount": 0])
+        #expect(zero.contextTelemetry == DelegationContextTelemetry(
+            contextWindowFillPct: 0, lastInputFillPct: 0, compactionCount: 0
+        ))
+        for bad in [true, false, -1, "0", "NaN", "Infinity", NSNull()] as [Any] {
+            let job = try Self.parsedJob([
+                "contextWindowFillPct": bad, "lastInputFillPct": bad, "compactionCount": bad, "handoffRecommended": 1
+            ])
+            #expect(job.contextTelemetry == nil && !job.hasMalformedProtectionFields)
+        }
+        let partial = try Self.parsedJob([
+            "contextWindowFillPct": 104.5, "lastInputFillPct": false, "compactionCount": 2.5
+        ])
+        #expect(partial.contextTelemetry == DelegationContextTelemetry(contextWindowFillPct: 104.5))
+        let recommendation = try Self.parsedJob(["handoffRecommended": true])
+        #expect(recommendation.contextTelemetry == DelegationContextTelemetry(handoffRecommended: true))
+        #expect(!DelegationContextTelemetry(contextWindowFillPct: .nan, lastInputFillPct: .infinity).hasDisplayableMetrics)
+    }
+
+    @Test("Lineage prefers safe handoff, falls back to fork and discards unsafe identifiers")
+    func safeJobLineage() throws {
+        let both = try Self.parsedJob(["handoffFromJobId": " source ", "handoffFromRound": 3, "forkedFromJobId": "fork"])
+        #expect(both.lineage == DelegationLineage(kind: .handoff, sourceJobId: "source", sourceRound: 3))
+        let handoff = try Self.parsedJob(["handoffFromJobId": "prior", "handoffFromRound": 0])
+        #expect(handoff.lineage?.sourceRound == nil)
+        let fork = try Self.parsedJob([
+            "handoffFromJobId": "../escape", "forkedFromJobId": "source", "forkedFromThreadId": "tid-1",
+            "forkedFromTurnId": "turn-2"
+        ])
+        #expect(fork.lineage == DelegationLineage(
+            kind: .fork, sourceJobId: "source", sourceThreadId: "tid-1", sourceTurnId: "turn-2"
+        ))
+        for bad in [" ", "../x", "x/y", ".hidden"] {
+            let invalid = try Self.parsedJob(["handoffFromJobId": bad, "forkedFromJobId": bad])
+            #expect(invalid.lineage == nil)
+        }
+        for thread in ["codex-job-1", "tid;bad"] {
+            let scrubbed = try Self.parsedJob([
+                "forkedFromJobId": "source", "forkedFromThreadId": thread, "forkedFromTurnId": "--flag"
+            ])
+            #expect(scrubbed.lineage == DelegationLineage(kind: .fork, sourceJobId: "source"))
+        }
+    }
+
+    @Test("Only a verified manifest thread can select v2 exec takeover")
+    func takeoverContractMatrix() throws {
+        let manual = "agy2codex takeover job-v2"
+        let exec = manual + " --exec"
+        let native = "codex resume --all --include-non-interactive thread-123"
+        let child = Self.makeSession(pid: 2002, id: "thread-123", source: .codex)
+        let job = try Self.parsedJob(["resultSchemaVersion": 2, "childThreadId": "thread-123"])
+        #expect(job.fullTakeoverCommand == exec)
+        for children in [[], [child]] {
+            let resolution = Self.liveJobs([job], children: children)
+            let item = try #require(resolution.itemByKey.values.first)
+            #expect(item.hasV2HarnessContract && item.verifiedThreadId == "thread-123")
+            #expect(item.actionCapability == .copyTakeover(command: exec) && item.handoffOnlyCommand == manual)
+            #expect(resolution.sessions.count == 2 && resolution.sessions.allSatisfy { $0.takeoverCommandForCopy == exec })
+        }
+        for state in ["starting", "running", "blocked", "failed"] {
+            for evidence in [["childPid": 2002], ["takeoverCommand": native], [:]] as [[String: Any]] {
+                var fields = evidence
+                fields["state"] = state
+                fields["committedRounds"] = []
+                let candidate = try Self.parsedJob(fields)
+                let pidOnly = evidence["childPid"] != nil
+                let resolution = Self.liveJobs([candidate], children: pidOnly ? [child] : [], alive: [2001, 2002])
+                let item = try #require(resolution.itemByKey.values.first)
+                if pidOnly { #expect(item.childSessionKey == child.sessionKey) }
+                #expect(candidate.fullTakeoverCommand == manual)
+                #expect(item.verifiedThreadId == nil && item.handoffOnlyCommand == manual)
+                #expect(item.actionCapability == (state == "starting" ? .awaitingThread : .copyHandoffOnly(command: manual)))
+                #expect(resolution.sessions.allSatisfy { $0.takeoverCommandForCopy == manual })
+            }
+        }
+        let otherSource = try Self.parsedJob(["childSource": "claude", "childThreadId": "thread-123", "steerReceipts": []])
+        #expect(otherSource.fullTakeoverCommand == manual)
+        let v1 = try Self.parsedJob(["childThreadId": "thread-123"])
+        #expect(v1.fullTakeoverCommand == manual + " && " + native)
+        for harness in ["delegate-codex", "third-party", "sh", NSNull()] as [Any] {
+            let legacy = try Self.parsedJob(["harness": harness, "resultSchemaVersion": 2, "childThreadId": "thread-123"])
+            let prefix = harness as? String == "delegate-codex" ? "delegate-codex takeover job-v2 && " : ""
+            #expect(legacy.fullTakeoverCommand == prefix + native)
+        }
+        for (id, thread) in [("bad:job", "tid"), ("bad;job", "tid"), ("job", "codex-proc-1"), ("job", "tid;evil"), ("job", " ")] {
+            let rejected = SessionLogic.resolveDelegationActionCapability(
+                jobId: id, explicitThreadId: thread, matchedThreadId: "thread-123", manifestTakeoverCommand: native,
+                harness: "agy2codex", childSource: .codex, state: .running, hasLiveParent: true, hasV2HarnessContract: true
+            )
+            #expect(rejected.primary == .none && rejected.handoffOnlyCommand == nil)
+            if id == "job" { #expect(rejected.verifiedThreadId == nil) }
+        }
+        for state in ["unknown", "done", "cancelled", "human_takeover", "need_parent_input"] {
+            let inactive = try Self.parsedJob(["state": state, "resultSchemaVersion": 2, "childThreadId": "thread-123"])
+            #expect(inactive.fullTakeoverCommand == nil)
+        }
+    }
+
+    @Test("Handback cannot override malformed fields or quarantine from a later run")
+    func retainedHandbackProtection() throws {
+        let handback: [String: Any] = ["state": "cancelled", "handedBackAt": Self.iso(Self.baseEpoch - 30)]
+        for (key, value) in [("quarantined", "yes"), ("stopPending", "true"), ("takeover", "corrupt")] {
+            var fields = handback
+            fields[key] = value
+            let job = try Self.parsedJob(fields)
+            #expect(job.derivedProtectionState() == .malformed)
+        }
+        let resumed = try Self.parsedJob(handback.merging([
+            "round": 2, "runId": "r2", "abandoned": true, "physicalStopProven": false
+        ]) { _, new in new })
+        #expect(resumed.derivedProtectionState() == .quarantined)
+    }
+
+    @Test("A stop request is excluded only by two distinct, valid run identifiers")
+    func stopPendingRunIdentity() throws {
+        for id in [NSNull(), 42, "", "   "] as [Any] {
+            let job = try Self.parsedJob([
+                "resultSchemaVersion": 2, "stopPending": true, "stopPendingRunId": "r1", "runId": id
+            ])
+            #expect(job.runId == nil && job.hasMalformedProtectionFields == !(id is NSNull))
+            #expect(job.derivedProtectionState() == .stopUnconfirmed)
+        }
+    }
+
+    @Test("Protection never authorizes a legacy hint or PID match for standalone v2 replay")
+    func protectedReplayProvenance() throws {
+        let signals: [[String: Any]] = [
+            [:], ["quarantined": true], ["stopPending": true], ["takeoverPending": true],
+            ["takeover": ["kind": "manual"]], ["quarantined": "yes"]
+        ]
+        let child = Self.makeSession(pid: 2002, id: "pid-match", source: .codex)
+        for signal in signals {
+            for matched in [false, true] {
+                var fields = signal
+                fields["resultSchemaVersion"] = 2
+                fields["takeoverCommand"] = "codex resume other-thread"
+                if matched { fields["childPid"] = 2002 }
+                let job = try Self.parsedJob(fields)
+                let resolution = Self.liveJobs([job], children: matched ? [child] : [], alive: [2001, 2002])
+                let item = try #require(resolution.itemByKey.values.first)
+                #expect(item.verifiedThreadId == nil)
+                let result = SessionLogic.verifyDelegationReplayTarget(
+                    fingerprint: .init(item: item, sourceAuthEpoch: 7), currentResolution: resolution,
+                    enabledSources: [.antigravity, .codex], currentSourceAuthEpoch: 7
+                )
+                guard case .verifiedOpenReplay(let target, _) = result else {
+                    Issue.record("Parent replay must stay available")
+                    continue
+                }
+                #expect(target.standaloneChildMissionId == nil)
+            }
+        }
+    }
+
+    @Test("Protection reflects run identity, quarantine clearance, lease and handback lifecycle")
+    func protectionLifecycle() throws {
+        let timestamp = Self.iso(Self.baseEpoch)
+        let cases: [([String: Any], DelegationProtectionState)] = [
+            (["runId": "r1", "stopPending": true, "stopPendingRunId": " r1 "], .stopUnconfirmed),
+            (["runId": "r2", "stopPending": true, "stopPendingRunId": "r1"], .normal),
+            (["stopPending": true], .stopUnconfirmed),
+            (["takeoverPending": true, "stopPending": true], .takeoverPending),
+            (["quarantined": true, "takeoverPending": true], .quarantined),
+            (["abandoned": true, "quarantined": false, "physicalStopProven": false], .quarantined),
+            (["abandoned": true, "quarantined": false, "physicalStopProven": true], .normal),
+            (["takeover": ["kind": " MANUAL ", "epoch": " abc "]], .humanHeld(kind: .manual, epoch: "abc")),
+            (["state": "human_takeover", "takeover": ["kind": "exec", "epoch": "e"]], .humanHeld(kind: .exec, epoch: "e")),
+            (["state": "cancelled", "handedBackAt": timestamp], .handedBack),
+            (["state": "done", "handedBackAt": timestamp], .normal),
+            (["handedBackAt": timestamp], .normal),
+            (["state": "failed", "childSpawnPending": true], .stopUnconfirmed),
+            (["state": "blocked", "appServerUrl": "unix://job", "remoteTurnSubmitUncertain": true], .stopUnconfirmed)
+        ]
+        for (fields, protection) in cases {
+            let job = try Self.parsedJob(fields)
+            #expect(job.derivedProtectionState() == protection, "\(fields)")
+            if protection.blocksMutatingCommands { #expect(job.fullTakeoverCommand == nil) }
+        }
+    }
+
+    @Test("Restricted jobs preserve read-only actions without rebuilding denied commands on either session")
+    func protectionActionGates() throws {
+        let prior = DelegatedChildSummary(childCount: 1, primaryJobId: "old-job", primaryTakeoverCommand: "old-command")
+        let child = Self.makeSession(id: "thread-123", source: .codex, delegatedChildSummary: prior)
+        for signal in ["stopPending", "quarantined", "takeoverPending", "abandoned"] {
+            let job = try Self.parsedJob([signal: true, "childThreadId": "thread-123"])
+            for children in [[], [child]] {
+                let resolution = Self.liveJobs([job], children: children)
+                let item = try #require(resolution.itemByKey.values.first)
+                #expect(item.protectionState.blocksMutatingCommands && item.verifiedThreadId == "thread-123")
+                #expect(item.actionCapability == .none && item.handoffOnlyCommand == nil && item.steerCommand == nil)
+                #expect(resolution.sessions.first?.delegatedChildSummary?.primaryTakeoverCommand == nil)
+                #expect(resolution.sessions.last?.delegatedChildSummary == nil)
+                let data = try JSONEncoder().encode(resolution.sessions)
+                let rows = try JSONDecoder().decode([SessionInfo].self, from: data)
+                #expect(rows.count == 2 && rows.allSatisfy { $0.takeoverCommandForCopy == nil && $0.delegationTakeoverCommand == nil })
+                let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: 7)
+                let watch = SessionLogic.verifyDelegationCopyAction(
+                    fingerprint: fingerprint, action: .watch, currentResolution: resolution,
+                    enabledSources: [.codex], currentSourceAuthEpoch: 7
+                )
+                #expect(watch == .verifiedCopy(command: "agy2codex watch job-v2"))
+                let jump = SessionLogic.verifyDelegationJumpParent(fingerprint: fingerprint, currentResolution: resolution, currentSourceAuthEpoch: 7)
+                #expect(!jump.isStale)
+                let replay = SessionLogic.verifyDelegationReplayTarget(
+                    fingerprint: fingerprint, currentResolution: resolution, enabledSources: [.codex], currentSourceAuthEpoch: 7
+                )
+                guard case .verifiedOpenReplay(let target, _) = replay else {
+                    Issue.record("Protected replay unexpectedly unavailable")
+                    continue
+                }
+                #expect(target.standaloneChildMissionId == ReplayLogic.replaySessionKey(source: .codex, sessionId: child.sessionId))
+            }
+        }
+        let lease = try Self.parsedJob(["takeover": ["epoch": "lease-1"], "childThreadId": "thread-123"])
+        let held = try #require(Self.liveJobs([lease]).itemByKey.values.first)
+        #expect(held.takeoverEpoch == "lease-1" && held.protectionState == .humanHeld(kind: nil, epoch: "lease-1"))
+        let native = try Self.parsedJob(["harness": NSNull(), "stopPending": true, "childThreadId": "thread-123"])
+        let blocked = Self.liveJobs([native])
+        #expect(blocked.sessions.allSatisfy { $0.takeoverCommandForCopy == nil })
+        let input = try Self.parsedJob(["state": "need_parent_input", "stopPending": true])
+        let waiting = try #require(Self.liveJobs([input]).itemByKey.values.first)
+        #expect(waiting.actionCapability == .jumpParent)
+        let running = try Self.parsedJob()
+        let live = try #require(Self.liveJobs([running]).itemByKey.values.first)
+        let final = try Self.parsedJob(["phase": "finalizing"])
+        let finalItem = try #require(Self.liveJobs([final]).itemByKey.values.first)
+        #expect(finalItem.steerCommand == nil && finalItem.watchCommand != nil)
+        let staleSteer = SessionLogic.verifyDelegationCopyAction(
+            fingerprint: .init(item: live, sourceAuthEpoch: 7), action: .steer, currentResolution: Self.liveJobs([final]),
+            enabledSources: [.codex], currentSourceAuthEpoch: 7
+        )
+        #expect(staleSteer == .stale(reason: "taskUpdated"))
+        // Even an inconsistent caller-supplied capability must fail closed at copy time.
+        for capability in [DelegationActionCapability.copyTakeover(command: "unsafe"), .copyResume(command: "unsafe"),
+                           .copyHandoffOnly(command: "unsafe")] {
+            let restricted = DelegationItem(
+                key: finalItem.key, childSource: .codex, round: 1, state: .running, kind: .matchedLive,
+                urgency: .none, harness: "agy2codex", actionCapability: capability, handoffOnlyCommand: "unsafe",
+                backend: "app-server", activeTurnId: "turn", protectionState: .malformed
+            )
+            for action in [LiveCopyAction.takeover, .resume, .handoffOnly, .steer] {
+                #expect(SessionLogic.resolvedCopyCommand(for: restricted, action: action) == nil)
+            }
+        }
+    }
+
+    @Test("Protected cancellations stay outside the draining fold without creating synthetic jobs")
+    func guardedDraining() throws {
+        let child = Self.makeSession(id: "thread-123", source: .codex)
+        let terminal: [String: Any] = ["state": "cancelled", "childThreadId": child.sessionId]
+        let normal = try Self.parsedJob(terminal)
+        let draining = Self.liveJobs([normal], children: [child])
+        #expect(draining.drainingChildKeys.contains(child.sessionKey))
+        #expect(draining.sessions.allSatisfy { $0.takeoverCommandForCopy == nil })
+        for signal in [["stopPending": true], ["quarantined": true], ["takeoverPending": true], ["abandoned": 0]] as [[String: Any]] {
+            let job = try Self.parsedJob(terminal.merging(signal) { _, new in new })
+            let result = Self.liveJobs([job], children: [child])
+            #expect(result.drainingChildKeys.isEmpty && result.itemByKey.isEmpty)
+            #expect(result.sessions.last == child)
+            #expect(Self.liveJobs([job]).sessions.count == 1)
+        }
+    }
+
+    @Test("Remote turn confirmation depends on actual supervision and never claims a remote process exit")
+    func remoteSupervisor() throws {
+        let job = try Self.parsedJob([
+            "appServerUrl": " UNIX://metadata ", "remoteTurnConfirmedTerminal": false,
+            "childThreadId": "thread-123", "errorSummary": "PROCESS EXITED", "committedRounds": []
+        ])
+        #expect(job.isRemoteUnixAppServer && job.derivedProtectionState() == .normal)
+        let healthy = try #require(Self.liveJobs([job]).itemByKey.values.first)
+        #expect(healthy.isRemoteUnixAppServer && healthy.protectionState == .normal)
+        #expect(healthy.kind == .syntheticActive && healthy.errorSummary == nil && healthy.steerCommand != nil)
+        let child = Self.makeSession(id: "thread-123", source: .codex, hasError: true, faultReason: "PROCESS EXITED")
+        for children in [[], [child]] {
+            let result = Self.liveJobs([job], children: children, alive: [])
+            let item = try #require(result.itemByKey.values.first)
+            #expect(item.protectionState == .stopUnconfirmed && item.kind == .faultRecord)
+            #expect(item.errorSummary == "Supervisor exited · remote stop unconfirmed")
+            #expect(result.sessions.first?.delegatedChildSummary?.primaryErrorSummary == item.errorSummary)
+            #expect(result.sessions.allSatisfy { $0.takeoverCommandForCopy == nil })
+        }
+        let noPID = try Self.parsedJob([
+            "appServerUrl": "unix://metadata", "supervisorPid": NSNull(), "remoteTurnConfirmedTerminal": false
+        ])
+        let crash = try #require(Self.liveJobs([noPID]).itemByKey.values.first)
+        #expect(crash.protectionState == .stopUnconfirmed)
+    }
+}
+
+extension DelegationCollaborationTests {
+    @Test("Same-round execution and lease identity invalidate actions independently of volatile metadata")
+    func executionFingerprint() throws {
+        let key = DelegationKey(childSource: .codex, jobId: "job-v2", round: 1)
+        func item(
+            run: String = "r", mode: String = "readonly", checkout: String = "/repo",
+            protection: DelegationProtectionState = .normal, epoch: String = "e", fill: Double = 10,
+            lineage: DelegationLineage? = nil
+        ) -> DelegationItem {
+            DelegationItem(
+                key: key, childSource: .codex, round: 1, state: .running, kind: .matchedLive, urgency: .none,
+                harness: "agy2codex", runId: run, mode: mode, checkoutIdentity: checkout,
+                protectionState: protection, takeoverEpoch: epoch,
+                contextTelemetry: DelegationContextTelemetry(contextWindowFillPct: fill), lineage: lineage
+            )
+        }
+        let fingerprint = item().actionFingerprint
+        #expect(fingerprint.runId == "r" && fingerprint.mode == "readonly" && fingerprint.checkoutIdentity == "/repo")
+        #expect(fingerprint.takeoverEpoch == "e" && fingerprint.protectionState == .normal)
+        for changed in [item(run: "r2"), item(mode: "yolo"), item(checkout: "/other"),
+                        item(protection: .stopUnconfirmed), item(epoch: "e2")] {
+            #expect(!fingerprint.matches(changed))
+            let copy = SessionLogic.verifyDelegationCopyAction(
+                fingerprint: fingerprint, action: .watch,
+                currentResolution: DelegationResolution(sessions: [], itemByKey: [key: changed]),
+                enabledSources: [.codex]
+            )
+            #expect(copy == .stale(reason: "taskUpdated"))
+        }
+        let refreshed = item(fill: 80, lineage: DelegationLineage(kind: .fork, sourceJobId: "prior"))
+        #expect(fingerprint.matches(refreshed) && fingerprint == refreshed.actionFingerprint)
+    }
+
+    @Test("Waiting menu and Notch taps retain orphan execution identity across rebinds and authorization changes")
+    func orphanAlertActivation() throws {
+        let key = SessionKey(source: .codex, rawId: "thread")
+        let now = Date(timeIntervalSince1970: Self.baseEpoch)
+        func resolve(_ run: String, reason: NotchWingAlertReason) -> DelegationResolution {
+            let heartbeat = Self.baseEpoch - (reason == .parentStalled ? 300 : 1)
+            let child = Self.makeSession(id: key.rawId, status: reason == .parentInput ? .waiting : .busy,
+                source: key.source, updatedAtSec: heartbeat, hasError: reason == .parentError)
+            let manifest = DelegationManifestRecord(jobId: "job", childThreadId: child.sessionId, childPid: child.pid,
+                state: .running, lastEventAt: Date(timeIntervalSince1970: heartbeat), runId: run)
+            return SessionLogic.reconcileDelegationsDetailed(sessions: [child], manifests: [manifest],
+                alivePids: [child.pid], authorizedOrphanSources: [.codex], now: Self.baseEpoch)
+        }
+        func verify(_ fingerprint: DelegationActionFingerprint, _ current: DelegationResolution,
+                    _ epoch: UInt64) -> DelegationActionVerificationResult {
+            SessionLogic.verifyDelegationFocusChild(fingerprint: fingerprint, currentResolution: current,
+                enabledSources: [.codex], currentSourceAuthEpoch: epoch, hasInteractiveTarget: true)
+        }
+        for reason in [NotchWingAlertReason.parentInput, .parentStalled, .parentError, .done] {
+            let original = resolve("A", reason: reason)
+            let item = try #require(original.orphanBySessionKey[key])
+            let expected = DelegationActionFingerprint(item: item, sourceAuthEpoch: 7)
+            #expect(expected.runId == "A")
+            #expect(!SessionLogic.canFocusWithoutFingerprint(key, in: original))
+            let menu = WaitingMenuEntry.entries(from: original, titlesByKey: [key: "Title"], labels: [:], sourceAuthEpoch: 7)
+            var actions: [DelegationActionFingerprint] = []
+            if reason == .done {
+                #expect(menu.isEmpty)
+            } else {
+                let entry = try #require(menu.first)
+                #expect(entry.sessionKey == key && entry.title == "Title")
+                actions.append(try #require(entry.orphanFingerprint))
+            }
+            func update(_ wing: inout NotchLiveWingState, _ resolution: DelegationResolution,
+                        _ epoch: UInt64) throws -> NotchWingPresentation {
+                let snaps = NotchLiveWingMachine.alertSnapshots(from: resolution, labels: [:],
+                    doneUnseenKeys: reason == .done ? [key] : [], enabledSources: [.codex], sourceAuthEpoch: epoch)
+                let snap = try #require(snaps.first)
+                let fingerprint = try #require(snap.orphanFingerprint)
+                #expect(fingerprint.sourceAuthEpoch == epoch)
+                #expect(snap.alertCandidates.allSatisfy { $0.orphanFingerprint == fingerprint && $0.delegationKey == nil })
+                NotchLiveWingMachine.reduce(&wing, event: .sessionsUpdated(snaps, now: now))
+                let presentation = try #require(wing.activePresentation)
+                #expect(presentation.reason == reason && presentation.isDone == (reason == .done))
+                #expect(presentation.delegationKey == nil && !presentation.isDelegatedReveal)
+                #expect(NotchLiveWingMachine.tapRoute(for: presentation) == .jumpOrphan(fingerprint))
+                return presentation
+            }
+            var wing = NotchLiveWingState()
+            let rendered = try update(&wing, original, 7)
+            actions.append(try #require(rendered.orphanFingerprint))
+            for action in actions {
+                #expect(action == expected)
+                let result = verify(action, original, 7)
+                if reason == .parentError {
+                    #expect(result == .stale(reason: "taskUpdated"))
+                } else {
+                    #expect(result == .verifiedFocusChild(childSessionKey: key))
+                }
+            }
+            for (current, epoch) in [(resolve("B", reason: reason), UInt64(7)), (original, 8)] {
+                #expect(!SessionLogic.canFocusWithoutFingerprint(key, in: current))
+                for action in actions {
+                    #expect(verify(action, current, epoch) == .stale(reason: "taskUpdated"))
+                }
+                var changed = wing
+                let newer = try update(&changed, current, epoch)
+                #expect(newer != rendered)
+                NotchLiveWingMachine.reduce(&changed, event: .dismissedExactPresentation(rendered))
+                #expect(changed.activePresentation == newer)
+                if !rendered.isDone {
+                    var dismissed = wing
+                    NotchLiveWingMachine.reduce(&dismissed, event: .dismissedExactPresentation(rendered))
+                    #expect(dismissed.activePresentation == nil)
+                    let refreshed = try update(&dismissed, current, epoch)
+                    #expect(refreshed == newer)
+                }
+            }
+        }
+    }
+
+    @Test("Ordinary waiting roots keep the bare menu and Notch jump")
+    func plainWaitingRootActivation() throws {
+        let root = Self.makeSession(id: "thread", status: .waiting, source: .codex)
+        let resolution = DelegationResolution(sessions: [root])
+        let menu = WaitingMenuEntry.entries(from: resolution, titlesByKey: [:], labels: [:], sourceAuthEpoch: 7)
+        let entry = try #require(menu.first)
+        #expect(entry.sessionKey == root.sessionKey && entry.orphanFingerprint == nil)
+        #expect(SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: resolution))
+        var wing = NotchLiveWingState()
+        let snaps = NotchLiveWingMachine.alertSnapshots(from: resolution, labels: [:],
+            doneUnseenKeys: [], enabledSources: [.codex], sourceAuthEpoch: 7)
+        NotchLiveWingMachine.reduce(&wing, event: .sessionsUpdated(snaps, now: Date(timeIntervalSince1970: Self.baseEpoch)))
+        let presentation = try #require(wing.activePresentation)
+        #expect(NotchLiveWingMachine.tapRoute(for: presentation) == .jumpOwner(root.sessionKey))
+        #expect(presentation.orphanFingerprint == nil)
+
+        let job = try Self.parsedJob(["childThreadId": root.sessionId])
+        let parented = Self.liveJobs([job], children: [root])
+        #expect(parented.itemByChildSessionKey[entry.sessionKey] != nil)
+        #expect(!SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: parented))
+
+        let cancelled = try Self.parsedJob(["childThreadId": root.sessionId, "state": "cancelled"])
+        let draining = Self.liveJobs([cancelled], children: [root])
+        #expect(draining.drainingChildKeys.contains(entry.sessionKey))
+        #expect(draining.itemByChildSessionKey[entry.sessionKey] == nil)
+        #expect(!SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: draining))
+    }
+
+    @Test("Source authorization epoch gates copy, jump, focus and replay")
+    func currentAuthorizationEpoch() throws {
+        let child = Self.makeSession(id: "thread-123", source: .codex)
+        let job = try Self.parsedJob(["childThreadId": child.sessionId, "resultSchemaVersion": 2])
+        let live = Self.liveJobs([job], children: [child])
+        let item = try #require(live.itemByKey.values.first)
+        func verify(_ expected: UInt64?, _ current: UInt64?) -> [DelegationActionVerificationResult] {
+            let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: expected)
+            return [
+                SessionLogic.verifyDelegationCopyAction(
+                    fingerprint: fingerprint, action: .takeover, currentResolution: live, enabledSources: [.codex],
+                    currentSourceAuthEpoch: current
+                ),
+                SessionLogic.verifyDelegationJumpParent(
+                    fingerprint: fingerprint, currentResolution: live, currentSourceAuthEpoch: current
+                ),
+                SessionLogic.verifyDelegationFocusChild(
+                    fingerprint: fingerprint, currentResolution: live, enabledSources: [.codex],
+                    currentSourceAuthEpoch: current, hasInteractiveTarget: true
+                ),
+                SessionLogic.verifyDelegationReplayTarget(
+                    fingerprint: fingerprint, currentResolution: live, enabledSources: [.codex], currentSourceAuthEpoch: current
+                )
+            ]
+        }
+        #expect(verify(7, 7).allSatisfy { !$0.isStale })
+        #expect(verify(7, nil).allSatisfy { !$0.isStale })
+        #expect(verify(7, 8).allSatisfy { $0 == .stale(reason: "taskUpdated") })
+        #expect(verify(nil, 8).allSatisfy { $0 == .stale(reason: "taskUpdated") })
+        #expect(verify(8, 8).allSatisfy { !$0.isStale })
+    }
+
+    @Test("Read-only jobs sharing a checkout stay separate and starting hides carried telemetry")
+    func readonlyConcurrencyAndStartingTelemetry() throws {
+        let jobs = try ["one", "two", "three"].map { id in
+            try Self.parsedJob([
+                "jobId": id, "state": id == "one" ? "running" : "starting",
+                "runId": "run-" + id, "mode": "ReadOnly", "workDir": "/work", "checkoutRealpath": "/checkout",
+                "handoffFromJobId": "prior", "compactionCount": 7,
+                "contextWindowFillPct": id == "three" ? NSNull() : 12 as Any
+            ])
+        }
+        let live = Self.liveJobs(jobs)
+        let byID = Dictionary(uniqueKeysWithValues: live.itemByKey.values.map { ($0.key.jobId, $0) })
+        #expect(Set(byID.keys) == ["one", "two", "three"])
+        #expect(live.sessions.first?.delegatedChildSummary?.childCount == 3)
+        for (id, item) in byID {
+            #expect(item.isReadOnlyMode && item.runId == "run-" + id && item.checkoutIdentity == "/checkout")
+            #expect(item.lineage?.sourceJobId == "prior" && item.parentSessionKey?.rawId == "parent")
+        }
+        #expect(byID["one"]?.effectiveDisplayTelemetry?.compactionCount == 7)
+        #expect(byID["two"]?.contextTelemetry == DelegationContextTelemetry(contextWindowFillPct: 12))
+        #expect(byID["two"]?.effectiveDisplayTelemetry == nil && byID["three"]?.contextTelemetry == nil)
+    }
+
+    @Test("Steer summaries emit only fixed markers and require a JSON boolean for failure")
+    func privateSteerPayloads() {
+        let data = Data(#"""
+        {"type":"steer","message":"private","images":["private"],"error":"private","ok":0}
+        {"type":"turn.steered","ok":"false","message":"private"}
+        {"type":"turn.steered","ok":false}
+        {"type":"steer.private","ok":false}
+        {"type":"steer.private","ok":1}
+        {"type":"steer.delivery","observationOutcome":"private","error":"private"}
+        {"type":"steer.delivery","ok":false,"message":"private"}
+        {"type":"steer.delivery","observationOutcome":" DELIVERED ","images":["private"]}
+        {"type":"steer.delivery","observationOutcome":"not_observed"}
+        {"type":"steer.delivery","observationOutcome":"unverifiable"}
+        {"type":"steer.delivery","observationOutcome":"pending"}
+        """#.utf8)
+        let entries = SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 30)
+        #expect(entries.allSatisfy { $0.kind == .steer && !$0.summary.contains("private") })
+        #expect(entries.map(\.summary) == [
+            "steer", "turn.steered", "steer.failed", "steer.failed", "steer", "steer.delivery",
+            "steer.failed", "steer.delivered", "steer.not_observed", "steer.unverifiable", "steer.pending"
+        ])
+        let markers = ["steer.failed", "steer.pending", "steer.delivered", "steer.not_observed",
+                       "steer.unverifiable", "steer.requested", "steer.accepted"]
+        let lines = markers.map { "{\"type\":\"\($0)\",\"message\":\"private\"}" }.joined(separator: "\n")
+        let safe = SessionLogic.parseDelegationStreamTail(data: Data(lines.utf8), maxEntries: markers.count)
+        #expect(safe.map(\.summary) == markers)
+    }
+
+    @Test("Steer delivery coalesces by round, turn and client without regressing or dropping unrelated entries")
+    func steerReceiptOrdering() {
+        let data = Data(#"""
+        {"type":"turn.completed","round":2}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientId":"c","observationOutcome":"pending"}
+        {"type":"steer.delivery","round":2,"turn_id":"t","client_id":"c","observationOutcome":"unverifiable"}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientUserMessageId":"c","observationOutcome":"delivered"}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientId":"c","observationOutcome":"not_observed"}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientId":"c","observationOutcome":"pending"}
+        {"type":"steer.delivery","round":1,"turnId":"t","clientId":"c","observationOutcome":"pending"}
+        {"type":"steer.delivery","round":2,"turnId":"u","clientId":"c","observationOutcome":"unverifiable"}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientId":"d","observationOutcome":"not_observed"}
+        {"type":"steer.delivery","round":2,"turnId":"t","clientId":"d","observationOutcome":"unverifiable"}
+        {"type":"steer.delivery","turnId":"t","clientId":"c","ok":false}
+        """#.utf8)
+        let all = SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 10)
+        #expect(all.map(\.summary) == [
+            "turn.completed", "steer.delivered", "steer.pending", "steer.unverifiable", "steer.not_observed", "steer.failed"
+        ])
+        let round = SessionLogic.parseDelegationStreamTail(data: data, maxEntries: 4, round: 2)
+        #expect(round.map(\.summary) == ["turn.completed", "steer.delivered", "steer.unverifiable", "steer.not_observed"])
     }
 }

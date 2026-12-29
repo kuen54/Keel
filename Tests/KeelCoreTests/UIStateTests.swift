@@ -1242,6 +1242,43 @@ struct UIStateTests {
 }
 
 extension UIStateTests {
+    @Test("Click and Return retain the rendered orphan job, run and authorization epoch")
+    func interactiveOrphanRootActivation() throws {
+        let child = SessionInfo(pid: 42, sessionId: "thread", cwd: "/repo", status: .busy, source: .codex)
+        let key = child.sessionKey
+        func resolve(_ job: String, _ run: String) -> DelegationResolution {
+            let manifest = DelegationManifestRecord(jobId: job, childThreadId: child.sessionId, childPid: child.pid,
+                state: .running, lastEventAt: Date(timeIntervalSince1970: 99), runId: run)
+            return SessionLogic.reconcileDelegationsDetailed(sessions: [child], manifests: [manifest],
+                alivePids: [42], authorizedOrphanSources: [.codex], now: 100)
+        }
+        let original = resolve("job", "run-1")
+        let item = try #require(original.orphanBySessionKey[key])
+        #expect(item.kind == .matchedLive)
+        for mode in [TelemetryVisualMode.classic, .instrument, .pila] {
+            let projection = LiveProjection.build(resolution: original, labels: [:], doneUnseenKeys: [], filter: .all,
+                visualMode: mode, sourceAuthEpoch: 7)
+            let click = try #require(projection.orphanFingerprint(for: key))
+            #expect(click.matches(item) && click.sourceAuthEpoch == 7)
+            for event in [SessionDeckEvent.activateRow(.root(key), projection: projection), .activateSelectedRow(projection: projection)] {
+                var deck = SessionDeckState()
+                let effects = SessionDeckMachine.reduce(&deck, event: event)
+                #expect(effects == [.jumpToSessionKey(key, orphan: click)])
+                guard case .jumpToSessionKey(_, let fingerprint?) = effects.first else { continue }
+                func focus(_ current: DelegationResolution, epoch: UInt64 = 7, enabled: Set<AgentSource> = [.codex],
+                           target: Bool = true) -> DelegationActionVerificationResult {
+                    SessionLogic.verifyDelegationFocusChild(fingerprint: fingerprint, currentResolution: current,
+                        enabledSources: enabled, currentSourceAuthEpoch: epoch, hasInteractiveTarget: target)
+                }
+                #expect(focus(original) == .verifiedFocusChild(childSessionKey: key))
+                for stale in [focus(original, epoch: 8), focus(resolve("job", "run-2")), focus(resolve("other", "run-1")),
+                              focus(original, target: false), focus(original, enabled: []), focus(.empty)] {
+                    #expect(stale == .stale(reason: "taskUpdated"))
+                }
+            }
+        }
+    }
+
     @Test("M4 row action priority and turn-specific copy availability")
     func delegationRowAction() {
         func child(_ state: DelegationState, source: AgentSource = .codex,
@@ -1263,5 +1300,63 @@ extension UIStateTests {
         #expect(child(.running, turn: "one").steerCommand != nil)
         #expect(child(.needParentInput, turn: "one").steerCommand == nil)
         #expect(child(.starting).watchCommand == nil)
+    }
+}
+
+extension UIStateTests {
+    @Test("Live action effects bind the rendered epoch, including keyboard and replay paths")
+    func delegationEpochEffects() throws {
+        let parent = SessionInfo(pid: 1, sessionId: "p", cwd: "/repo", status: .busy)
+        let key = DelegationKey(childSource: .codex, jobId: "job", round: 105)
+        for mode in [TelemetryVisualMode.classic, .instrument, .pila] {
+            for capability in [DelegationActionCapability.copyTakeover(command: "take"),
+                               .copyResume(command: "resume"), .copyHandoffOnly(command: "manual"), .jumpParent] {
+                let item = DelegationItem(key: key, parentSessionKey: parent.sessionKey, childSource: .codex,
+                    round: key.round, state: .running, kind: .syntheticActive, urgency: .none,
+                    actionCapability: capability, handoffOnlyCommand: "manual", runId: "run")
+                let resolution = DelegationResolution(sessions: [parent],
+                    delegationsByParent: [parent.sessionKey: [item]], itemByKey: [key: item])
+                let projection = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                    filter: .all, visualMode: mode, sourceAuthEpoch: 42)
+                #expect(projection.sourceAuthEpoch == 42)
+                var deck = SessionDeckState()
+                let requests: [SessionDeckEvent] = [.requestDelegationAction(key, projection: projection),
+                    .requestDelegationHandoffOnly(key, projection: projection), .requestDelegationReplay(key, projection: projection)]
+                for request in requests {
+                    let effects = SessionDeckMachine.reduce(&deck, event: request)
+                    let effect = try #require(effects.first)
+                    switch effect {
+                    case .copyDelegationCommand(let fp, let action):
+                        #expect(fp.sourceAuthEpoch == 42)
+                        #expect(fp.expectedCommand == SessionLogic.resolvedCopyCommand(for: item, action: action))
+                        for epoch: UInt64 in [42, 43] {
+                            let result = SessionLogic.verifyDelegationCopyAction(fingerprint: fp, action: action,
+                                currentResolution: resolution, enabledSources: [.codex], currentSourceAuthEpoch: epoch)
+                            #expect(result.isStale == (epoch != 42))
+                        }
+                    case .openBlackBoxForDelegation(let fp), .focusDelegationParent(let fp):
+                        #expect(fp.sourceAuthEpoch == 42 && fp.matches(item))
+                    default: Issue.record("Unexpected delegation effect")
+                    }
+                }
+                let activation = PilaRowActivation(row: .delegation(key), projection: projection, epoch: 42,
+                    visibility: LiveSourceVisibility(active: [.antigravity, .codex]))
+                #expect(activation.fingerprint?.sourceAuthEpoch == 42)
+            }
+        }
+    }
+
+    @Test("Delegation preview maps steer markers to fixed phrases without reflecting payloads")
+    func localizedSteerMarkers() {
+        let markers = ["delivered", "not_observed", "unverifiable", "pending", "failed", "private"]
+        let lines = markers.map { marker in
+            #"{"type":"steer.\#(marker)","message":"private","error":"private","prompt":"private"}"#
+        }
+        let entries = SessionLogic.parseDelegationStreamTail(data: Data(lines.joined(separator: "\n").utf8), maxEntries: 6)
+        #expect(entries.compactMap(\.localizedSummaryKey) == ["delegationSteerDelivered", "delegationSteerNotObserved",
+            "delegationSteerUnverifiable", "delegationSteerPending", "delegationSteerFailed", "delegationSteerUpdate"])
+        #expect(entries.allSatisfy { !$0.summary.contains("private") })
+        let command = DelegationStreamPreviewEntry(id: 1, kind: .command, summary: "steer.delivered", timestamp: nil)
+        #expect(command.localizedSummaryKey == nil)
     }
 }

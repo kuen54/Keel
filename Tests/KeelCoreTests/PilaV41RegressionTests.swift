@@ -160,3 +160,102 @@ struct PilaV41RegressionTests {
         }
     }
 }
+
+extension PilaV41RegressionTests {
+    @Test("420pt delegation and orphan budgets reserve drawer-only rows at the overflow boundary")
+    func v2DrawerBudgets() {
+        let parent = SessionInfo(pid: 1, sessionId: "parent", cwd: "/repo", status: .busy)
+        let key = DelegationKey(childSource: .codex, jobId: "job", round: 123)
+        for orphan in [false, true] {
+            func fixture(_ extended: Bool) -> DelegationItem {
+                DelegationItem(key: key, parentSessionKey: orphan ? nil : parent.sessionKey,
+                    childSource: .codex, round: key.round, state: .running, kind: .syntheticActive,
+                    urgency: .none, workDir: "/" + String(repeating: "very-long-directory/", count: 50),
+                    mode: extended ? "readonly" : nil, protectionState: extended ? .stopUnconfirmed : .normal,
+                    contextTelemetry: extended ? .init(contextWindowFillPct: 78, compactionCount: 1) : nil,
+                    lineage: extended ? .init(kind: .fork, sourceJobId: "prior-job") : nil)
+            }
+            let plain = fixture(false), rich = fixture(true)
+            #expect(plain.pilaDetailHeight(codexAvailable: false) == 176)
+            #expect(rich.pilaDetailHeight(codexAvailable: false) == 176 + 10 + 5 * 17)
+            for mode in [TelemetryVisualMode.pila, .classic, .instrument] {
+                let metrics = LiveLayoutHeightMetrics.forVisualMode(mode)
+                func signature(_ item: DelegationItem, expanded: Bool, budget: Double = 800) -> LiveLayoutSignature {
+                    let resolution = DelegationResolution(sessions: [parent],
+                        delegationsByParent: orphan ? [:] : [parent.sessionKey: [item]],
+                        orphanDelegations: orphan ? [item] : [], itemByKey: [key: item],
+                        orphanBySessionKey: orphan ? [parent.sessionKey: item] : [:])
+                    return LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                        filter: .all, expandedDetailKey: expanded && !orphan ? key : nil,
+                        expandedOrphanKey: expanded && orphan ? parent.sessionKey : nil,
+                        availableListHeightPt: budget, visualMode: mode).layoutSignature
+                }
+                let collapsed = signature(plain, expanded: false)
+                #expect(collapsed == signature(rich, expanded: false))
+                let expected: Double
+                if mode == .pila {
+                    expected = Double(collapsed.pilaListHeightPt) + rich.pilaDetailHeight(codexAvailable: false)
+                    #expect(signature(rich, expanded: true).pilaListHeightPt == Int(expected))
+                } else {
+                    #expect(plain.detailHeight(metrics: metrics) == 96)
+                    #expect(rich.detailHeight(metrics: metrics) == 96 + 18 + 29 + 17 + 17)
+                    expected = metrics.sectionHeaderPt + metrics.parentRowPt + (orphan ? 0 : metrics.tallChildRowPt)
+                        + rich.detailHeight(metrics: metrics)
+                }
+                #expect(!signature(plain, expanded: true, budget: expected).isOverflow)
+                #expect(signature(rich, expanded: true, budget: expected).isOverflow)
+                #expect(!signature(rich, expanded: true, budget: expected + 1).isOverflow)
+            }
+        }
+    }
+
+    @Test("Shipped delegation strings cover all four locales, manual custody and compact register width")
+    func localizedV2Drawers() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let file = directory.appendingPathComponent("../../Sources/Localization.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let protection = ["Quarantined", "TakeoverPending", "StopUnconfirmed", "HumanHeld", "HandedBack", "Unverified"]
+        let risks = ["RiskTakeover", "CodexRisk", "RiskHandoffOnly"]
+        let manualKeys = ["CopyHandoff", "ActionCopyHandoff", "A11yCopyHandoffFmt"]
+        let keys = protection + protection.map { $0 + "Note" } + risks + manualKeys + [
+            "ReadOnly", "ContextFmt", "CompactFmt", "HandoffRecommended", "SteerTemplateHelp",
+            "SteerDelivered", "SteerNotObserved", "SteerUnverifiable", "SteerPending", "SteerFailed", "SteerUpdate",
+            "HandoffFrom", "ForkedFrom", "Protection", "Context", "Lineage", "CodexViewOnly", "CodexHelp"
+        ]
+        let banned = ["releases its lock", "release the repo lock", "释放仓库锁", "释放锁", "釋放儲存庫鎖", "釋放鎖",
+                      "ロックを解除", "ロックが解放"]
+        for (locale, manual) in [("en", "Manual Takeover"), ("zhHans", "手动接管"), ("zhHant", "手動接管"), ("ja", "手動引継")] {
+            let table = try #require(source.components(separatedBy: ".\(locale): [").dropFirst().first)
+            let entries = try #require(table.components(separatedBy: "\n    ],").first)
+            var values = [String: String]()
+            for suffix in keys {
+                let marker = "\"delegation\(suffix)\":"
+                let matches = entries.components(separatedBy: marker)
+                try #require(matches.count == 2, "\(locale) · \(suffix)")
+                let line = try #require(matches[1].split(separator: "\n").first)
+                let literal = line.trimmingCharacters(in: .whitespaces).dropLast()
+                let phrase = try JSONDecoder().decode(String.self, from: Data(literal.utf8))
+                #expect(!phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                values[suffix] = phrase
+            }
+            for key in risks {
+                let text = try #require(values[key])
+                #expect(!banned.contains(where: text.lowercased().contains))
+                #expect(text.contains("agy2codex handback <jobId>"))
+            }
+            for key in manualKeys {
+                #expect(values[key]?.lowercased().contains(manual.lowercased()) == true)
+            }
+            #expect(values["SteerTemplateHelp"]?.contains("--message \"\"") == true)
+            #expect(values["A11yCopyHandoffFmt"]?.contains("R%d") == true)
+            let item = DelegationItem(key: .init(childSource: .codex, jobId: "job", round: 123),
+                childSource: .codex, round: 123, state: .running, kind: .syntheticActive, urgency: .none,
+                mode: "readonly", contextTelemetry: .init(contextWindowFillPct: 78, compactionCount: 1))
+            let strip = item.compactMetadata { values[String($0.dropFirst("delegation".count))]! }.text
+            #expect(strip.contains("78%") && strip.contains("1"))
+            // The static Pila card has 352pt of content and a 104pt key column.
+            let width = strip.unicodeScalars.reduce(0) { $0 + ($1.isASCII ? 7 : 11) }
+            #expect(width <= 352 - 104)
+        }
+    }
+}

@@ -681,6 +681,87 @@ public enum DelegationState: String, Codable, Equatable, Sendable {
     public var needsParentInput: Bool { self == .needParentInput }
 }
 
+public enum DelegationTakeoverKind: String, Codable, Equatable, Hashable, Sendable {
+    case manual
+    case exec
+
+    public init?(normalized raw: String?) {
+        guard let norm = raw.map({ CoreKit.trim($0).lowercased() }), !norm.isEmpty else { return nil }
+        self.init(rawValue: norm)
+    }
+}
+
+/// Independent of lifecycle state: a terminal manifest can still describe a live worker or lease.
+public enum DelegationProtectionState: Equatable, Hashable, Sendable {
+    case normal
+    case handedBack
+    case humanHeld(kind: DelegationTakeoverKind?, epoch: String?)
+    case stopUnconfirmed
+    case takeoverPending
+    case quarantined
+    case malformed
+
+    public var isActionRestricted: Bool {
+        switch self {
+        case .normal, .handedBack: return false
+        case .humanHeld, .stopUnconfirmed, .takeoverPending, .quarantined, .malformed: return true
+        }
+    }
+
+    public var blocksMutatingCommands: Bool { isActionRestricted }
+    public var suppressesDrainingFold: Bool { isActionRestricted }
+}
+
+public struct DelegationContextTelemetry: Equatable, Hashable, Sendable {
+    public let contextWindowFillPct: Double?
+    public let lastInputFillPct: Double?
+    public let compactionCount: Int?
+    public let handoffRecommended: Bool
+
+    public init(
+        contextWindowFillPct: Double? = nil,
+        lastInputFillPct: Double? = nil,
+        compactionCount: Int? = nil,
+        handoffRecommended: Bool = false
+    ) {
+        self.contextWindowFillPct = contextWindowFillPct.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        self.lastInputFillPct = lastInputFillPct.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        self.compactionCount = compactionCount.flatMap { $0 >= 0 ? $0 : nil }
+        self.handoffRecommended = handoffRecommended
+    }
+
+    public var hasDisplayableMetrics: Bool {
+        contextWindowFillPct != nil || lastInputFillPct != nil || compactionCount != nil || handoffRecommended
+    }
+}
+
+public struct DelegationLineage: Equatable, Hashable, Sendable {
+    public enum Kind: String, Codable, Equatable, Hashable, Sendable {
+        case handoff
+        case fork
+    }
+
+    public let kind: Kind
+    public let sourceJobId: String
+    public let sourceRound: Int?
+    public let sourceThreadId: String?
+    public let sourceTurnId: String?
+
+    public init(
+        kind: Kind,
+        sourceJobId: String,
+        sourceRound: Int? = nil,
+        sourceThreadId: String? = nil,
+        sourceTurnId: String? = nil
+    ) {
+        self.kind = kind
+        self.sourceJobId = CoreKit.trim(sourceJobId)
+        self.sourceRound = sourceRound.flatMap { $0 > 0 ? $0 : nil }
+        self.sourceThreadId = CoreKit.nonEmpty(sourceThreadId)
+        self.sourceTurnId = CoreKit.nonEmpty(sourceTurnId)
+    }
+}
+
 public struct DelegationTimings: Hashable, Sendable {
     public let spawnedAt: Date?
     public let initializedAt: Date?
@@ -749,11 +830,59 @@ public struct DelegationManifestRecord: Equatable, Sendable {
     public let timings: DelegationTimings?
     public let manifestDir: String?
 
+    public let runId: String?
+    /// Comparison only. Never use a checkout identity for file I/O.
+    public let checkoutIdentity: String?
+    public let resultSchemaVersion: Int?
+    public let hasV2HarnessContract: Bool
+    public let stopPending: Bool
+    public let stopPendingRunId: String?
+    public let childSpawnPending: Bool
+    public let takeoverPending: Bool
+    public let takeoverKind: DelegationTakeoverKind?
+    public let takeoverEpoch: String?
+    public let handedBackAt: Date?
+    public let abandoned: Bool
+    public let quarantined: Bool
+    public let physicalStopProven: Bool?
+    public let isRemoteUnixAppServer: Bool
+    public let remoteTurnConfirmedTerminal: Bool?
+    public let remoteTurnSubmitUncertain: Bool
+    public let hasMalformedProtectionFields: Bool
+    public let hasMalformedTimingFields: Bool
+    public let contextTelemetry: DelegationContextTelemetry?
+    public let lineage: DelegationLineage?
+
     public var effectiveParentId: String? { parentConversationId ?? rootConversationId }
     public var effectiveWorkDir: String? { workDir ?? repoRoot }
     public var startedAtEpoch: Double? { startedAt?.timeIntervalSince1970 }
     public var lastEventAtEpoch: Double? { lastEventAt?.timeIntervalSince1970 }
     public var endedAtEpoch: Double? { endedAt?.timeIntervalSince1970 }
+    public var handedBackAtEpoch: Double? { handedBackAt?.timeIntervalSince1970 }
+
+    /// Replay may lack supervisor evidence. Only a confirmed exit counts as lost supervision.
+    public func derivedProtectionState(supervisorAlive: Bool? = nil) -> DelegationProtectionState {
+        if quarantined || (abandoned && physicalStopProven != true) {
+            return .quarantined
+        }
+        if takeoverPending { return .takeoverPending }
+        if stopPending && (stopPendingRunId == nil || runId == nil || stopPendingRunId == runId) {
+            return .stopUnconfirmed
+        }
+        // A healthy running unix:// turn also reports remoteTurnConfirmedTerminal == false.
+        if state.isTerminal || supervisorAlive == false {
+            if childSpawnPending { return .stopUnconfirmed }
+            if isRemoteUnixAppServer && (remoteTurnConfirmedTerminal == false || remoteTurnSubmitUncertain) {
+                return .stopUnconfirmed
+            }
+        }
+        if state == .humanTakeover || takeoverKind != nil || takeoverEpoch != nil {
+            return .humanHeld(kind: takeoverKind, epoch: takeoverEpoch)
+        }
+        if hasMalformedProtectionFields { return .malformed }
+        if handedBackAt != nil && state == .cancelled { return .handedBack }
+        return .normal
+    }
 
     public init(
         schemaVersion: Int = 1,
@@ -790,7 +919,28 @@ public struct DelegationManifestRecord: Equatable, Sendable {
         managedWorktree: Bool = false,
         jobDir: String? = nil,
         timings: DelegationTimings? = nil,
-        manifestDir: String? = nil
+        manifestDir: String? = nil,
+        runId: String? = nil,
+        checkoutIdentity: String? = nil,
+        resultSchemaVersion: Int? = nil,
+        hasV2HarnessContract: Bool = false,
+        stopPending: Bool = false,
+        stopPendingRunId: String? = nil,
+        childSpawnPending: Bool = false,
+        takeoverPending: Bool = false,
+        takeoverKind: DelegationTakeoverKind? = nil,
+        takeoverEpoch: String? = nil,
+        handedBackAt: Date? = nil,
+        abandoned: Bool = false,
+        quarantined: Bool = false,
+        physicalStopProven: Bool? = nil,
+        isRemoteUnixAppServer: Bool = false,
+        remoteTurnConfirmedTerminal: Bool? = nil,
+        remoteTurnSubmitUncertain: Bool = false,
+        hasMalformedProtectionFields: Bool = false,
+        hasMalformedTimingFields: Bool = false,
+        contextTelemetry: DelegationContextTelemetry? = nil,
+        lineage: DelegationLineage? = nil
     ) {
         self.schemaVersion = max(1, schemaVersion)
         self.jobId = CoreKit.trim(jobId)
@@ -828,6 +978,27 @@ public struct DelegationManifestRecord: Equatable, Sendable {
         self.jobDir = jobDir
         self.timings = timings
         self.manifestDir = manifestDir
+        self.runId = CoreKit.nonEmpty(runId)
+        self.checkoutIdentity = CoreKit.nonEmpty(checkoutIdentity)
+        self.resultSchemaVersion = resultSchemaVersion.flatMap { $0 > 0 ? $0 : nil }
+        self.hasV2HarnessContract = hasV2HarnessContract
+        self.stopPending = stopPending
+        self.stopPendingRunId = CoreKit.nonEmpty(stopPendingRunId)
+        self.childSpawnPending = childSpawnPending
+        self.takeoverPending = takeoverPending
+        self.takeoverKind = takeoverKind
+        self.takeoverEpoch = CoreKit.nonEmpty(takeoverEpoch)
+        self.handedBackAt = handedBackAt
+        self.abandoned = abandoned
+        self.quarantined = quarantined
+        self.physicalStopProven = physicalStopProven
+        self.isRemoteUnixAppServer = isRemoteUnixAppServer
+        self.remoteTurnConfirmedTerminal = remoteTurnConfirmedTerminal
+        self.remoteTurnSubmitUncertain = remoteTurnSubmitUncertain
+        self.hasMalformedProtectionFields = hasMalformedProtectionFields
+        self.hasMalformedTimingFields = hasMalformedTimingFields
+        self.contextTelemetry = contextTelemetry
+        self.lineage = lineage
     }
 }
 

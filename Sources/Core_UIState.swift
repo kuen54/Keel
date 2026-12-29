@@ -36,6 +36,19 @@ public enum LiveCopyAction: String, Codable, Equatable, Hashable, Sendable {
     case compact
 }
 
+extension LiveCopyAction {
+    var delegationLabelKey: String {
+        switch self {
+        case .compact: "contextCompactHint"
+        case .watch: "delegationCopyWatch"
+        case .steer: "delegationCopySteer"
+        case .takeover: "delegationCopyTakeover"
+        case .resume: "delegationCopyResume"
+        case .handoffOnly: "delegationCopyHandoff"
+        }
+    }
+}
+
 public enum DelegationRowAction: Equatable, Sendable {
     case parent, codex, copy(LiveCopyAction), starting, none
 }
@@ -46,12 +59,14 @@ extension DelegationItem {
             return parentSessionKey != nil ? .parent : .none
         }
         if codexAvailable, codexThreadURL != nil { return .codex }
-        if backend == "app-server", watchCommand != nil { return .copy(.watch) }
+        let restricted = protectionState.blocksMutatingCommands
+        if backend == "app-server" || isReadOnlyMode || restricted, watchCommand != nil { return .copy(.watch) }
+        if restricted { return parentSessionKey == nil ? .none : .parent }
         switch actionCapability {
         case .jumpParent: return .parent
-        case .copyTakeover: return .copy(.takeover)
+        case .copyTakeover: return isReadOnlyMode ? .none : .copy(.takeover)
         case .copyResume: return .copy(.resume)
-        case .copyHandoffOnly: return .copy(.handoffOnly)
+        case .copyHandoffOnly: return isReadOnlyMode ? .none : .copy(.handoffOnly)
         case .awaitingThread: return .starting
         case .none: return .none
         }
@@ -66,7 +81,89 @@ extension DelegationItem {
         case "responding": return "REPLY"
         case "finalizing": return "FINAL"
         case "planning": return "PLAN"
+        case "calling_mcp": return "MCP"
+        case "searching_web": return "WEB"
         default: return nil
+        }
+    }
+}
+
+extension DelegationItem {
+    private var protectionKeys: (badge: String, note: String)? {
+        switch protectionState {
+        case .normal: return nil
+        case .quarantined: return ("delegationQuarantined", "delegationQuarantinedNote")
+        case .takeoverPending: return ("delegationTakeoverPending", "delegationTakeoverPendingNote")
+        case .stopUnconfirmed: return ("delegationStopUnconfirmed", "delegationStopUnconfirmedNote")
+        case .humanHeld: return ("delegationHumanHeld", "delegationHumanHeldNote")
+        case .handedBack: return ("delegationHandedBack", "delegationHandedBackNote")
+        case .malformed: return ("delegationUnverified", "delegationUnverifiedNote")
+        }
+    }
+
+    public var protectionBadgeKey: String? { protectionKeys?.badge }
+    public var protectionNoteKey: String? { protectionKeys?.note }
+
+    public var supportsTakeoverCopy: Bool {
+        if case .copyTakeover = actionCapability { return !protectionState.blocksMutatingCommands }
+        return false
+    }
+
+    public func codexLinkTooltipKey(harnessAllowsTakeover: Bool? = nil) -> String {
+        guard state == .running else { return "delegationCodexHelp" }
+        return (harnessAllowsTakeover ?? supportsTakeoverCopy) ? "delegationCodexRisk" : "delegationCodexViewOnly"
+    }
+
+    public var compactLineage: (prefixKey: String, shortJobId: String)? {
+        guard let lineage, SessionLogic.isSafeAgy2CodexJobId(lineage.sourceJobId) else { return nil }
+        let id = lineage.sourceJobId
+        let lower = id.lowercased()
+        guard !["secret", "token", "password", "api_key", "api-key", "credential"].contains(where: lower.contains),
+              !["sk-", "ghp_", "github_pat_", "xoxb-", "bearer", "akia"].contains(where: lower.hasPrefix) else { return nil }
+        let prefix = lineage.kind == .handoff ? "delegationHandoffFrom" : "delegationForkedFrom"
+        return (prefix, id.count <= 14 ? id : id.prefix(4) + "…" + id.suffix(6))
+    }
+
+    var hasCompactMetadata: Bool {
+        let metrics = effectiveDisplayTelemetry
+        return isReadOnlyMode || metrics?.contextWindowFillPct != nil || metrics?.compactionCount != nil
+    }
+
+    var handoffHintWithoutStrip: Bool {
+        !hasCompactMetadata && effectiveDisplayTelemetry?.handoffRecommended == true
+    }
+
+    /// Keep recommendations out of the visible strip. Format without narrowing untrusted numbers to Int32.
+    public func compactMetadata(localize: (String) -> String) -> (text: String, handoffRecommended: Bool) {
+        var parts: [String] = []
+        let metrics = effectiveDisplayTelemetry
+        if isReadOnlyMode { parts.append(localize("delegationReadOnly")) }
+        if let percent = metrics?.contextWindowFillPct {
+            parts.append(String(format: localize("delegationContextFmt"), percent.rounded()))
+        }
+        if let count = metrics?.compactionCount {
+            parts.append(String(format: localize("delegationCompactFmt"), Int64(count)))
+        }
+        return (parts.joined(separator: " · "), metrics?.handoffRecommended == true)
+    }
+
+    var readOnlyTakeoverNoteKey: String? {
+        guard isReadOnlyMode, !protectionState.blocksMutatingCommands else { return nil }
+        if supportsTakeoverCopy { return "delegationRiskTakeover" }
+        return drawerCopyActions.contains(.handoffOnly) ? "delegationRiskHandoffOnly" : nil
+    }
+}
+
+extension DelegationStreamPreviewEntry {
+    public var localizedSummaryKey: String? {
+        guard kind == .steer else { return nil }
+        switch summary {
+        case "steer.delivered": return "delegationSteerDelivered"
+        case "steer.not_observed": return "delegationSteerNotObserved"
+        case "steer.unverifiable": return "delegationSteerUnverifiable"
+        case "steer.pending": return "delegationSteerPending"
+        case "steer.failed": return "delegationSteerFailed"
+        default: return "delegationSteerUpdate"
         }
     }
 }
@@ -314,9 +411,18 @@ enum PilaLiveGeometry {
 }
 
 extension DelegationItem {
-    var pilaCopyActions: [LiveCopyAction] {
+    var pilaCopyActions: [LiveCopyAction] { drawerCopyActions }
+
+    func drawerCommand(preview: LiveCopyAction?) -> String? {
+        if let preview, let value = SessionLogic.resolvedCopyCommand(for: self, action: preview) { return value }
+        if protectionState.blocksMutatingCommands { return watchCommand }
+        return actionCapability.copyableCommand ?? handoffOnlyCommand ?? watchCommand ?? steerCommand
+    }
+
+    var drawerCopyActions: [LiveCopyAction] {
         var actions = [LiveCopyAction]()
         if watchCommand != nil { actions.append(.watch) }
+        guard !protectionState.blocksMutatingCommands else { return actions }
         if steerCommand != nil { actions.append(.steer) }
         switch actionCapability {
         case .copyTakeover: actions.append(.takeover)
@@ -337,13 +443,38 @@ extension DelegationItem {
         var fields = 1
         if !pilaModelLabel.isEmpty { fields += 1 }
         if workDir != nil { fields += 1 }
-        if !pilaCopyActions.isEmpty || handoffOnlyCommand != nil { fields += 1 }
+        if drawerCommand(preview: nil) != nil { fields += 1 }
         if timings?.pilaBootDuration != nil { fields += 1 }
         if waitOrigin?.minutes ?? 0 > 0 { fields += 1 }
         if isWorktree || managedWorktree || backend == "app-server" { fields += 1 }
         let navigation = 1 + (codexAvailable && codexThreadURL != nil ? 1 : 0) + (parentSessionKey == nil ? 0 : 1)
         let wraps = navigation + pilaCopyActions.count > 3
-        return PilaLiveGeometry.metrics.detailDrawerPt + Double(max(4, fields)) * 17 + (wraps ? 24 : 0)
+        let base = PilaLiveGeometry.metrics.detailDrawerPt + Double(max(4, fields)) * 17 + (wraps ? 24 : 0)
+        // Full-width register below the contact specimen, independent of the four-field minimum.
+        var extra = protectionBadgeKey == nil ? 0 : 3  // badge + two note lines
+        if hasCompactMetadata { extra += 1 }
+        if compactLineage != nil { extra += 1 }
+        if readOnlyTakeoverNoteKey != nil { extra += 3 }
+        return base + (extra == 0 ? 0 : PilaLiveGeometry.spacing + Double(extra) * 17)
+    }
+
+    func detailHeight(metrics: LiveLayoutHeightMetrics) -> Double {
+        // Keep the existing estimate for legacy drawers. For v2, include the
+        // other sections competing for space and each new row's 5pt stack gap.
+        guard hasV2HarnessContract || protectionBadgeKey != nil || hasCompactMetadata || compactLineage != nil else {
+            return metrics.detailDrawerPt
+        }
+        let actions = drawerCopyActions
+        var height = metrics.detailDrawerPt
+        if protectionBadgeKey != nil { height += 29 }
+        if hasCompactMetadata { height += 17 }
+        if compactLineage != nil { height += 17 }
+        if !actions.isEmpty { height += 60 } // chip row and two-line preview
+        if supportsTakeoverCopy || actions.contains(.handoffOnly) { height += 22 }
+        if workDir != nil || isWorktree || managedWorktree || backend == "app-server" { height += 18 }
+        if liveActivity != nil || errorSummary != nil { height += 26 }
+        if manifestDir != nil { height += 73 } // up to five tail entries
+        return height
     }
 }
 
@@ -351,6 +482,7 @@ public struct LiveProjection: Equatable, Sendable {
     public static let defaultVisibleOrdinaryChildrenPerParent = 2
     public static let overflowEstimatedHeightPt = 520
 
+    public let sourceAuthEpoch: UInt64?
     public let filter: SessionStatusFilter
     public let attentionGroups: [LiveRootGroupProjection]
     public let pilaAttentionKeys: [LiveRowKey]
@@ -370,6 +502,15 @@ public struct LiveProjection: Equatable, Sendable {
     public let hasAnyDelegation: Bool
     public let totalTopLevelCount: Int
     public let layoutSignature: LiveLayoutSignature
+
+    func fingerprint(for item: DelegationItem, command: String? = nil) -> DelegationActionFingerprint {
+        DelegationActionFingerprint(item: item, expectedCommand: command, sourceAuthEpoch: sourceAuthEpoch)
+    }
+
+    func orphanFingerprint(for key: SessionKey) -> DelegationActionFingerprint? {
+        guard sourceAuthEpoch != nil, let item = rootGroupByKey[key]?.orphanDelegation else { return nil }
+        return fingerprint(for: item)
+    }
 
     func pilaDetailPage(for row: LiveRowKey) -> (index: Int, count: Int) {
         guard case .delegation = row, let owner = parentKeyByRowKey[row] else { return (1, 1) }
@@ -417,8 +558,10 @@ public struct LiveProjection: Equatable, Sendable {
         layoutSignature: LiveLayoutSignature,
         attentionPassthroughRows: [LiveRelayPassthroughRow] = [],
         passthroughByKey: [DelegationKey: LiveRelayPassthroughRow] = [:],
-        pilaAttentionKeys: [LiveRowKey] = []
+        pilaAttentionKeys: [LiveRowKey] = [],
+        sourceAuthEpoch: UInt64? = nil
     ) {
+        self.sourceAuthEpoch = sourceAuthEpoch
         self.pilaAttentionKeys = pilaAttentionKeys
         self.attentionPassthroughRows = attentionPassthroughRows
         self.passthroughByKey = passthroughByKey
@@ -457,7 +600,8 @@ public struct LiveProjection: Equatable, Sendable {
         contextKeys _: Set<SessionKey> = [], // Kept for callers. Metadata fits within the fixed root row.
         codexAvailable: Bool = false,
         pilaContentBudget: Double? = nil,
-        registerFocused: Bool = false
+        registerFocused: Bool = false,
+        sourceAuthEpoch: UInt64? = nil
     ) -> LiveProjection {
         if visualMode == .pila {
             return buildPilaV41(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
@@ -465,14 +609,15 @@ public struct LiveProjection: Equatable, Sendable {
                 expandedOrphanKey: expandedOrphanKey, selectedRowKey: selectedRowKey,
                 revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
                 availableListHeightPt: availableListHeightPt, activeSources: activeSources,
-                codexAvailable: codexAvailable, pilaContentBudget: pilaContentBudget, registerFocused: registerFocused)
+                codexAvailable: codexAvailable, pilaContentBudget: pilaContentBudget, registerFocused: registerFocused,
+                sourceAuthEpoch: sourceAuthEpoch)
         }
         return project(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
             expandedMoreParents: expandedMoreParents, expandedDetailKey: expandedDetailKey,
             expandedOrphanKey: expandedOrphanKey, selectedRowKey: selectedRowKey,
             revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
             availableListHeightPt: availableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren,
-            activeSources: activeSources, visualMode: visualMode)
+            activeSources: activeSources, visualMode: visualMode, sourceAuthEpoch: sourceAuthEpoch)
     }
 
     public static func buildPilaV41(
@@ -492,7 +637,8 @@ public struct LiveProjection: Equatable, Sendable {
         contextKeys _: Set<SessionKey> = [], // Kept for callers. Metadata fits within the fixed root row.
         codexAvailable: Bool = false,
         pilaContentBudget: Double? = nil,
-        registerFocused: Bool = false
+        registerFocused: Bool = false,
+        sourceAuthEpoch: UInt64? = nil
     ) -> LiveProjection {
         project(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
             expandedMoreParents: expandedMoreParents, expandedDetailKey: expandedDetailKey,
@@ -500,7 +646,8 @@ public struct LiveProjection: Equatable, Sendable {
             revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
             availableListHeightPt: availableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren,
             activeSources: activeSources, visualMode: .pila, codexAvailable: codexAvailable,
-            pilaContentBudget: pilaContentBudget, registerFocused: registerFocused)
+            pilaContentBudget: pilaContentBudget, registerFocused: registerFocused,
+            sourceAuthEpoch: sourceAuthEpoch)
     }
 
     private static func project(
@@ -509,7 +656,8 @@ public struct LiveProjection: Equatable, Sendable {
         expandedOrphanKey: SessionKey?, selectedRowKey: LiveRowKey?, revealedDelegationKey: DelegationKey?,
         maxOrdinaryChildrenPerParent: Int, availableListHeightPt: Double?, usesLargeTypeForChildren: Bool,
         activeSources: Set<AgentSource>, visualMode: TelemetryVisualMode, codexAvailable: Bool = false,
-        pilaContentBudget: Double? = nil, registerFocused: Bool = false
+        pilaContentBudget: Double? = nil, registerFocused: Bool = false,
+        sourceAuthEpoch: UInt64? = nil
     ) -> LiveProjection {
         let cap = max(1, maxOrdinaryChildrenPerParent)
         let pila = visualMode == .pila
@@ -898,12 +1046,16 @@ public struct LiveProjection: Equatable, Sendable {
                 estHeight = height
             }
         } else {
+            let detail = expandedDetailKey.flatMap { delegationByKey[$0] }
+            let orphan = expandedOrphanKey.flatMap { rootGroupByKey[$0]?.orphanDelegation }
+            let drawerHeight = (activeDetailVisible ? detail?.detailHeight(metrics: metrics) ?? 0 : 0)
+                + (activeOrphanDetailVisible ? orphan?.detailHeight(metrics: metrics) ?? 0 : 0)
             estHeight = Double(sectionCount) * metrics.sectionHeaderPt
                 + Double(visibleParentCount) * metrics.parentRowPt
                 + Double(visibleCompactChildCount) * metrics.compactChildRowPt
                 + Double(visibleTallChildCount) * metrics.tallChildRowPt
                 + Double(moreRowCount) * metrics.moreRowPt
-                + ((activeDetailVisible || activeOrphanDetailVisible) ? metrics.detailDrawerPt : 0)
+                + drawerHeight
         }
         // hasAnyDelegation includes filtered-out groups and omits swarm-only roots.
         let hasTopology = visualMode == .pila && (!visibleRelays.isEmpty || rootGroupByKey.values.contains {
@@ -954,7 +1106,8 @@ public struct LiveProjection: Equatable, Sendable {
             layoutSignature: signature,
             attentionPassthroughRows: attentionRelays,
             passthroughByKey: Dictionary(uniqueKeysWithValues: visibleRelays.map { ($0.id, $0) }),
-            pilaAttentionKeys: attentionOrder
+            pilaAttentionKeys: attentionOrder,
+            sourceAuthEpoch: sourceAuthEpoch
         )
     }
 }
@@ -1068,7 +1221,7 @@ public enum SessionDeckEffect: Equatable, Sendable {
     case jumpToSession(String), openBlackBox(preferredMissionId: String?)
 
     // Stage 2 typed effects
-    case jumpToSessionKey(SessionKey)
+    case jumpToSessionKey(SessionKey, orphan: DelegationActionFingerprint? = nil)
     case revealRow(LiveRowKey)
     /// Carries full immutable fingerprint including expected command (P0-04).
     case copyDelegationCommand(fingerprint: DelegationActionFingerprint, action: LiveCopyAction)
@@ -1268,15 +1421,16 @@ public enum SessionDeckMachine {
             guard state.mode == .live,
                   projection.visibleDelegationKeys.contains(dk),
                   let item = projection.delegationByKey[dk] else { return [] }
+            guard !item.protectionState.blocksMutatingCommands || item.actionCapability == .jumpParent else { return [] }
             switch item.actionCapability {
             case .copyTakeover(let cmd):
-                return [.copyDelegationCommand(fingerprint: item.actionFingerprint(expectedCommand: cmd), action: .takeover)]
+                return [.copyDelegationCommand(fingerprint: projection.fingerprint(for: item, command: cmd), action: .takeover)]
             case .copyResume(let cmd):
-                return [.copyDelegationCommand(fingerprint: item.actionFingerprint(expectedCommand: cmd), action: .resume)]
+                return [.copyDelegationCommand(fingerprint: projection.fingerprint(for: item, command: cmd), action: .resume)]
             case .copyHandoffOnly(let cmd):
-                return [.copyDelegationCommand(fingerprint: item.actionFingerprint(expectedCommand: cmd), action: .handoffOnly)]
+                return [.copyDelegationCommand(fingerprint: projection.fingerprint(for: item, command: cmd), action: .handoffOnly)]
             case .jumpParent:
-                return item.parentSessionKey != nil ? [.focusDelegationParent(fingerprint: item.actionFingerprint)] : []
+                return item.parentSessionKey != nil ? [.focusDelegationParent(fingerprint: projection.fingerprint(for: item))] : []
             case .awaitingThread, .none:
                 return []
             }
@@ -1285,15 +1439,16 @@ public enum SessionDeckMachine {
             guard state.mode == .live,
                   projection.visibleDelegationKeys.contains(dk),
                   let item = projection.delegationByKey[dk],
+                  !item.protectionState.blocksMutatingCommands,
                   let cmd = item.handoffOnlyCommand else { return [] }
-            return [.copyDelegationCommand(fingerprint: item.actionFingerprint(expectedCommand: cmd), action: .handoffOnly)]
+            return [.copyDelegationCommand(fingerprint: projection.fingerprint(for: item, command: cmd), action: .handoffOnly)]
 
         case .requestDelegationReplay(let dk, let projection):
             guard state.mode == .live,
                   projection.visibleDelegationKeys.contains(dk),
                   let item = projection.delegationByKey[dk] else { return [] }
             // P0-04: Do NOT flip `state.mode = .blackBox` before live verification succeeds!
-            return [.openBlackBoxForDelegation(fingerprint: item.actionFingerprint)]
+            return [.openBlackBoxForDelegation(fingerprint: projection.fingerprint(for: item))]
 
         case .requestCopyCompact(let sk, let projection):
             guard state.mode == .live, projection.visibleRootKeys.contains(sk) else { return [] }
@@ -1360,7 +1515,7 @@ public enum SessionDeckMachine {
         case .root(let sk):
             guard projection.visibleRootKeys.contains(sk) else { return [] }
             setSelectedRow(&state, rowKey, scroll: false)
-            return [.jumpToSessionKey(sk)]
+            return [.jumpToSessionKey(sk, orphan: projection.orphanFingerprint(for: sk))]
         case .delegation(let dk):
             guard projection.visibleDelegationKeys.contains(dk) else { return [] }
             setSelectedRow(&state, rowKey, scroll: false)
