@@ -2,13 +2,9 @@ import SwiftUI
 
 struct PilaLiveDeckActions {
     let onSelectFilter: (SessionStatusFilter) -> Void
-    let onSelectDeckMode: (SessionDeckMode) -> Void
-    let onSelectRow: (LiveRowKey) -> Void
-    let onActivateRoot: (SessionKey) -> Void
-    let onActivateDelegation: (DelegationActionFingerprint) -> Void
-    let onRevealDelegation: (DelegationKey, SessionKey?) -> Void
+    let onActivateRow: (PilaRowActivation) -> Void
     let onToggleDetail: (DelegationKey) -> Void
-    let onToggleOrphanDetail: (SessionKey) -> Void
+    let onToggleOrphanDetail: (PilaRowActivation) -> Void
     let onExpandMore: (SessionKey) -> Void
     let onCollapseMore: (SessionKey) -> Void
     let onCopyCompact: (SessionKey) -> Void

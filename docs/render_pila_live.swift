@@ -3,7 +3,7 @@ import Combine
 
 // Align all pill centers at 52%. The single focused track is empty at 40%,
 // while the three-track version keeps the same bars highlighted at both positions.
-private func focusedReplay(progress: Double, single: Bool) -> ReplayStoreState {
+private func focusedReplay(progress: Double, single: Bool, live: Bool = false) -> ReplayStoreState {
     let kinds: [ReplaySegmentKind] = single ? [.verify] : [.verify, .humanWait, .retryLoop]
     let tracks = kinds.enumerated().map { index, kind in
         let id = ["verifier", "approval", "worker"][index]
@@ -22,7 +22,7 @@ private func focusedReplay(progress: Double, single: Bool) -> ReplayStoreState {
     let summary = ReplayMissionSummary(id: timeline.id, title: timeline.title, workspaceLabel: timeline.workspaceLabel,
         topology: timeline.topology, startedAt: demoDate.timeIntervalSince1970 - 100,
         lastActiveAt: demoDate.timeIntervalSince1970, durationSec: 100, trackCount: tracks.count,
-        stepCount: tracks.count, isLive: false)
+        stepCount: tracks.count, isLive: live)
     let focus = ReplayDelegationFocusResolution(delegationKey: .init(childSource: .codex, jobId: "verify", round: 1),
         trackId: tracks[0].id, beamId: "focus", timestampSec: progress * timeline.totalDurationSec, progress: progress)
     return ReplayStoreState(indexPhase: .loaded([summary], loadedAt: demoDate), timelinePhase: .loaded(timeline),
@@ -39,6 +39,14 @@ extension PilaRenderHarness {
             let live = fixture(.session)
             captureLocalized("session", live)
             capture("session-hover", live, hover: .livePreview)
+            live.sessionStore.liveTPS = .init(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [],
+                isWorking: true, shouldShowInNotch: false, thinkingSessionCount: 1)
+            capture("session-thinking", live)
+            live.sessionStore.liveTPS = .init(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: [0, 0],
+                                               isWorking: false)
+            capture("session-idle", live)
+            let pinned = relayFixture(count: 1, pinned: true)
+            validateLive(name: "session-done-pinned", suffix: "session-done-pinned", store: pinned, detail: nil)
             let compact = fixture(.session)
             compact.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.claudeCode]))
             capture("session-compact", compact)
@@ -65,6 +73,10 @@ extension PilaRenderHarness {
                 precondition(scrub.sessionStore.activeReplayDelegationFocus?.progress == progress)
                 capture("replay-scrub-" + suffix, scrub)
             }
+            for progress in [0.0, 0.5, 1.0] {
+                scrub.sessionStore.replayState = focusedReplay(progress: progress, single: true, live: true)
+                capture("replay-scrub-live-\(Int(progress * 100))", scrub)
+            }
             precondition(replayUpdates > 0)
             subscription.cancel()
 
@@ -76,6 +88,10 @@ extension PilaRenderHarness {
             replay.sessionStore.replayState = historicalReplay()
             validatePlaybackChannels(replay.sessionStore.replayState.timelinePhase.timeline!)
             capture("replay-history", replay)
+            var loading = historicalReplay()
+            loading.timelinePhase = .loading(missionId: "review", generation: 2)
+            replay.sessionStore.replayState = loading
+            capture("replay-timeline-loading", replay)
             replay.sessionStore.replayState = .init(indexPhase: .loading(cached: [], generation: 1))
             capture("replay-loading", replay)
             replay.sessionStore.replayState = .init(indexPhase: .loaded([], loadedAt: demoDate))
@@ -114,11 +130,12 @@ extension PilaRenderHarness {
     func validateLive(name: String, suffix: String, store: UsageStore, detail: DelegationKey?) {
         let loc = Localizer(language: store.language)
         let snapshot = store.sessionStore.liveSnapshot
-        let filter: SessionStatusFilter = detail == nil ? .all : .running
+        let filter: SessionStatusFilter = suffix == "session-done-pinned" ? .done : detail == nil ? .all : .running
         let projection = LiveProjection.build(
             resolution: snapshot.resolution, labels: snapshot.labels, doneUnseenKeys: snapshot.doneUnseenKeys,
             filter: filter, expandedDetailKey: detail, activeSources: store.dataSources.activeSources,
             visualMode: .pila, pilaContentBudget: contentBudget)
+        precondition(Set(projection.orderedRowKeys).count == projection.orderedRowKeys.count)
         precondition(projection.layoutSignature.hasExpandedDetail == (detail != nil))
         let signature = projection.layoutSignature
         let topology = PilaTopologyStripLayout.build(projection: projection, titlesByKey: snapshot.titlesByKey)
@@ -135,6 +152,9 @@ extension PilaRenderHarness {
                 .environment(\.agyTheme, AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch))
                 .environment(\.telemetryStaticRender, true)
                 .environment(\.displayScale, 2)
+            if (status == .done || status == .waiting) && preview.titlesByKey == snapshot.titlesByKey {
+                captureFilteredLive(status == .done ? name : "session-filtered-empty", deck: deck)
+            }
             let renderer = ImageRenderer(content: deck)
             renderer.scale = 2
             let measured = renderer.nsImage!.size
@@ -165,9 +185,15 @@ extension PilaRenderHarness {
             let count = suffix == "session-alerts" ? 12 : 1
             precondition(roots.isEmpty && children.count == count && projection.filterCounts.waiting == count)
             precondition(projection.attentionPassthroughRows.count == count)
+        case "session-done-pinned":
+            let pinned = projection.attentionPassthroughRows.first!
+            precondition(projection.orderedRowKeys == [pinned.rowKey, .root(roots[0])])
+            precondition(!projection.visibleRootKeys.contains(pinned.parentSessionKey))
+            precondition(projection.parentKeyByRowKey[pinned.rowKey] == pinned.parentSessionKey)
+            precondition(pinned.item.childSource.badgeCode == "CDX" && projection.filterCounts.done == 1)
         case "session-empty": precondition(roots.isEmpty && children.isEmpty && projection.filteredLiveCount == 0)
         default:
-            precondition(roots.count == (signature.hasPilaTopology && detail == nil ? 3 : 1))
+            precondition(roots.count == (signature.hasPilaTopology ? (detail == nil ? 3 : 2) : 1))
             precondition(children.count == (signature.hasPilaTopology ? 1 : 0))
         }
         var titleCases = [roots]
@@ -221,9 +247,10 @@ private func historicalReplay() -> ReplayStoreState {
 
 extension PilaRenderHarness {
     /// Publish through the same scan callback as populateSessions, with no monitor or timer started.
-    private func relayFixture(count: Int) -> UsageStore {
+    private func relayFixture(count: Int, pinned: Bool = false) -> UsageStore {
         let store = fixture(.session)
-        store.setPreviewMultiSource(state: .init(enabledSources: demoSources, activeSources: [.codex]))
+        store.setPreviewMultiSource(state: .init(enabledSources: demoSources,
+                                                  activeSources: pinned ? [.antigravity, .codex] : [.codex]))
         let sessions = store.sessionStore
         let parent = SessionInfo(pid: 1, sessionId: "owner", cwd: "/Keel", status: .busy)
         let items: [DelegationItem] = (0..<count).map { i in
@@ -240,7 +267,8 @@ extension PilaRenderHarness {
             }
             return item
         }
-        let resolution = DelegationResolution(sessions: count == 0 ? [] : [parent],
+        let done = SessionInfo(pid: 2, sessionId: "finished", cwd: "/Keel", status: .idle, title: "Export complete")
+        let resolution = DelegationResolution(sessions: count == 0 ? [] : pinned ? [parent, done] : [parent],
             delegationsByParent: count == 0 ? [:] : [parent.sessionKey: items],
             itemByKey: Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0) }))
         guard let monitor = Mirror(reflecting: sessions).children.compactMap({ $0.value as? SessionMonitor }).first,
@@ -248,29 +276,75 @@ extension PilaRenderHarness {
             fatalError("SessionMonitor preview callback unavailable")
         }
         publish(SessionScan(scannedAt: demoDate.timeIntervalSince1970, sessions: resolution.sessions,
-                            resolution: resolution, labels: [:], enabledSources: demoSources,
+                            resolution: resolution, labels: [:], doneUnseenKeys: pinned ? [done.sessionKey] : [],
+                            enabledSources: demoSources,
                             sourceAuthEpoch: sessions.liveSnapshot.sourceAuthEpoch))
         precondition(sessions.liveSnapshot.resolution == resolution)
         return store
     }
 
+    private struct FilteredLiveMetadata: Encodable {
+        let palette: String
+        let scale = 2
+        var faces = [PilaFaceRegistry.Record]()
+        var orbs = [PilaOrbRegistry.Record]()
+        var accents = [PilaAccentRegistry.Record]()
+    }
+
+    // The shared panel fixture accepts only ALL and RUN. Capture the same
+    // SessionTabView directly for DONE and the filtered-empty reset card.
+    private func captureFilteredLive(_ suffix: String, deck: some View) {
+        let name = (notch ? "notch-pila-" : "pila-") + suffix
+        let theme = AGYTheme(visualMode: .pila, colorScheme: dark ? .dark : .light, isNotch: notch)
+        let page = deck.background(theme.pila.canvas)
+        var candidates = [PilaOrbCandidate]()
+        let probe = ImageRenderer(content: page.overlayPreferenceValue(PilaOrbCandidatesKey.self) { values in
+            let _ = candidates = values
+            Color.clear
+        })
+        probe.scale = 2
+        precondition(probe.cgImage != nil)
+        let grants = PilaOrbBudget.grants(for: candidates)
+        var meta = FilteredLiveMetadata(palette: notch ? "notch" : dark ? "dark" : "light")
+        let capture = page.environment(\.pilaOrbGrants, grants)
+            .overlayPreferenceValue(PilaFaceRegistry.self) { values in
+                let _ = meta.faces = values
+                Color.clear
+            }
+            .overlayPreferenceValue(PilaOrbRegistry.self) { values in
+                let _ = meta.orbs = values
+                Color.clear
+            }
+            .overlayPreferenceValue(PilaAccentRegistry.self) { values in
+                let _ = meta.accents = values
+                Color.clear
+            }
+        let size = render(name, capture, to: dir, maxHeightBudget: budget)
+        precondition(size.height <= budget && Set(meta.orbs.map(\.id)) == grants)
+        let path = URL(fileURLWithPath: dir).appendingPathComponent(name + ".png.pila-meta.json")
+        try! JSONEncoder().encode(meta).write(to: path, options: .atomic)
+    }
+
     private func validateSelectors() {
         for language in AppLanguage.allCases {
             let local = Localizer(language: language)
-            let title = PilaType.title.text(local("pilaLiveThroughput"), language: language).fixedSize()
+            let title = PilaType.title.text(local("pilaLiveFlow"), language: language).fixedSize()
             let width = ImageRenderer(content: title).nsImage!.size.width
-            print("Throughput \(language.rawValue) \(width)pt")
-            precondition(width <= 146)
-            let selector = PilaTypeSelector(options: SessionStatusFilter.allCases, selection: .waiting,
-                counts: [.all: 999, .running: 999, .waiting: 999, .done: 999], onSelect: { _ in }) {
-                switch $0 {
-                case .all: local("filterAll")
-                case .running: local("filterRunning")
-                case .waiting: local("filterWaiting")
-                case .done: local("filterDone")
-                }
-            }.frame(width: 352).environment(\.telemetryStaticRender, true).environment(\.localizer, local)
-            precondition(ImageRenderer(content: selector).nsImage!.size.height == 28)
+            print("Flow \(language.rawValue) \(width)pt")
+            precondition(width <= 52 && width + 8 + 22 <= 146)
+            for count in [0, 9, 10, 99, 100, 999] {
+                let selector = PilaTypeSelector(options: SessionStatusFilter.allCases, selection: .waiting,
+                    counts: [.all: count, .running: count, .waiting: count, .done: count],
+                    fixedCountWidth: true, onSelect: { _ in }) {
+                    switch $0 {
+                    case .all: local("filterAll")
+                    case .running: local("filterRunning")
+                    case .waiting: local("filterWaiting")
+                    case .done: local("filterDone")
+                    }
+                }.frame(width: 352).environment(\.telemetryStaticRender, true).environment(\.localizer, local)
+                precondition(ImageRenderer(content: selector).nsImage!.size.height == 28)
+            }
         }
     }
 }

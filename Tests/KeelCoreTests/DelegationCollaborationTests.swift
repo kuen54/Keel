@@ -5,6 +5,38 @@ import Testing
 @Suite("Phase 2 — AGY ↔ Codex Delegation, Live Activity & Cross-Harness Replay")
 struct DelegationCollaborationTests {
 
+    @Test func pilaMixedAttentionMovesRowsBeforeWorkspaceNavigation() throws {
+        let owner = Self.makeSession(id: "owner")
+        let waiting = Self.makeSession(id: "waiting", status: .waiting)
+        let done = Self.makeSession(id: "done", status: .idle)
+        let key = DelegationKey(childSource: .codex, jobId: "failed", round: 4)
+        let child = DelegationItem(key: key, parentSessionKey: owner.sessionKey, childSource: .codex, round: 4,
+                                   state: .failed, kind: .faultRecord, urgency: .error)
+        let resolution = DelegationResolution(sessions: [owner, waiting, done],
+            delegationsByParent: [owner.sessionKey: [child, child]], itemByKey: [key: child])
+        for filter in SessionStatusFilter.allCases {
+            let p = LiveProjection.buildPilaV41(resolution: resolution, labels: [:],
+                                                 doneUnseenKeys: [done.sessionKey], filter: filter)
+            #expect(p.orderedRowKeys.first == .delegation(key))
+            #expect(p.pilaAttentionKeys.first == .delegation(key))
+            #expect(Set(p.orderedRowKeys).count == p.orderedRowKeys.count)
+            #expect(p.rootGroupByKey[owner.sessionKey]?.allChildren.isEmpty != false)
+            #expect(p.workspaceSections.flatMap(\.passthroughRows).isEmpty)
+            #expect(p.pilaAttentionKeys.contains(.root(waiting.sessionKey)) == (filter == .all || filter == .waiting))
+            if filter == .done {
+                #expect(p.orderedRowKeys == [.delegation(key), .root(done.sessionKey)])
+                #expect(p.layoutSignature.pilaListHeightPt == 10 + 65 + 21 + 24 + 33 + 34)
+            }
+            var deck = SessionDeckState(filter: filter)
+            for row in p.orderedRowKeys {
+                SessionDeckMachine.reduce(&deck, event: .moveSelectionRow(delta: 1, projection: p))
+                #expect(deck.selectedRowKey == row)
+            }
+        }
+        let legacy = LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [done.sessionKey], filter: .done)
+        #expect(legacy.orderedRowKeys == [.root(done.sessionKey)])
+    }
+
     // MARK: - Helpers
 
     private static let baseEpoch: Double = 1_780_000_000 // 2026-06-01T...

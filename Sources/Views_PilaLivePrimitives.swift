@@ -13,6 +13,9 @@ struct PilaReplayDeck: View {
     let hover: ReplayWaterfallHoverModel
     @Binding var folded: Bool
     @FocusState private var scrubFocused: Bool
+    @FocusState private var trackFocused: String?
+    @State private var hoveredCard: Card?
+    private enum Card { case mission, waterfall }
     let active, reduceMotion: Bool
     let select: (String) -> Void
     let retry: () -> Void
@@ -26,6 +29,13 @@ struct PilaReplayDeck: View {
 
     private var summary: ReplayMissionSummary? {
         current.flatMap { missions.indices.contains($0) ? missions[$0] : nil }
+    }
+
+    private var lamp: PilaOrbCandidate? { phase.pilaMissionLamp(isLive: summary?.isLive == true) }
+
+    private func hoverCard(_ card: Card, inside: Bool) {
+        if inside { hoveredCard = card }
+        else if hoveredCard == card { hoveredCard = nil }
     }
 
     private var noticeText: String? {
@@ -42,7 +52,7 @@ struct PilaReplayDeck: View {
                 PilaSkeletonCard(title: loc("replayLoadingIndex"), faceId: "replay-index-loading")
             } else {
                 if phase.timeline != nil || !missions.isEmpty {
-                    PilaCard(tone: .cool, faceId: "replay-mission", kind: .register) {
+                    PilaCard(tone: .cool, faceId: phase.timeline == nil ? "replay-mission-loading" : "replay.mission", kind: .register) {
                         VStack(alignment: .leading, spacing: 0) {
                             missionHeader
                             if let tl = phase.timeline {
@@ -54,16 +64,18 @@ struct PilaReplayDeck: View {
                             }
                         }
                     }
+                    .modifier(PilaReplayCardHover(isStatic: isStatic) { hoverCard(.mission, inside: $0) })
                 }
                 switch phase {
                 case .loaded(let timeline):
                     let index = timer.index(for: timeline)
                     PilaReplayWaterfall(index: index, timer: timer, hover: hover, focus: focus,
-                                        folded: folded && index.canFoldEpisodes, toggle: {
+                                        trackFocus: $trackFocused, folded: folded && index.canFoldEpisodes, toggle: {
                         CraftEngine.shared.perform(.tabDetent, enabled: haptics && !isStatic)
                         hover.clear()
                         folded.toggle()
                     }, seek: { seek($0, timeline) }, seekTrack: { seekTrack($0, timeline) })
+                    .modifier(PilaReplayCardHover(isStatic: isStatic) { hoverCard(.waterfall, inside: $0) })
                     .id(timeline.id)
                 case .loading:
                     PilaSkeletonCard(title: loc("replayLoadingTimeline"), faceId: "replay-loading")
@@ -77,8 +89,10 @@ struct PilaReplayDeck: View {
                     }
                 }
             }
-            PilaType.micro.text(loc("replayColophonHint"), language: loc.language)
-                .foregroundStyle(theme.pila.inkMuted).frame(height: 14)
+            if !isStatic, phase.timeline != nil, scrubFocused || trackFocused != nil || hoveredCard != nil {
+                PilaType.micro.text(loc("replayColophonHint"), language: loc.language)
+                    .foregroundStyle(theme.pila.inkMuted).frame(height: 14)
+            }
         }
         .foregroundStyle(theme.pila.ink)
         .focusedValue(\.telemetryAction, true)
@@ -93,9 +107,6 @@ struct PilaReplayDeck: View {
         let title = tl?.title ?? summary?.title ?? loc("sessionUntitled")
         let count = tl?.tracks.count ?? summary?.trackCount
         let live = summary?.isLive == true
-        let candidate = PilaOrbCandidate(id: live ? "replay-live-cursor" : "replay-archive-orb",
-                                         priority: live ? .p2 : .p4, semantic: live ? .blue : .indigo,
-                                         faceId: "replay-mission")
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .top, spacing: 8) {
                 PilaType.title.text(title, language: loc.language)
@@ -105,8 +116,9 @@ struct PilaReplayDeck: View {
                     PilaBadgeKey(text: topology.badgeCode).padding(.top, 5)
                 }
                 if live { PilaBadgeKey(text: loc("replayLivePill")).padding(.top, 5) }
-                if tl != nil, summary != nil { PilaOrb(candidate: candidate).padding(.top, 3) }
+                if let lamp, lamp.role == .lamp { PilaOrb(candidate: lamp, role: .lamp).padding(.top, 1) }
             }
+            .pilaFirstLine()
             HStack(spacing: 6) {
                 let countText = count.map { $0 == 1 ? loc("pilaLiveAgent") : String(format: loc("replayAgentsUnitFmt"), $0) }
                 let label = [loc("delegationReplayShort"), countText].compactMap { $0 }.joined(separator: " // ")
@@ -195,7 +207,8 @@ struct PilaReplayDeck: View {
                         }
                     }
                     if duration > 0 {
-                        PilaPlayhead(cursor: timer.cursor, scrubber: true)
+                        PilaPlayhead(cursor: timer.cursor, scrubber: true,
+                                     lamp: lamp?.role == .focalLamp ? lamp : nil)
                         if !isStatic {
                             ReplayReadout(channel: timer.clock) { seconds in
                                 Color.clear.contentShape(Rectangle()).pointingCursor("pila-replay-scrub")
@@ -250,6 +263,16 @@ struct PilaReplayDeck: View {
     }
 }
 
+private struct PilaReplayCardHover: ViewModifier {
+    let isStatic: Bool
+    let update: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if isStatic { content }
+        else { content.onHover(perform: update).onDisappear { update(false) } }
+    }
+}
+
 private struct PilaReplayButton: View {
     let kind: PilaDotGlyphKind
     let label: String
@@ -259,34 +282,39 @@ private struct PilaReplayButton: View {
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let glyph = PilaDotGlyph(kind: kind, size: 16).frame(width: 24, height: 24)
-        Group {
-            if enabled { glyph }
-            else { theme.pila.inkMuted.frame(width: 24, height: 24).mask(glyph) }
-        }
-        .modifier(TelemetryStaticSafeActionModifier(isStaticRender: isStatic, cursorToken: nil, enabled: enabled,
-                  helpText: label, a11yLabel: label, isSelected: false, onHoverChanged: nil, onActivate: action))
-        .disabled(!enabled)
+        PilaDotGlyph(kind: kind, size: 18, tint: enabled ? theme.pila.ink : theme.pila.inkMuted)
+            .frame(width: 24, height: 24)
+            .modifier(TelemetryStaticSafeActionModifier(isStaticRender: isStatic, cursorToken: nil, enabled: enabled,
+                      helpText: label, a11yLabel: label, isSelected: false, onHoverChanged: nil, onActivate: action))
+            .disabled(!enabled)
     }
 }
 
 private struct PilaPlayhead: View {
     let cursor: ReplayValue<Double>
     var scrubber = false
+    var lamp: PilaOrbCandidate?
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        ReplayReadout(channel: cursor) { progress in
-            Canvas { ctx, size in
-                let x = min(size.width - 2, max(2, size.width * progress))
-                let ink = theme.pila.ink
-                if scrubber {
-                    let y = size.height / 2
-                    ctx.strokeLine(CGPoint(x: 0, y: y), CGPoint(x: size.width * progress, y: y), color: ink, lineWidth: 1.5)
-                }
+        GeometryReader { proxy in
+            ReplayReadout(channel: cursor) { progress in
+                let x = min(proxy.size.width - 2, max(2, proxy.size.width * progress))
                 let top: CGFloat = scrubber ? 5 : 2
-                ctx.strokeLine(CGPoint(x: x, y: top), CGPoint(x: x, y: size.height - 2), color: ink, lineWidth: 0.75)
-                ctx.fill(Path(ellipseIn: pilaCircle(x, top, 4)), with: .color(ink))
+                Canvas { ctx, size in
+                    let ink = theme.pila.ink
+                    if scrubber {
+                        let y = size.height / 2
+                        ctx.strokeLine(CGPoint(x: 0, y: y), CGPoint(x: size.width * progress, y: y), color: ink, lineWidth: 1.5)
+                    }
+                    ctx.strokeLine(CGPoint(x: x, y: top), CGPoint(x: x, y: size.height - 2), color: ink, lineWidth: 0.75)
+                    if lamp == nil { ctx.fill(Path(ellipseIn: pilaCircle(x, top, 4)), with: .color(ink)) }
+                }
+                .overlay {
+                    if let lamp {
+                        PilaOrb(candidate: lamp, role: .focalLamp).position(x: x, y: top)
+                    }
+                }
             }
         }
         .allowsHitTesting(false)
@@ -335,6 +363,7 @@ private struct PilaReplayWaterfall: View {
     let timer: ReplayTimelineBox
     @ObservedObject var hover: ReplayWaterfallHoverModel
     let focus: ReplayDelegationFocusResolution?
+    let trackFocus: FocusState<String?>.Binding
     let folded: Bool
     let toggle: () -> Void
     let seek: (Double) -> Void
@@ -449,6 +478,7 @@ private struct PilaReplayWaterfall: View {
 
     private func trackRow(_ track: ReplayTrack) -> some View {
         let current = selected == track.id
+        let hovering = target?.trackId == track.id
         let cost = track.isSyntheticManifestOnly ? "—" : formatCostTabular(track.estimatedCostUSD)
         let type: PilaType = current ? .emphasis : .value
         let name = index.hasCrossHarnessTracks ? "\(track.source.badgeCode) · \(track.name)" : track.name
@@ -484,9 +514,9 @@ private struct PilaReplayWaterfall: View {
             type.text(cost).fixedSize().frame(width: 58, alignment: .trailing)
         }
         .frame(height: 24)
-        .foregroundStyle(selected == nil || current ? theme.pila.ink : theme.pila.inkQuiet)
+        .foregroundStyle(hovering || current || selected == nil || trackFocus.wrappedValue == track.id ? theme.pila.ink : theme.pila.inkQuiet)
         .background {
-            if target?.trackId == track.id { RoundedRectangle(cornerRadius: 6).fill(theme.pila.hoverWash) }
+            if hovering { RoundedRectangle(cornerRadius: 6).fill(theme.pila.hoverWash) }
         }
         return Group {
             if isStatic { visual }
@@ -498,6 +528,7 @@ private struct PilaReplayWaterfall: View {
                         pinned = track.id
                         seekTrack(track.id)
                     })
+                    .focused(trackFocus, equals: track.id)
             }
         }
     }

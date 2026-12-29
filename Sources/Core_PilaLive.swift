@@ -477,8 +477,11 @@ public struct PilaTopologyStripLayout: Hashable, Sendable {
         }
 
         let groups = projection.attentionGroups + projection.workspaceSections.flatMap(\.groups)
+        let relays = projection.attentionPassthroughRows + projection.workspaceSections.flatMap(\.passthroughRows)
+        let clusters = Dictionary(grouping: relays, by: \.parentSessionKey)
         for group in groups {
-            var items = group.allChildren
+            // A promoted standalone alert still belongs to its visible parent's track.
+            var items = (clusters[group.id]?.map(\.item) ?? []) + group.allChildren
             if let orphan = group.orphanDelegation, !items.contains(where: { $0.key == orphan.key }) {
                 items.append(orphan)
             }
@@ -491,9 +494,7 @@ public struct PilaTopologyStripLayout: Hashable, Sendable {
 
         // A filtered parent may have children in both attention and workspace sections.
         // Preserve first appearance and never expose a clickable filtered root.
-        let relays = projection.attentionPassthroughRows + projection.workspaceSections.flatMap(\.passthroughRows)
-        let clusters = Dictionary(grouping: relays, by: \.parentSessionKey)
-        var visited = Set<SessionKey>()
+        var visited = projection.visibleRootKeys
         for row in relays where visited.insert(row.parentSessionKey).inserted {
             let items = clusters[row.parentSessionKey]?.map(\.item) ?? []
             appendTrack(row.parentSession, title: row.viaSource.displayName, tone: .idle, items: items, relay: true)
@@ -596,8 +597,25 @@ extension LiveTPSSnapshot {
     var pilaStreamCandidate: PilaOrbCandidate? {
         let live = pilaPresentation
         guard live.isWorking, !live.isPrefillThinking, live.currentTPS.isFinite, live.currentTPS > 0,
-              live.sparkline.contains(where: { $0.isFinite && $0 > 0 }) else { return nil }
-        return .init(id: "live-stream-frontier", priority: .p2, semantic: .blue, faceId: "live-halftone")
+              live.sparkline.suffix(8).contains(where: { $0.isFinite && $0 > 0 }) else { return nil }
+        return .init(id: "live-stream-frontier", role: .focalLamp, priority: .p2, semantic: .blue,
+                     faceId: "live.deck.field", cardId: "live.deck")
+    }
+
+    var pilaDeckLamp: PilaOrbCandidate {
+        if let stream = pilaStreamCandidate { return stream }
+        return .init(id: "live-deck-lamp", role: .lamp, priority: .p4,
+                     semantic: pilaPresentation.isPrefillThinking ? .blue : .mint,
+                     faceId: "live.deck", cardId: "live.deck")
+    }
+
+    var pilaFlowValue: String {
+        let live = pilaPresentation
+        if live.sparkline.isEmpty || live.isPrefillThinking { return "—" }
+        guard live.pilaStreamCandidate != nil else { return "0 T/S" }
+        let rate = live.currentTPS
+        if rate < 0.1 { return "<0.1 T/S" }
+        return String(format: rate < 1000 ? "%.1f T/S" : "%.0f T/S", rate)
     }
 }
 
@@ -613,16 +631,18 @@ extension LiveRowKey {
 }
 
 extension PilaLiveAlert {
-    func candidate(for row: LiveRowKey, faceId: String, specificity: Int, order: Int) -> PilaOrbCandidate {
-        let severity: Int
+    var severity: Int {
         switch self {
-        case .error: severity = 4
-        case .stalled: severity = 3
-        case .confirm, .input: severity = 2
-        case .waiting: severity = 1
+        case .error: 4
+        case .stalled: 3
+        case .confirm, .input: 2
+        case .waiting: 1
         }
+    }
+
+    func candidate(for row: LiveRowKey, faceId: String, specificity: Int, order: Int) -> PilaOrbCandidate {
         let key = row.pilaAlertKey
-        return .init(id: "\(key)-\(specificity)", priority: .p1, semantic: severity >= 3 ? .coral : .rose,
+        return .init(id: "\(key)-\(specificity)", role: .inline, priority: .p1, semantic: severity >= 3 ? .coral : .rose,
                      faceId: faceId, dedupKey: key, specificity: specificity,
                      rank: severity * 1_000_000 - min(999_999, max(0, order)))
     }

@@ -2,6 +2,9 @@ import Foundation
 
 let i18nPilaLive: [AppLanguage: [String: String]] = [
     .en: [
+        "pilaLiveFlow": "Flow",
+        "pilaLiveSessions": "SESSIONS",
+        "pilaLiveAttention": "ATTENTION",
         "pilaLiveThroughput": "Throughput",
         "pilaLiveGlobal": "GLOBAL",
         "pilaLiveSending": "SENDING",
@@ -45,6 +48,9 @@ let i18nPilaLive: [AppLanguage: [String: String]] = [
         "pilaLiveSingleTrack": "1 TRACK",
     ],
     .zhHans: [
+        "pilaLiveFlow": "吞吐",
+        "pilaLiveSessions": "会话",
+        "pilaLiveAttention": "等待处理",
         "pilaLiveThroughput": "吞吐量",
         "pilaLiveGlobal": "全局",
         "pilaLiveSending": "输出中",
@@ -88,6 +94,9 @@ let i18nPilaLive: [AppLanguage: [String: String]] = [
         "pilaLiveSingleTrack": "1 条轨道",
     ],
     .zhHant: [
+        "pilaLiveFlow": "吞吐",
+        "pilaLiveSessions": "對話",
+        "pilaLiveAttention": "等待處理",
         "pilaLiveThroughput": "吞吐量",
         "pilaLiveGlobal": "全域",
         "pilaLiveSending": "輸出中",
@@ -131,6 +140,9 @@ let i18nPilaLive: [AppLanguage: [String: String]] = [
         "pilaLiveSingleTrack": "1 條軌道",
     ],
     .ja: [
+        "pilaLiveFlow": "流量",
+        "pilaLiveSessions": "セッション",
+        "pilaLiveAttention": "要確認",
         "pilaLiveThroughput": "出力速度",
         "pilaLiveGlobal": "全体",
         "pilaLiveSending": "出力中",

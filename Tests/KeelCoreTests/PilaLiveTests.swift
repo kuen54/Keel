@@ -195,9 +195,9 @@ extension PilaFoundationTests {
         #expect(!running.hasPilaTopology)
         #expect(all.viewportHeightBucket == 0)
         #expect(running.viewportHeightBucket == all.viewportHeightBucket)
-        #expect(running.pilaListHeightPt == 145)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 234)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 234)
+        #expect(running.pilaListHeightPt == 130)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) == 174)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: false) == 174)
     }
 
     @Test func topology() throws {
@@ -276,7 +276,7 @@ struct PilaV4LiveTests {
     }
 
     private func field(_ input: LiveTPSSnapshot) -> PilaHalftonePathLayout {
-        .build(snapshot: input, width: 190, height: 168, bleed: true)
+        .build(snapshot: input, width: 190, height: 136, bleed: true)
     }
 
     @Test func quietGuard() {
@@ -305,7 +305,7 @@ struct PilaV4LiveTests {
             #expect(path.sampleCount == min(n, 20))
             #expect(path.nodes.count == min(n, 8))
             #expect(path.nodes.last?.x == 172)
-            #expect(path.nodes.allSatisfy { (18...172).contains($0.x) && (18...150).contains($0.y) })
+            #expect(path.nodes.allSatisfy { (18...172).contains($0.x) && (18...118).contains($0.y) })
             // Equal TPS steps still have equal spacing after vertical recentering.
             let steps = zip(path.nodes, path.nodes.dropFirst()).map { $0.y - $1.y }
             #expect(steps.allSatisfy { $0 > 0 && abs($0 - steps[0]) < 1e-9 })
@@ -321,6 +321,22 @@ struct PilaV4LiveTests {
         let stream = try #require(snapshot([1]).pilaStreamCandidate)
         #expect(stream == snapshot([56, 3, 99], current: 99).pilaStreamCandidate)
         #expect(stream.priority == .p2 && stream.semantic == .blue)
+        #expect(stream.role == .focalLamp && stream.faceId == "live.deck.field" && stream.cardId == "live.deck")
+        #expect(snapshot([42.6], current: 42.6).pilaFlowValue == "42.6 T/S")
+        #expect(snapshot([0.09], current: 0.09).pilaFlowValue == "<0.1 T/S")
+        let thinking = snapshot([2], thinking: true)
+        #expect(thinking.pilaFlowValue == "—" && thinking.pilaDeckLamp.semantic == .blue)
+        let idle = snapshot([2], working: false)
+        #expect(idle.pilaFlowValue == "0 T/S" && idle.pilaDeckLamp.semantic == .mint)
+        let old = snapshot([45] + Array(repeating: 0, count: 8))
+        #expect(!field(old).isActive && old.pilaStreamCandidate == nil)
+        #expect(LiveTPSSnapshot.idle.pilaFlowValue == "—")
+        for input in [thinking, idle, .idle, old] {
+            let lamp = input.pilaDeckLamp
+            #expect(lamp.role == .lamp && lamp.priority == .p4)
+            #expect(lamp.faceId == "live.deck" && lamp.cardId == stream.cardId)
+            #expect(PilaOrbBudget.grants(for: [lamp, stream]) == [stream.id])
+        }
         let key = LiveRowKey.delegation(.init(childSource: .codex, jobId: "same", round: 2))
         let other = LiveRowKey.delegation(.init(childSource: .codex, jobId: "same", round: 3))
         #expect(key.pilaAlertKey != other.pilaAlertKey)
@@ -329,6 +345,7 @@ struct PilaV4LiveTests {
         let tab = PilaLiveAlert.confirm.candidate(for: key, faceId: "tab", specificity: 1, order: 0)
         let later = PilaLiveAlert.input.candidate(for: other, faceId: "second", specificity: 3, order: 2)
         let fault = PilaLiveAlert.error.candidate(for: other, faceId: "second", specificity: 3, order: 9)
+        #expect(row.role == .inline && row.role.layoutSize == 14 && row.priority == .p1)
         #expect(row.semantic == .rose && fault.semantic == .coral)
         #expect(PilaOrbBudget.grants(for: [tab, preview]) == [preview.id])
         #expect(PilaOrbBudget.grants(for: [later, stream, tab, preview, row]) == [row.id, stream.id])

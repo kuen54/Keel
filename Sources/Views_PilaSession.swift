@@ -21,13 +21,18 @@ extension PilaLiveRenderSnapshot {
 
 private struct PilaLiveRows {
     let visibility: LiveSourceVisibility
-    let onPreviewReveal: (PilaPreviewReveal) -> Void
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let hoverBox: SessionHoverBox?
     let copyFeedbackBox: LiveCopyFeedbackBox?
 
-    let order: [LiveRowKey: Int]
+    func activation(_ row: LiveRowKey) -> PilaRowActivation {
+        .init(row: row, projection: snapshot.projection, epoch: snapshot.sourceAuthEpoch, visibility: visibility)
+    }
+
+    @MainActor func activate(_ row: LiveRowKey) {
+        router.actions.onActivateRow(activation(row))
+    }
 
     func alert(_ row: LiveRowKey) -> (PilaLiveAlert, EvidencedWaitOrigin?)? {
         let projection = snapshot.projection
@@ -58,10 +63,10 @@ private struct PilaLiveRows {
 
 struct PilaLiveRenderedView: View, Equatable {
     let visibility: LiveSourceVisibility
-    let onPreviewReveal: (PilaPreviewReveal) -> Void
     let snapshot: PilaLiveRenderSnapshot
     let router: PilaLiveRouter
     let tpsChannel: PilaLiveTPSChannel
+    let registerFocus: FocusState<Bool>.Binding
     let hoverBox: SessionHoverBox?
     let copyFeedbackBox: LiveCopyFeedbackBox?
     @Environment(\.localizer) private var loc
@@ -72,9 +77,9 @@ struct PilaLiveRenderedView: View, Equatable {
     init(snapshot: PilaLiveRenderSnapshot, router: PilaLiveRouter, tpsChannel: PilaLiveTPSChannel,
          hoverBox: SessionHoverBox? = nil, copyFeedbackBox: LiveCopyFeedbackBox? = nil,
          visibility: LiveSourceVisibility? = nil,
-         onPreviewReveal: @escaping (PilaPreviewReveal) -> Void) {
+         registerFocus: FocusState<Bool>.Binding) {
         self.visibility = visibility ?? LiveSourceVisibility(active: snapshot.context.effectiveUsageSources)
-        self.onPreviewReveal = onPreviewReveal
+        self.registerFocus = registerFocus
         self.snapshot = snapshot
         self.router = router
         self.tpsChannel = tpsChannel
@@ -89,34 +94,22 @@ struct PilaLiveRenderedView: View, Equatable {
     }
 
     private var input: PilaLiveRows {
-        .init(visibility: visibility, onPreviewReveal: onPreviewReveal, snapshot: snapshot,
-              router: router, hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox,
-              order: Dictionary(uniqueKeysWithValues: snapshot.projection.orderedRowKeys.enumerated().map { ($1, $0) }))
+        .init(visibility: visibility, snapshot: snapshot, router: router,
+              hoverBox: hoverBox, copyFeedbackBox: copyFeedbackBox)
+    }
+
+    private func filterLabel(_ filter: SessionStatusFilter) -> String {
+        switch filter {
+        case .all: loc("filterAll")
+        case .running: loc("filterRunning")
+        case .waiting: loc("filterWaiting")
+        case .done: loc("filterDone")
+        }
     }
 
     var body: some View {
         let p = snapshot.projection
-        let rows = input
         VStack(spacing: PilaLiveGeometry.spacing) {
-            VStack(alignment: .leading, spacing: 0) {
-                PilaDeckSelector(selection: snapshot.deckMode, onSelect: router.actions.onSelectDeckMode)
-                if p.filteredLiveCount > 0 {
-                    let counts = p.filterCounts
-                    PilaTypeSelector(options: SessionStatusFilter.allCases, selection: snapshot.filter,
-                                     counts: [.all: counts.all, .running: counts.running,
-                                              .waiting: counts.waiting, .done: counts.done],
-                                     onSelect: router.actions.onSelectFilter) { option in
-                        switch option {
-                        case .all: loc("filterAll")
-                        case .running: loc("filterRunning")
-                        case .waiting: loc("filterWaiting")
-                        case .done: loc("filterDone")
-                        }
-                    }
-                }
-            }
-            .frame(width: 352, alignment: .leading)
-            .focusedValue(\.pilaLiveSelector, true)
             if p.filteredLiveCount == 0 {
                 PilaCard(tone: .cool, faceId: "live-empty", kind: .register) {
                     HStack(spacing: 26) {
@@ -130,16 +123,19 @@ struct PilaLiveRenderedView: View, Equatable {
                     .frame(height: PilaLiveGeometry.emptyCardHeight - 2 * PilaLiveGeometry.cardInset)
                 }
             } else {
+                let counts = p.filterCounts
+                PilaTypeSelector(options: SessionStatusFilter.allCases, selection: p.filter,
+                                 counts: [.all: counts.all, .running: counts.running,
+                                          .waiting: counts.waiting, .done: counts.done],
+                                 fixedCountWidth: true, onSelect: router.actions.onSelectFilter, label: filterLabel)
+                    .frame(width: 352, alignment: .leading)
+                    .focusedValue(\.pilaLiveSelector, true)
                 PilaDuplexCard(axis: .sideBySide, splitFraction: 0.50, tone: .cool, bleed: .leading,
-                               primaryId: "live-halftone", secondaryId: "live-readout",
+                               primaryId: "live.deck.field", secondaryId: "live.deck",
                                primaryKind: .field, secondaryKind: .register) {
                     PilaStreamField(channel: tpsChannel)
                 } secondary: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        PilaThroughputReadout(channel: tpsChannel)
-                        PilaPrimarySessionPreview(input: rows).frame(height: 34)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    PilaThroughputReadout(channel: tpsChannel)
                 }
                 .frame(height: PilaLiveGeometry.metrics.topDeckPt)
                 if p.orderedRowKeys.isEmpty {
@@ -147,21 +143,20 @@ struct PilaLiveRenderedView: View, Equatable {
                                   description: loc("pilaLiveFiltered"), actionTitle: loc("filterAll"),
                                   faceId: "live-filtered") { router.actions.onSelectFilter(.all) }
                         .frame(height: PilaLiveGeometry.filteredCardHeight)
-                }
-                if !p.attentionGroups.isEmpty || !p.attentionPassthroughRows.isEmpty {
-                    section(rows, id: "live-attention", title: loc("needsAttention"),
-                            groups: p.attentionGroups, relays: p.attentionPassthroughRows)
-                }
-                ForEach(Array(p.workspaceSections.enumerated()), id: \.element.id) { i, workspace in
-                    section(rows, id: "live-workspace-\(i)", title: workspace.label, cwd: workspace.cwd,
-                            groups: workspace.groups, relays: workspace.passthroughRows)
+                } else if isStaticRender {
+                    register(input)
+                } else {
+                    VStack(spacing: 6) {
+                        register(input).focusable().focused(registerFocus)
+                        if registerFocus.wrappedValue {
+                            PilaType.micro.text(loc("pilaLiveKeys"), language: loc.language)
+                                .foregroundStyle(theme.pila.inkMuted).frame(height: 14)
+                        }
+                    }
                 }
             }
-            PilaType.micro.text(loc("pilaLiveKeys"), language: loc.language)
-                .foregroundStyle(theme.pila.inkMuted).frame(height: PilaLiveGeometry.hintHeight)
         }
         .foregroundStyle(theme.pila.ink)
-        .focusedValue(\.telemetryAction, true)
         .padding(.horizontal, 12)
         .frame(width: 420)
         .allowsHitTesting(panelVisible && !isStaticRender)
@@ -172,51 +167,59 @@ struct PilaLiveRenderedView: View, Equatable {
         }
         .pilaEscapeEntry(id: PilaLiveDetail.orphan.rawValue,
                          active: PilaLiveDetail.orphan.isVisible(in: p.layoutSignature), ownerTrack: "C") {
-            if let key = snapshot.expandedOrphanKey { router.actions.onToggleOrphanDetail(key) }
+            if let key = snapshot.expandedOrphanKey { router.actions.onToggleOrphanDetail(input.activation(.root(key))) }
         }
     }
 
-    private func section(_ rows: PilaLiveRows, id: String, title: String, cwd: String? = nil,
-                         groups: [LiveRootGroupProjection], relays: [LiveRelayPassthroughRow]) -> some View {
-        PilaCard(tone: .warm, faceId: id, kind: .register) {
+    private func register(_ rows: PilaLiveRows) -> some View {
+        let p = rows.snapshot.projection
+        let face = "live-sessions"
+        let count = p.visibleRootKeys.count + p.passthroughByKey.count
+        let scope = p.filter == .all ? loc("pilaLiveGlobal") : filterLabel(p.filter)
+        return PilaCard(tone: .warm, faceId: face, kind: .register) {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 6) {
-                    PilaType.label.text(PilaType.uppercase(title, language: loc.language), language: loc.language)
-                        .lineLimit(1).truncationMode(.middle).help(cwd ?? title)
-                    PilaType.label.text(String(format: "// %02d", groups.count + relays.count)).fixedSize()
+                HStack {
+                    PilaType.label.text(loc("pilaLiveSessions") + String(format: " // %02d", count), language: loc.language)
+                    Spacer()
+                    PilaType.label.text(scope, language: loc.language)
                 }
                 .foregroundStyle(theme.pila.inkMuted)
-                .frame(height: 17)
-                .frame(height: PilaLiveGeometry.metrics.sectionHeaderPt, alignment: .top)
-                VStack(spacing: PilaLiveGeometry.spacing) {
-                    ForEach(groups) { group in
-                        PilaRootRow(input: rows, group: group, face: id)
-                    }
-                    if !relays.isEmpty {
-                        VStack(spacing: PilaLiveGeometry.relaySpacing) {
-                            ForEach(relays) { relay in
-                                PilaRelayRow(input: rows, item: relay.item, face: id, parent: relay.viaSource, passthrough: true)
-                            }
+                .frame(height: 17).pilaFirstLine().padding(.bottom, 8)
+                if !p.pilaAttentionKeys.isEmpty {
+                    sectionHeader(loc("pilaLiveAttention"))
+                    ForEach(p.pilaAttentionKeys, id: \.self) { row in
+                        if let key = row.rootSessionKey, let group = p.rootGroupByKey[key] {
+                            PilaRootRow(input: rows, group: group, face: face)
+                        } else if let key = row.delegationKey, let relay = p.passthroughByKey[key] {
+                            PilaRelayRow(input: rows, item: relay.item, face: face, parent: relay.viaSource, passthrough: true)
                         }
+                    }
+                }
+                ForEach(Array(p.workspaceSections.enumerated()), id: \.element.id) { index, workspace in
+                    sectionHeader(workspace.label, cwd: workspace.cwd,
+                                  count: workspace.groups.count + workspace.passthroughRows.count)
+                        .padding(.top, index == 0 && p.pilaAttentionKeys.isEmpty ? 0 : PilaLiveGeometry.sectionGap)
+                    ForEach(workspace.groups) { group in
+                        PilaRootRow(input: rows, group: group, face: face)
+                    }
+                    ForEach(workspace.passthroughRows) { relay in
+                        PilaRelayRow(input: rows, item: relay.item, face: face, parent: relay.viaSource, passthrough: true)
                     }
                 }
             }
         }
     }
-}
 
-struct PilaDeckSelector: View {
-    let selection: SessionDeckMode
-    let onSelect: (SessionDeckMode) -> Void
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        PilaTypeSelector(options: SessionDeckMode.allCases, selection: selection, onSelect: onSelect) {
-            loc($0 == .live ? "sessionModeLive" : "sessionModeBlackBox")
+    private func sectionHeader(_ title: String, cwd: String? = nil, count: Int? = nil) -> some View {
+        HStack(spacing: 6) {
+            PilaLiveDash()
+            PilaType.label.text(PilaType.uppercase(title, language: loc.language), language: loc.language)
+                .lineLimit(1).truncationMode(.middle).help(cwd ?? title)
+            if let count { PilaType.label.text(String(format: "// %02d", count)).fixedSize() }
         }
-        .frame(width: 352, alignment: .leading)
-        .focusedValue(\.telemetryAction, true)
-        .focusedValue(\.pilaLiveSelector, true)
+        .foregroundStyle(theme.pila.inkMuted)
+        .frame(height: 17)
+        .frame(height: PilaLiveGeometry.metrics.sectionHeaderPt, alignment: .top)
     }
 }
 
@@ -236,95 +239,25 @@ private struct PilaThroughputReadout: View {
 
     var body: some View {
         let live = channel.snapshot
-        let streaming = live.pilaStreamCandidate != nil
-        let status = live.isPrefillThinking ? "pilaLiveThinking" : streaming ? "pilaLiveSending" : "replayStatusIdle"
+        let lamp = live.pilaDeckLamp
+        let status = live.isPrefillThinking ? "pilaLiveThinking" : lamp.role == .focalLamp ? "pilaLiveSending" : "replayStatusIdle"
         VStack(alignment: .leading, spacing: 0) {
-            PilaType.title.text(loc("pilaLiveThroughput"), language: loc.language).fixedSize().frame(height: 24)
-            PilaType.label.text("\(loc("pilaLiveGlobal")) · \(min(20, live.sparkline.count))/20", language: loc.language)
-                .foregroundStyle(theme.pila.inkMuted).frame(height: 17)
-            if streaming {
-                let rate = live.currentTPS
-                let digits = String(format: rate < 1000 ? "%.1f" : "%.0f", rate)
-                HStack(spacing: 3) {
-                    if rate < 0.1 { PilaType.value.text("<") }
-                    PilaDotNumerals(rate < 0.1 ? "0.1" : digits, unit: "T/S")
-                }
-                .frame(height: 16).padding(.top, 8)
-            } else if live.sparkline.isEmpty || live.isPrefillThinking {
-                PilaType.value.text("—").frame(height: 16).padding(.top, 8)
-            } else {
-                PilaDotNumerals("0", unit: "T/S").frame(height: 16).padding(.top, 8)
+            HStack(spacing: 8) {
+                PilaType.title.text(loc("pilaLiveFlow"), language: loc.language)
+                    .accessibilityLabel(Text(verbatim: loc("pilaLiveThroughput")))
+                    .help(loc("pilaLiveThroughput"))
+                Spacer(minLength: 0)
+                if lamp.role == .lamp { PilaOrb(candidate: lamp, role: .lamp) }
             }
+            .frame(height: 24).pilaFirstLine()
+            PilaType.heroValue.text(live.pilaFlowValue, language: loc.language)
+                .fixedSize().frame(height: 24)
+            PilaType.label.text("\(loc("pilaLiveGlobal")) · \(min(20, live.sparkline.count))/20", language: loc.language)
+                .foregroundStyle(theme.pila.inkMuted).frame(height: 17).padding(.top, 6)
             PilaType.value.text(loc(status), language: loc.language).frame(height: 17).padding(.top, 4)
         }
-    }
-}
-
-private struct PilaPrimarySessionPreview: View {
-    let input: PilaLiveRows
-    @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.agyTheme) private var theme
-    @State private var currentRoute: PilaPreviewTarget.Route?
-
-    var body: some View {
-        let snapshot = input.snapshot
-        if let preview = input.labels.primaryPreview(
-            sourceAuthEpoch: snapshot.sourceAuthEpoch, activeSources: snapshot.context.effectiveUsageSources,
-            visibility: input.visibility, loc: loc.callAsFunction
-        ) {
-            let row = preview.route.key
-            let selected = snapshot.selectedRowKey == row
-            VStack(alignment: .leading, spacing: 0) {
-                if let (alert, origin) = input.alert(row) {
-                    let round = row.delegationKey.map { "R\($0.round) · " } ?? ""
-                    let age = origin?.ageLabel(observedFormat: loc("pilaWaitObservedFmt"))
-                    HStack(spacing: 4) {
-                        ViewThatFits(in: .horizontal) {
-                            PilaAlertKey(text: round + alert.display(loc))
-                            PilaAlertKey(text: round + alert.shortDisplay(loc))
-                        }
-                        if let age {
-                            PilaType.quiet.text(PilaType.uppercase(age), language: loc.language)
-                                .foregroundStyle(theme.pila.inkQuiet).fixedSize()
-                        }
-                    }
-                    .frame(height: 17)
-                    .overlay(alignment: .leading) {
-                        PilaOrb(candidate: alert.candidate(for: row, faceId: "live-readout", specificity: 2,
-                                                         order: input.order[row] ?? 0), size: .inline).offset(x: -15)
-                    }
-                } else {
-                    PilaType.value.text(PilaType.uppercase(preview.status, language: loc.language), language: loc.language)
-                        .frame(height: 17)
-                }
-                PilaType.value.text(preview.title, language: loc.language)
-                    .lineLimit(1).truncationMode(.middle).frame(height: 17)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(PilaLiveTap(label: "\(preview.status) · \(preview.title)", help: preview.title,
-                                  selected: selected, highlightsRow: true) {
-                // A retained keyboard/AX callback must still match the latest
-                // visible route, including its immutable round and auth epoch.
-                guard currentRoute == preview.route else { return }
-                let actions = input.router.actions
-                switch preview.route {
-                case .reveal(let fingerprint, let parent):
-                    // The deck reducer selects, expands and scrolls atomically.
-                    input.onPreviewReveal(.init(fingerprint: fingerprint, parent: parent,
-                                                visibility: input.visibility, filter: snapshot.filter))
-                case .activate(let fingerprint):
-                    actions.onSelectRow(preview.route.key)
-                    actions.onActivateDelegation(fingerprint)
-                case .root(let key):
-                    actions.onSelectRow(preview.route.key)
-                    actions.onActivateRoot(key)
-                }
-            })
-            .onAppear { if !isStaticRender { currentRoute = preview.route } }
-            .onChange(of: preview.route) { if !isStaticRender { currentRoute = $0 } }
-            .onDisappear { currentRoute = nil }
-        }
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -332,21 +265,14 @@ private struct PilaLiveTap: ViewModifier {
     let label: String
     var help: String = ""
     var selected = false
-    var highlightsRow = false
     var onHover: ((Bool) -> Void)?
     let action: () -> Void
     @Environment(\.telemetryStaticRender) private var isStaticRender
-    @Environment(\.agyTheme) private var theme
     @State private var cursorToken = UUID().uuidString
-    @Environment(\.pilaHoverPreview) private var hoverPreview
     @State private var hovering = false
 
     func body(content: Content) -> some View {
-        content.background {
-            if highlightsRow && (isStaticRender ? hoverPreview == .livePreview : hovering) {
-                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.pila.hoverWash)
-            }
-        }
+        content
         .modifier(TelemetryStaticSafeActionModifier(
             isStaticRender: isStaticRender, cursorToken: cursorToken, enabled: true,
             helpText: help, a11yLabel: label, isSelected: selected,
@@ -364,11 +290,6 @@ private extension PilaLiveAlert {
     func display(_ loc: Localizer, origin: EvidencedWaitOrigin? = nil) -> String {
         self == .error ? loc("pilaLiveError") : label(loc.callAsFunction, origin: origin)
     }
-
-    func shortDisplay(_ loc: Localizer) -> String {
-        if case .waiting = self { return loc("delegationStateWaiting") }
-        return display(loc)
-    }
 }
 
 private struct PilaRowMarker: View {
@@ -379,38 +300,32 @@ private struct PilaRowMarker: View {
     @Environment(\.pilaOrbGrants) private var grants
     @Environment(\.agyTheme) private var theme
 
-    private var glyph: PilaDotGlyphKind? {
-        switch source {
-        case .antigravity: .chevronA
-        case .codex: .prompt
-        case .claudeCode: .sparkle
-        case nil: nil
-        }
-    }
-
     var body: some View {
-        let candidate = input.alert(row)?.0.candidate(for: row, faceId: face, specificity: 3,
-                                                      order: input.order[row] ?? 0)
+        let primary = input.snapshot.projection.pilaAttentionKeys.first == row
+        let candidate = primary ? input.alert(row)?.0.candidate(for: row, faceId: face, specificity: 3, order: 0) : nil
         ZStack {
-            if let candidate { PilaOrb(candidate: candidate, size: .inline) }
+            if let candidate { PilaOrb(candidate: candidate, role: .inline) }
             if !grants.contains(candidate?.id ?? "") {
-                if let glyph { PilaDotGlyph(kind: glyph, size: 12) }
+                if let source { PilaBrandGlyphView(source: source, size: 14) }
                 else { Circle().fill(theme.pila.inkFaint).frame(width: 3, height: 3) }
             }
         }
-        .frame(width: 12, height: 12)
+        .frame(width: 14, height: 14)
     }
 }
 
 private struct PilaRowSurface: ViewModifier {
     let selected: Bool
     @Binding var hovering: Bool
+    var previewHover = false
     @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.agyTheme) private var theme
 
     @ViewBuilder func body(content: Content) -> some View {
         if isStatic {
-            content
+            content.background {
+                if previewHover { RoundedRectangle(cornerRadius: 6).fill(theme.pila.hoverWash) }
+            }
         } else {
             content
                 .background {
@@ -434,6 +349,10 @@ private struct PilaRootRow: View {
     @State private var hovering = false
     @FocusState private var focused: Bool
 
+    @Environment(\.pilaHoverPreview) private var hoverPreview
+    private var previewHover: Bool {
+        isStatic && hoverPreview == .livePreview && input.snapshot.projection.orderedRowKeys.first == row
+    }
     private var key: SessionKey { group.id }
     private var row: LiveRowKey { .root(key) }
     private var own: OriginalParentState { group.originalParentState }
@@ -522,15 +441,15 @@ private struct PilaRootRow: View {
                     PilaRowMarker(input: input, row: row, face: face, source: key.source)
                     (selected ? PilaType.emphasis : .value).text(title, language: loc.language)
                         .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-                    PilaType.quiet.text(ageText).fixedSize().foregroundStyle(theme.pila.inkQuiet)
+                    PilaType.quiet.text(ageText).fixedSize()
+                        .foregroundStyle(hovering || previewHover || focused ? theme.pila.ink : theme.pila.inkQuiet)
                 }
                 .frame(height: 17)
-                details.padding(.leading, 18)
+                details.padding(.leading, 20)
             }
             .frame(maxWidth: .infinity)
             .modifier(PilaLiveTap(label: label, help: help, selected: selected) {
-                input.router.actions.onSelectRow(row)
-                input.router.actions.onActivateRoot(key)
+                input.activate(row)
             })
             if input.snapshot.compactKeys.contains(key) {
                 PilaCopyLink(input: input, rowKey: row, action: .compact) { input.router.actions.onCopyCompact(key) }
@@ -539,7 +458,7 @@ private struct PilaRootRow: View {
                 let label = String(format: loc("delegationDetailExpandA11yFmt"), orphan.round, title)
                 PilaArrowGlyph(expanded ? "↑" : "↓").frame(width: 24, height: 24)
                     .modifier(PilaLiveTap(label: label, help: label, selected: expanded) {
-                        input.router.actions.onToggleOrphanDetail(key)
+                        input.router.actions.onToggleOrphanDetail(input.activation(row))
                     })
             }
             if !isStatic && (hovering || selected) && replayable {
@@ -547,7 +466,7 @@ private struct PilaRootRow: View {
             }
         }
         .frame(height: PilaLiveGeometry.metrics.parentRowPt)
-        .modifier(PilaRowSurface(selected: selected, hovering: $hovering))
+        .modifier(PilaRowSurface(selected: selected, hovering: $hovering, previewHover: previewHover))
         .focused($focused)
         .id(row)
     }
@@ -570,7 +489,7 @@ private struct PilaRootRow: View {
                 .padding(.leading, 18).id(more)
             } else if group.canCollapseMore {
                 PilaLink(title: loc("pilaShowLess"), arrow: "↑") { input.router.actions.onCollapseMore(key) }
-                    .padding(.leading, 18)
+                    .padding(.leading, 18).id(LiveRowKey.more(parentKey: key))
             }
         }
     }
@@ -627,8 +546,7 @@ private struct PilaRelayRow: View {
                 .frame(height: PilaLiveGeometry.childHeight(item))
                 .modifier(PilaLiveTap(label: "\(parent.displayName) · \(item.childSource.displayName) · \(label) · \(status)",
                                       help: "\(parent.displayName) → \(summary)", selected: selected) {
-                    input.router.actions.onSelectRow(row)
-                    input.router.actions.onToggleDetail(item.key)
+                    input.activate(row)
                 })
                 if !isStatic && (hovering || selected) && input.snapshot.replayableDelegations.contains(item.key) {
                     PilaReplayLink(input: input, row: row, item: item)
@@ -746,7 +664,17 @@ private struct PilaContactDetails: View {
     }
 
     private var page: String {
-        let siblings = item.parentSessionKey.flatMap { input.snapshot.projection.rootGroupByKey[$0]?.allChildren } ?? [item]
+        let p = input.snapshot.projection
+        var siblings = [item]
+        if let owner = item.parentSessionKey {
+            siblings = p.attentionPassthroughRows.filter { $0.parentSessionKey == owner }.map(\.item)
+            if let group = p.rootGroupByKey[owner] {
+                siblings += group.allChildren
+            } else {
+                let other = p.workspaceSections.flatMap(\.passthroughRows)
+                siblings += other.filter { $0.parentSessionKey == owner }.map(\.item)
+            }
+        }
         let index = siblings.firstIndex { $0.key == item.key } ?? 0
         return String(format: "(%02d / %02d) · R%d", index + 1, siblings.count, item.round)
     }
