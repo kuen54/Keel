@@ -124,31 +124,86 @@ public enum TelemetryAnimationGate {
     }
 }
 
-/// II-1. The app measures each run in its actual typeface (including the
-/// selected marker, the localized count and any alert). Only gaps stretch.
+/// II-1. Track D supplies E-level measurements of the bare labels once per
+/// language and tab count. Only the gaps stretch. Slot origins are local to
+/// the 352pt content strip, whose leading edge is x = 34 in the panel.
 struct PilaTabLayout: Equatable, Sendable {
     enum Style: CaseIterable, Sendable { case indexed, labels, short }
 
+    static let indexWidth = 14.0
+    static let indexGap = 4.0
+    static let minSpacing = 12.0
+    static let liveReservation = " · 99+"
+
     struct Width: Equatable, Sendable {
         let index, label, short, adornments: Double
+
+        init(label: Double, short: Double, liveSuffix: Double = 0) {
+            self.init(index: indexWidth + indexGap, label: ceil(label), short: ceil(short),
+                      adornments: ceil(liveSuffix))
+        }
+
+        // Compatibility with the v4.0 chrome until the fixed slots are mounted.
+        init(index: Double, label: Double, short: Double, adornments: Double) {
+            self.index = index
+            self.label = label
+            self.short = short
+            self.adornments = adornments
+        }
 
         func total(_ style: Style) -> Double {
             adornments + (style == .indexed ? index : 0) + (style == .short ? short : label)
         }
     }
 
+    struct Slot: Equatable, Sendable {
+        let x, nameX, width, nameWidth, suffixWidth: Double
+        var maxX: Double { x + width }
+    }
+
+    struct Item: Equatable, Sendable {
+        let slot: Slot
+        let selected: Bool
+        let suffix: String
+        let alertCenterX: Double?
+    }
+
+    /// Adornments are projected after layout and never enter the width inputs.
+    func items(selected: Int, liveCount: Int, hasAlert: Bool) -> [Item] {
+        let right = slots.last?.maxX ?? 0
+        return slots.enumerated().map { index, slot in
+            let live = slot.suffixWidth > 0
+            let showAlert = live && hasAlert && index != selected
+            let count = liveCount > 99 ? "99+" : String(liveCount)
+            return Item(slot: slot, selected: index == selected,
+                        suffix: live && liveCount > 0 ? " · " + count : "",
+                        alertCenterX: showAlert ? min(slot.maxX + 2, right) : nil)
+        }
+    }
+
     let style: Style
     let spacing: Double
     let intrinsic: Double
+    let slots: [Slot]
 
     init(_ items: [Width], available: Double = 352) {
         let width = max(0, available)
+        let gaps = Double(max(0, items.count - 1))
         let style = Style.allCases.first { candidate in
-            items.reduce(0) { $0 + $1.total(candidate) } <= width
+            items.reduce(0) { $0 + $1.total(candidate) } + gaps * Self.minSpacing <= width
         } ?? .short
         self.style = style
         intrinsic = items.reduce(0) { $0 + $1.total(style) }
-        spacing = items.count > 1 ? max(0, width - intrinsic) / Double(items.count - 1) : 0
+        let gap = gaps > 0 ? max(0, width - intrinsic) / gaps : 0
+        spacing = gap
+        var origin = 0.0
+        slots = items.map { item in
+            let span = item.total(style)
+            defer { origin += span + gap }
+            return Slot(x: origin, nameX: origin + (style == .indexed ? item.index : 0),
+                        width: span, nameWidth: style == .short ? item.short : item.label,
+                        suffixWidth: item.adornments)
+        }
     }
 }
 

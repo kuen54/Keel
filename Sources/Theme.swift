@@ -44,6 +44,7 @@ struct PilaSurfaceTokens: Equatable {
     let canvas, paperWarm, paperCool: Color
     let ink, inkQuiet, inkSolid, inkMuted, inkFaint, inkWhisper: Color
     let hairline, halftoneDense, halftoneSparse, pathWhite, hoverWash: Color
+    let accentIndigo, accentMint, accentBlue: Color
     let orbBlue, orbIndigo, orbMint, orbCoral, orbRose: Color
 
     static let paper = Self(isDark: false, isNotch: false)
@@ -62,7 +63,7 @@ struct PilaSurfaceTokens: Equatable {
         }
         canvas = color(0xFDFDFD, 0x090A0C, 0x000000)
         paperWarm = color(0xEEECE8, 0x1A1917, 0x161514)
-        paperCool = color(0xE9ECEF, 0x17191D, 0x131518)
+        paperCool = color(0xE9ECEF, 0x181C22, 0x14171C)
         pathWhite = color(0xFFFFFF, 0xE9ECF2)
         orbCoral = color(0xFB8574, 0xFF8373)
         orbRose = color(0xFA8198, 0xFF6E88)
@@ -78,8 +79,11 @@ struct PilaSurfaceTokens: Equatable {
             inkFaint = color(0x7E7C78, 0x7A7873)
             inkWhisper = color(0xAFADA8, 0x4E4C47, 0x4A4843)
             hairline = color(0xB5B3AE, 0x4A4843, 0x45433F)
-            halftoneDense = color(0x7E848A, 0x8A919C)
-            halftoneSparse = color(0xAAB0B6, 0x474D58, 0x434954)
+            halftoneDense = color(0x7D848D, 0x8A919C)
+            halftoneSparse = color(0xA8AEB6, 0x474D58, 0x434954)
+            accentIndigo = color(0x5F63D6, 0xA3A6FA)
+            accentMint = color(0x2E9C83, 0x72E6C9)
+            accentBlue = color(0x3F74E0, 0x93BBFF)
             hoverWash = ink.opacity(dark ? 0.09 : 0.07)
         } else {
             ink = color(0x3E3D3B, 0xE6E4DF)
@@ -89,8 +93,11 @@ struct PilaSurfaceTokens: Equatable {
             inkFaint = color(0xAEACA8, 0x57554F, 0x55534E)
             inkWhisper = color(0xCFCCC9, 0x36352F, 0x2E2D2A)
             hairline = color(0xDAD8D4, 0x2C2B28, 0x262523)
-            halftoneDense = color(0x9EA4A8, 0x6D7480)
-            halftoneSparse = color(0xC9CED4, 0x353A44, 0x2C3039)
+            halftoneDense = color(0x9BA3AD, 0x6A7382)
+            halftoneSparse = color(0xC6CCD4, 0x333945, 0x2B3039)
+            accentIndigo = color(0x7F83E8, 0x8C8FF7)
+            accentMint = color(0x4BC2A6, 0x4EDBB9)
+            accentBlue = color(0x6A98F2, 0x6FA3FF)
             hoverWash = ink.opacity(dark ? 0.06 : 0.04)
         }
     }

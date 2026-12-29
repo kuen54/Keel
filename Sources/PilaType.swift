@@ -5,7 +5,7 @@ import SwiftUI
 /// G2. The app uses ATSApplicationFontsPath. Only standalone renderers and tests
 /// need to register the two variable fonts explicitly, in their own process.
 enum PilaType: CaseIterable {
-    case title, value, quiet, label, emphasis, micro, kpiUnit
+    case title, heroValue, value, quiet, label, emphasis, micro, kpiUnit
 
     private static let faces = ["Geist-Medium", "GeistMono-Regular", "GeistMono-Medium"]
 
@@ -41,18 +41,19 @@ enum PilaType: CaseIterable {
         #endif
     }
 
-    var size: CGFloat { self == .title ? 22 : self == .micro ? 9 : 10 }
-    var lineHeight: CGFloat { self == .title ? 24 : self == .micro ? 14 : 17 }
+    private var isDisplay: Bool { self == .title || self == .heroValue }
+    var size: CGFloat { isDisplay ? 22 : self == .micro ? 9 : 10 }
+    var lineHeight: CGFloat { isDisplay ? 24 : self == .micro ? 14 : 17 }
     var weight: NSFont.Weight {
         switch self {
-        case .title, .emphasis, .kpiUnit: return .medium
+        case .title, .heroValue, .emphasis, .kpiUnit: return .medium
         default: return .regular
         }
     }
 
     var tracking: CGFloat {
         switch self {
-        case .title: return -0.025 * size
+        case .title, .heroValue: return -0.025 * size
         case .label, .micro: return 0.06 * size
         default: return 0.02 * size
         }
@@ -68,15 +69,15 @@ enum PilaType: CaseIterable {
 
     func nsFont(language: AppLanguage, size override: CGFloat? = nil) -> NSFont {
         let pointSize = override ?? size
-        let name = self == .title ? "Geist-Medium" : weight == .medium ? "GeistMono-Medium" : "GeistMono-Regular"
+        let name = isDisplay ? "Geist-Medium" : weight == .medium ? "GeistMono-Medium" : "GeistMono-Regular"
         let base: NSFont
         if let face = NSFont(name: name, size: pointSize), face.fontName == name {
             base = face
         } else {
             Self.assertFontsResolved()
             // At 22pt the system display face is SF Pro Display.
-            base = self == .title ? .systemFont(ofSize: pointSize, weight: .medium)
-                                  : .monospacedSystemFont(ofSize: pointSize, weight: .regular)
+            base = isDisplay ? .systemFont(ofSize: pointSize, weight: .medium)
+                             : .monospacedSystemFont(ofSize: pointSize, weight: weight)
         }
 
         let fallback: String
@@ -118,7 +119,16 @@ enum PilaType: CaseIterable {
         return cjk.matches(in: string, range: NSRange(string.startIndex..., in: string)).map(\.range)
     }
 
+    func measuredWidth(_ string: String, language: AppLanguage) -> CGFloat {
+        let run = NSMutableAttributedString(string: string, attributes: [
+            .font: nsFont(language: language), .kern: tracking
+        ])
+        for range in Self.cjkRanges(in: string) { run.removeAttribute(.kern, range: range) }
+        return ceil(run.size().width)
+    }
+
     func text(_ string: String, language: AppLanguage = .en) -> Text {
+        let string = self == .heroValue ? Self.uppercase(string, language: language) : string
         var result = AttributedString(string)
         result.font = font(language: language)
         result.tracking = tracking

@@ -304,14 +304,15 @@ struct PilaV4LiveTests {
             let path = field(snapshot(samples))
             #expect(path.sampleCount == min(n, 20))
             #expect(path.nodes.count == min(n, 8))
-            #expect(path.nodes.last == .init(x: 178, y: 12))
-            for (point, rate) in zip(path.nodes, samples.suffix(8)) {
-                #expect(abs(point.y - (12 + 144 * (1 - rate / 24))) < 1e-9)
-            }
+            #expect(path.nodes.last?.x == 172)
+            #expect(path.nodes.allSatisfy { (18...172).contains($0.x) && (18...150).contains($0.y) })
+            // Equal TPS steps still have equal spacing after vertical recentering.
+            let steps = zip(path.nodes, path.nodes.dropFirst()).map { $0.y - $1.y }
+            #expect(steps.allSatisfy { $0 > 0 && abs($0 - steps[0]) < 1e-9 })
             #expect(path.geometryDigest == field(snapshot(Array(samples.suffix(8)))).geometryDigest)
         }
         let path = field(snapshot([-5, .nan, .infinity, 8]))
-        #expect(path.nodes.map(\.y) == [156, 156, 156, 12])
+        #expect(Set(path.nodes.prefix(3).map(\.y)).count == 1 && path.nodes.last?.y == 18)
         #expect(path.dots.contains { $0.density > 0.7 })
         #expect(path.dots.allSatisfy { (1...4.6).contains($0.diameter) })
     }

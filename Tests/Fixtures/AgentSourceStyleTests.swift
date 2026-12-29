@@ -193,34 +193,65 @@ enum AgentSourceStyleTests {
                 precondition(theme.inkPrimary == p.ink && theme.inkSecondary == p.inkQuiet, context)
                 precondition(theme.inkMuted == p.inkMuted && theme.accent == p.ink, context)
                 precondition(p.paperWarm == Color(rgb: notch ? 0x161514 : dark ? 0x1A1917 : 0xEEECE8), context)
-                precondition(p.paperCool == Color(rgb: notch ? 0x131518 : dark ? 0x17191D : 0xE9ECEF), context)
+                precondition(p.paperCool == Color(rgb: notch ? 0x14171C : dark ? 0x181C22 : 0xE9ECEF), context)
                 let muted: UInt32 = increased ? (dark ? 0xA6A49F : 0x63615D) : (dark && !notch ? 0x75736E : 0x8A8884)
                 precondition(p.inkMuted == Color(rgb: muted), context)
                 let orbs: [UInt32] = dark
                     ? [0xFF8373, 0xFF6E88, 0x6FA3FF, 0x8C8FF7, 0x4EDBB9]
                     : [0xFB8574, 0xFA8198, 0x719EF6, 0x8689EB, 0x5BD0B5]
                 precondition([p.orbCoral, p.orbRose, p.orbBlue, p.orbIndigo, p.orbMint] == orbs.map { Color(rgb: $0) }, context)
+                let accents: [UInt32]
+                switch (dark, increased) {
+                case (false, false): accents = [0x7F83E8, 0x4BC2A6, 0x6A98F2]
+                case (false, true): accents = [0x5F63D6, 0x2E9C83, 0x3F74E0]
+                case (true, false): accents = [0x8C8FF7, 0x4EDBB9, 0x6FA3FF]
+                case (true, true): accents = [0xA3A6FA, 0x72E6C9, 0x93BBFF]
+                }
+                precondition([p.accentIndigo, p.accentMint, p.accentBlue] == accents.map { Color(rgb: $0) }, context)
+                if dark && !notch && !increased {
+                    precondition(contrast(p.ink, p.paperCool) >= 13.4, context)
+                    precondition(contrast(p.inkQuiet, p.paperCool) >= 5.9, context)
+                    precondition(contrast(p.inkMuted, p.paperCool) >= 3.6, context)
+                }
+                if !dark {
+                    for color in [p.halftoneDense, p.halftoneSparse] {
+                        let rgb = NSColor(color).usingColorSpace(.sRGB)!
+                        let channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
+                        let delta = zip(channels, [0xE9, 0xEC, 0xEF]).map { abs(Int(($0 * 255).rounded()) - $1) }
+                        precondition(delta.max()! <= (increased ? 112 : 80), context)
+                        precondition(rgb.saturationComponent < 0.12, context)
+                    }
+                }
                 let inks: [UInt32]
                 switch (dark, increased) {
-                case (false, false): inks = [0x3E3D3B, 0x6A6864, 0x52504C, 0xAEACA8, 0x9EA4A8]
-                case (false, true): inks = [0x2A2928, 0x4A4845, 0x3E3D3B, 0x7E7C78, 0x7E848A]
-                case (true, false): inks = [0xE6E4DF, 0x9A9893, 0xC9C7C2, notch ? 0x55534E : 0x57554F, 0x6D7480]
+                case (false, false): inks = [0x3E3D3B, 0x6A6864, 0x52504C, 0xAEACA8, 0x9BA3AD]
+                case (false, true): inks = [0x2A2928, 0x4A4845, 0x3E3D3B, 0x7E7C78, 0x7D848D]
+                case (true, false): inks = [0xE6E4DF, 0x9A9893, 0xC9C7C2, notch ? 0x55534E : 0x57554F, 0x6A7382]
                 case (true, true): inks = [0xF4F2EE, 0xC2C0BB, 0xE6E4DF, 0x7A7873, 0x8A919C]
                 }
                 precondition([p.ink, p.inkQuiet, p.inkSolid, p.inkFaint, p.halftoneDense] == inks.map { Color(rgb: $0) }, context)
                 let paperDetails: [UInt32]
                 if notch {
-                    paperDetails = increased ? [0x4A4843, 0x45433F, 0x434954] : [0x2E2D2A, 0x262523, 0x2C3039]
+                    paperDetails = increased ? [0x4A4843, 0x45433F, 0x434954] : [0x2E2D2A, 0x262523, 0x2B3039]
                 } else if dark {
-                    paperDetails = increased ? [0x4E4C47, 0x4A4843, 0x474D58] : [0x36352F, 0x2C2B28, 0x353A44]
+                    paperDetails = increased ? [0x4E4C47, 0x4A4843, 0x474D58] : [0x36352F, 0x2C2B28, 0x333945]
                 } else {
-                    paperDetails = increased ? [0xAFADA8, 0xB5B3AE, 0xAAB0B6] : [0xCFCCC9, 0xDAD8D4, 0xC9CED4]
+                    paperDetails = increased ? [0xAFADA8, 0xB5B3AE, 0xA8AEB6] : [0xCFCCC9, 0xDAD8D4, 0xC6CCD4]
                 }
                 precondition([p.inkWhisper, p.hairline, p.halftoneSparse] == paperDetails.map { Color(rgb: $0) }, context)
                 precondition(p.pathWhite == Color(rgb: dark ? 0xE9ECF2 : 0xFFFFFF), context)
                 let opacity = increased ? (dark ? 0.09 : 0.07) : (dark ? 0.06 : 0.04)
                 precondition(p.hoverWash == p.ink.opacity(opacity), context)
                 for paper in [p.paperWarm, p.paperCool, p.canvas] {
+                    let wash = NSColor(p.hoverWash).usingColorSpace(.sRGB)!
+                    let bg = NSColor(paper).usingColorSpace(.sRGB)!
+                    func blend(_ front: CGFloat, _ back: CGFloat) -> Double {
+                        back + (front - back) * wash.alphaComponent
+                    }
+                    let hovered = Color(red: blend(wash.redComponent, bg.redComponent),
+                                        green: blend(wash.greenComponent, bg.greenComponent),
+                                        blue: blend(wash.blueComponent, bg.blueComponent))
+                    precondition(contrast(p.ink, hovered) >= 4.5, context)
                     for ink in [p.ink, p.inkQuiet, p.inkSolid] {
                         precondition(contrast(ink, paper) >= 4.5, "\(context) \(ink) on \(paper)")
                     }

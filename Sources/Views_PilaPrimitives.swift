@@ -21,22 +21,46 @@ private struct PilaFace: ViewModifier {
     @Environment(\.telemetryStaticRender) private var isStatic
 
     func body(content: Content) -> some View {
-        content.background {
-            if isStatic {
+        if isStatic {
+            content.backgroundPreferenceValue(PilaFirstLineKey.self) { line in
                 let paper = NSColor(tone.fill(theme.pila)).usingColorSpace(.sRGB) ?? .clear
                 let rgb = [paper.redComponent, paper.greenComponent, paper.blueComponent]
                     .reduce(0) { ($0 << 8) | Int(($1 * 255).rounded()) }
                 GeometryReader { proxy in
                     Color.clear.preference(key: PilaFaceRegistry.self, value: [
-                        .init(id: id, frame: proxy.frame(in: .global), kind: kind, tone: tone, paperRGB: rgb)
+                        .init(id: id, frame: proxy.frame(in: .global), kind: kind, tone: tone,
+                              paperRGB: rgb, firstLineTopY: line?.y)
                     ])
                 }
             }
+        } else {
+            content
+        }
+    }
+}
+
+private struct PilaFirstLine: ViewModifier {
+    let explicit: Bool
+    @Environment(\.telemetryStaticRender) private var isStatic
+
+    func body(content: Content) -> some View {
+        if isStatic {
+            content.background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PilaFirstLineKey.self,
+                                           value: .init(y: proxy.frame(in: .global).minY, explicit: explicit))
+                }
+            }
+        } else {
+            content
         }
     }
 }
 
 extension View {
+    /// Apply directly to a 17/24pt line box when it sits inside another layout frame.
+    func pilaFirstLine() -> some View { modifier(PilaFirstLine(explicit: true)) }
+
     func pilaFace(id: String, tone: PilaCardTone, kind: PilaFaceKind = .register) -> some View {
         modifier(PilaFace(id: id, tone: tone, kind: kind))
     }
@@ -138,13 +162,17 @@ struct PilaDuplexCard<Primary: View, Secondary: View>: View {
     private func face(_ view: some View, leading: Bool, depth: CGFloat, size: CGSize) -> some View {
         let horizontal = metrics.axis == .horizontalSeam
         let padded = !(leading && metrics.bleed == .leading)
-        return view
-            .padding(.horizontal, padded ? 22 : 0)
-            .padding(.vertical, padded ? 20 : 0)
-            .frame(width: horizontal ? size.width : depth, height: horizontal ? depth : size.height)
-            .clipShape(RoundedRectangle(cornerRadius: metrics.outerCornerRadius, style: .continuous))
-            .pilaFace(id: leading ? primaryId : secondaryId, tone: leading ? tone : secondaryTone,
-                      kind: leading ? primaryKind : secondaryKind)
+        return Group {
+            if padded { view.modifier(PilaFirstLine(explicit: false)) }
+            else { view }
+        }
+        .padding(.horizontal, padded ? 22 : 0)
+        .padding(.vertical, padded ? 20 : 0)
+        .frame(width: horizontal ? size.width : depth, height: horizontal ? depth : size.height,
+               alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: metrics.outerCornerRadius, style: .continuous))
+        .pilaFace(id: leading ? primaryId : secondaryId, tone: leading ? tone : secondaryTone,
+                  kind: leading ? primaryKind : secondaryKind)
     }
 
     var body: some View {
@@ -218,28 +246,31 @@ struct PilaMotionGate: DynamicProperty {
 
 struct PilaGlowDot: View {
     let color: Color
-    var size: CGFloat = 14
-    var breathing = false
+    let role: PilaOrbRole
+    let breathing: Bool
     var gate = PilaMotionGate()
 
-    init(color: Color, size: CGFloat = 14, breathing: Bool = false) {
-        self.color = color
-        self.size = size
-        self.breathing = breathing
+    fileprivate static func stops(for role: PilaOrbRole) -> [(location: CGFloat, alpha: Double)] {
+        switch role {
+        case .lamp, .focalLamp:
+            [(0, 1), (role == .lamp ? 0.24 : 0.22, 1), (0.45, 0.62), (0.68, 0.24), (0.86, 0.07), (1, 0)]
+        case .inline:
+            [(0, 1), (0.27, 1), (0.50, 0.58), (0.74, 0.22), (1, 0)]
+        case .micro:
+            [(0, 1), (0.29, 1), (0.55, 0.55), (0.80, 0.18), (1, 0)]
+        }
     }
-
-    fileprivate static let stops: [(location: CGFloat, alpha: Double)] = [(0, 1), (0.30, 1), (0.62, 0.45), (1, 0)]
 
     var body: some View {
         Group {
-            if breathing && gate.allows(true) {
+            if role == .focalLamp && breathing && gate.allows(true) {
                 PilaPulseLayer(color: color)
             } else {
-                RadialGradient(stops: Self.stops.map { .init(color: color.opacity($0.alpha), location: $0.location) },
-                               center: .center, startRadius: 0, endRadius: size / 2)
+                RadialGradient(stops: Self.stops(for: role).map { .init(color: color.opacity($0.alpha), location: $0.location) },
+                               center: .center, startRadius: 0, endRadius: role.outerDiameter / 2)
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: role.outerDiameter, height: role.outerDiameter)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -291,8 +322,8 @@ final class PilaGlowDotNSView: NSView {
             gradient.type = .radial
             gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
             gradient.endPoint = CGPoint(x: 1, y: 1)
-            gradient.locations = PilaGlowDot.stops.map { NSNumber(value: Double($0.location)) }
-            gradient.colors = PilaGlowDot.stops.map { ink.withAlphaComponent($0.alpha).cgColor }
+            gradient.locations = PilaGlowDot.stops(for: .focalLamp).map { NSNumber(value: Double($0.location)) }
+            gradient.colors = PilaGlowDot.stops(for: .focalLamp).map { ink.withAlphaComponent($0.alpha).cgColor }
         }
         syncGeometry()
         updateAnimations()
@@ -368,7 +399,7 @@ final class PilaGlowDotNSView: NSView {
         pulse.toValue = 0.94
         pulse.duration = 1.2
         pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        // Synchronize paired Path lights even if their views were attached separately.
+        // Preserve phase when a window is uncovered.
         let now = CACurrentMediaTime()
         pulse.beginTime = gradient.convertTime(now - now.truncatingRemainder(dividingBy: 2 * pulse.duration), from: nil)
         pulse.autoreverses = true
@@ -461,9 +492,26 @@ extension View {
 }
 
 struct PilaOrb: View {
-    enum Size: CGFloat { case card = 18, inline = 12, micro = 8 }
+    enum Size { case card, inline, micro }
     let candidate: PilaOrbCandidate
-    var size: Size = .card
+    let cardWidth: CGFloat
+
+    init(candidate: PilaOrbCandidate, role: PilaOrbRole? = nil, cardWidth: CGFloat = 396) {
+        // The budget must see the same role as the drawn and registered light.
+        if let role, role != candidate.role {
+            self.candidate = .init(id: candidate.id, role: role, priority: candidate.priority,
+                                   semantic: candidate.semantic, faceId: candidate.faceId, cardId: candidate.cardId,
+                                   dedupKey: candidate.dedupKey, specificity: candidate.specificity, rank: candidate.rank)
+        } else {
+            self.candidate = candidate
+        }
+        self.cardWidth = cardWidth
+    }
+
+    init(candidate: PilaOrbCandidate, size: Size) {
+        self.init(candidate: candidate, role: size == .card ? .lamp : size == .inline ? .inline : .micro)
+    }
+
     @Environment(\.telemetryStaticRender) private var isStatic
     @Environment(\.pilaOrbGrants) private var grants
     @Environment(\.agyTheme) private var theme
@@ -479,20 +527,17 @@ struct PilaOrb: View {
     }
 
     var body: some View {
-        let d = size.rawValue
+        let role = candidate.role
+        let d = role.layoutSize
         Color.clear.frame(width: d, height: d)
             .preference(key: PilaOrbCandidatesKey.self, value: [candidate])
             .overlay {
                 if grants.contains(candidate.id) {
-                    PilaGlowDot(color: color, size: d, breathing: candidate.priority == .p2)
-                        .background {
-                            RadialGradient(colors: [color.opacity(0.08), color.opacity(0)],
-                                           center: .center, startRadius: d * 0.25, endRadius: d * 0.7)
-                                .frame(width: d * 1.4, height: d * 1.4)
-                        }
+                    PilaGlowDot(color: color, role: role, breathing: candidate.priority == .p2)
                         .overlay {
                             if theme.isIncreasedContrast {
-                                Circle().strokeBorder(theme.pila.ink, lineWidth: 0.75)
+                                Circle().stroke(theme.pila.ink, lineWidth: 0.75)
+                                    .frame(width: role.coreDiameter, height: role.coreDiameter)
                             }
                         }
                         .background {
@@ -500,7 +545,8 @@ struct PilaOrb: View {
                                 GeometryReader { proxy in
                                     Color.clear.preference(key: PilaOrbRegistry.self, value: [
                                         .init(id: candidate.id, faceId: candidate.faceId,
-                                              semantic: candidate.semantic.rawValue, frame: proxy.frame(in: .global))
+                                              semantic: candidate.semantic.rawValue, role: role,
+                                              outerFrame: proxy.frame(in: .global), cardWidth: cardWidth)
                                     ])
                                 }
                             }
@@ -513,6 +559,26 @@ struct PilaOrb: View {
 }
 
 // MARK: - Type-only controls
+
+extension PilaTabLayout {
+    @MainActor private static var fixedLayouts: [AppLanguage: [Int: PilaTabLayout]] = [:]
+
+    /// Canonical four/five-tab orders. Pass the localized abbreviation without
+    /// a count or status. The full LIVE reservation is measured exactly once.
+    @MainActor static func fixed(tabs: [DisplayTab], loc: Localizer,
+                                 abbreviation: (DisplayTab) -> String) -> Self {
+        if let layout = fixedLayouts[loc.language]?[tabs.count] { return layout }
+        func width(_ text: String) -> Double {
+            PilaType.emphasis.measuredWidth(text, language: loc.language)
+        }
+        let layout = PilaTabLayout(tabs.map { tab in
+            Width(label: width(tab.shortLabel(loc)), short: width(abbreviation(tab)),
+                  liveSuffix: tab == .session ? width(liveReservation) : 0)
+        })
+        fixedLayouts[loc.language, default: [:]][tabs.count] = layout
+        return layout
+    }
+}
 
 /// Wrap whole controls, never fragments of an action or number.
 struct PilaFlowLayout: Layout {
@@ -553,6 +619,7 @@ struct PilaTypeSelector<Option: Hashable>: View {
     let selection: Option
     var counts: [Option: Int] = [:]
     var alerts: [Option: String] = [:]
+    var fixedCountWidth = false
     var disabledOptions: Set<Option> = []
     let onSelect: (Option) -> Void
     let label: (Option) -> String
@@ -580,20 +647,28 @@ struct PilaTypeSelector<Option: Hashable>: View {
         let ink = disabledOptions.contains(option) ? theme.pila.inkMuted :
             (selected || hovered == option || focused == option ? theme.pila.ink : theme.pila.inkQuiet)
         return HStack(spacing: 6) {
-            Color.clear.frame(width: 4, height: 4).overlay {
-                if selected {
-                    Circle().fill(theme.pila.ink).matchedGeometryEffect(id: "selection", in: dot)
-                }
-            }
-            type.text(PilaType.uppercase(label(option), language: loc.language), language: loc.language)
+            let name = PilaType.uppercase(label(option), language: loc.language)
+            type.text(name, language: loc.language)
+                .frame(width: PilaType.emphasis.measuredWidth(name, language: loc.language), alignment: .leading)
             if let count = counts[option] {
-                (count == 0 ? PilaType.quiet : type).text(String(count), language: loc.language)
-                    .foregroundStyle(count == 0 && !disabledOptions.contains(option) ? theme.pila.inkQuiet : ink)
+                let text = fixedCountWidth && count > 99 ? "99+" : String(count)
+                let quiet = count == 0 && hovered != option && focused != option && !disabledOptions.contains(option)
+                (count == 0 ? PilaType.quiet : type).text(text, language: loc.language)
+                    .foregroundStyle(quiet ? theme.pila.inkQuiet : ink)
+                    .frame(width: fixedCountWidth ? PilaType.emphasis.measuredWidth("99+", language: loc.language) : nil,
+                           alignment: .leading)
             }
             if let alert = alerts[option] { PilaAlertKey(text: alert) }
         }
         .foregroundStyle(ink)
         .frame(height: 28)
+        .overlay(alignment: .leading) {
+            if selected {
+                Circle().fill(theme.pila.ink).frame(width: 4, height: 4)
+                    .matchedGeometryEffect(id: "selection", in: dot)
+                    .offset(x: -10)
+            }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -735,11 +810,20 @@ struct PilaRegister: View {
     @Environment(\.telemetryStaticRender) private var isStatic
     @State private var hovered: Int?
 
-    private func row(_ item: Row, at i: Int) -> some View {
+    private var keyWidth: CGFloat {
+        guard style == .kv else { return 104 }
+        let longest = rows.reduce(CGFloat.zero) { width, item in
+            let key = PilaType.uppercase(item.key, language: loc.language)
+            return max(width, PilaType.label.measuredWidth(key, language: loc.language))
+        }
+        return min(152, max(104, longest + 12))
+    }
+
+    private func row(_ item: Row, at i: Int, keyWidth: CGFloat) -> some View {
         let ink = theme.pila
         let type: PilaType = item.selected ? .emphasis : (item.quiet ? .quiet : .value)
         let label: PilaType = item.selected ? .emphasis : .label
-        let color = item.quiet && !item.selected ? ink.inkQuiet : ink.ink
+        let color = item.quiet && !item.selected && hovered != i ? ink.inkQuiet : ink.ink
         let key = PilaType.uppercase(item.key, language: loc.language)
         return HStack(spacing: 0) {
             switch style {
@@ -754,7 +838,10 @@ struct PilaRegister: View {
             case .kv, .colon:
                 label.text(key, language: loc.language)
                     .foregroundStyle(item.selected ? ink.ink : ink.inkMuted)
-                    .frame(width: style == .colon ? 92 : 104, alignment: .leading)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: keyWidth - 12, alignment: .leading)
+                if style == .kv { Spacer().frame(width: 12) }
                 if style == .colon { type.text(":").frame(width: 12, alignment: .leading) }
             }
             VStack(alignment: style == .list ? .trailing : .leading, spacing: 0) {
@@ -766,14 +853,14 @@ struct PilaRegister: View {
                 }
                 if let detail = item.detail {
                     PilaType.quiet.text(detail, language: loc.language)
-                        .foregroundStyle(ink.inkQuiet).frame(height: 17)
+                        .foregroundStyle(hovered == i ? ink.ink : ink.inkQuiet).frame(height: 17)
                 }
             }
         }
         .foregroundStyle(color)
         .frame(maxWidth: .infinity, minHeight: item.detail != nil ? 34 : (item.action == nil ? 17 : 24), alignment: .leading)
         .overlay(alignment: .leading) {
-            if item.selected { Circle().fill(ink.ink).frame(width: 4, height: 4).offset(x: -12) }
+            if item.selected { Circle().fill(ink.ink).frame(width: 4, height: 4).offset(x: -10) }
         }
         .background {
             if hovered == i && !isStatic { RoundedRectangle(cornerRadius: 6).fill(ink.hoverWash) }
@@ -784,14 +871,15 @@ struct PilaRegister: View {
     }
 
     var body: some View {
+        let width = keyWidth
         VStack(spacing: 0) {
             ForEach(rows.indices, id: \.self) { i in
                 if let action = rows[i].action, !isStatic {
-                    Button(action: action) { row(rows[i], at: i) }
+                    Button(action: action) { row(rows[i], at: i, keyWidth: width) }
                         .buttonStyle(.plain)
                         .modifier(PilaActionFocus())
                         .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
-                } else { row(rows[i], at: i) }
+                } else { row(rows[i], at: i, keyWidth: width) }
             }
         }
     }
@@ -803,23 +891,53 @@ private extension PilaPoint2D {
     var point: CGPoint { CGPoint(x: x, y: y) }
 }
 
+private func pilaRGBA(_ color: CGColor) -> [Int] {
+    (color.components ?? []).map { Int(truncatingIfNeeded: Double($0).bitPattern) }
+}
+
+struct PilaBrandGlyphView: View {
+    let source: AgentSource
+    var size: CGFloat = 18
+    var tint: Color? = nil
+    var useMonochromeFallback = false
+    @Environment(\.agyTheme) private var theme
+
+    private var kind: PilaDotGlyphKind {
+        switch source {
+        case .antigravity: .brandAntigravity
+        case .codex: .brandCodex
+        case .claudeCode: .brandClaude
+        }
+    }
+
+    var body: some View {
+        if useMonochromeFallback {
+            // pila-lint: allow brandFallback
+            AgentSourceIcon(source: source, size: size, color: tint ?? theme.pila.ink)
+        } else {
+            PilaDotGlyph(kind: kind, size: size, tint: tint)
+        }
+    }
+}
+
 struct PilaDotGlyph: View {
     let kind: PilaDotGlyphKind
-    var size: CGFloat = 16
+    var size: CGFloat = 18
+    var tint: Color? = nil
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let key = TelemetryArtKey("pila.glyph.v4", strings: [kind.rawValue], theme: theme.cacheKey)
+        let ink = resolveCGColor(tint ?? theme.pila.ink, isDark: theme.isDark)
+        let key = TelemetryArtKey("pila.glyph.v41", ints: pilaRGBA(ink), strings: [kind.rawValue], theme: theme.cacheKey)
         CachedCGTelemetryArtwork(key: key, width: size, height: size) { context, size in
-            let pitch = size.width / 9
+            let pitch = size.width / CGFloat(PilaDotGlyphCatalog.gridSize(for: kind))
             let base = resolveCGColor(theme.pila.inkWhisper, isDark: theme.isDark)
-            let ink = resolveCGColor(theme.pila.ink, isDark: theme.isDark)
             for (row, line) in PilaDotGlyphCatalog.grid(for: kind).enumerated() {
                 for (col, active) in line.enumerated() {
                     let x = ((CGFloat(col) + 0.5) * pitch * 2).rounded() / 2
                     let y = ((CGFloat(row) + 0.5) * pitch * 2).rounded() / 2
                     context.setFillColor(active ? ink : base)
-                    context.fillEllipse(in: pilaCircle(x, y, pitch * (active ? 0.70 : 0.26)))
+                    context.fillEllipse(in: pilaCircle(x, y, pitch * (active ? 0.78 : 0.24)))
                 }
             }
         }
@@ -891,7 +1009,7 @@ struct PilaHalftonePath: View {
                 draw(layout, in: context, orb: showOrb)
             }
             if let candidate, let last = layout.nodes.last {
-                PilaOrb(candidate: candidate, size: .inline).position(last.point)
+                PilaOrb(candidate: candidate, role: .focalLamp).position(last.point)
             }
         }
         .clipped()
@@ -905,9 +1023,16 @@ struct PilaHalftonePath: View {
         let sparse = NSColor(p.halftoneSparse).usingColorSpace(.sRGB)!
         let dense = NSColor(p.halftoneDense).usingColorSpace(.sRGB)!
         context.setFillColorSpace(agySRGBColorSpace)
+        let frontier = orb ? layout.nodes.last : nil
         for dot in layout.dots {
+            // Let the paper show through beneath the focal light. Dense blue-grey
+            // dots otherwise join its low-opacity fringe and distort the silhouette.
+            if let frontier {
+                let underLamp = hypot(dot.x - frontier.x, dot.y - frontier.y) <= PilaOrbRole.focalLamp.outerDiameter / 2
+                context.setAlpha(underLamp ? 0.35 : 1)
+            }
             let t = dot.density
-            if dot.density < 0.001 {
+            if dot.diameter == 1 {
                 context.setFillColor(background)
             } else {
                 context.setFillColor(red: sparse.redComponent * (1 - t) + dense.redComponent * t,
@@ -916,6 +1041,7 @@ struct PilaHalftonePath: View {
             }
             context.fillEllipse(in: pilaCircle(dot.x, dot.y, dot.diameter))
         }
+        context.setAlpha(1)
         guard let first = layout.nodes.first else { return }
         context.setLineWidth(2.5)
         context.setLineJoin(.round)
@@ -937,6 +1063,10 @@ struct PilaHalftonePath: View {
 struct PilaBarcode: View {
     let layout: PilaBarcodeLayout
     var candidate: PilaOrbCandidate?
+    var accentIndex: Int? = nil
+    var accentColor: Color? = nil
+    var accentFaceId: String? = nil
+    var accentSemantic: String? = nil
     var showsAverage = false
     var activeKeys: Set<String> = []
     var selectedDayKey: String?
@@ -956,7 +1086,7 @@ struct PilaBarcode: View {
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .kern: PilaType.label.tracking]
         var widths = [String: Double]()
         for input in inputs {
-            widths[input.dayKey] = ceil((String(input.dayOfMonth) as NSString).size(withAttributes: attrs).width)
+            widths[input.dayKey] = ceil((PilaBarcodeLayout.dayLabel(input.dayOfMonth) as NSString).size(withAttributes: attrs).width)
         }
         return widths
     }
@@ -1042,10 +1172,27 @@ struct PilaBarcode: View {
         return slot
     }
 
+    private struct Accent {
+        let slot: PilaBarcodeLayout.Slot
+        let color: CGColor
+        let rect: CGRect
+    }
+
+    private var accent: Accent? {
+        guard let accentIndex, let accentColor, let slot = layout.solidSlot(at: accentIndex) else { return nil }
+        let focus = layout.hasFocusedOverlay
+        let rect = CGRect(x: slot.centerX - slot.width / 2, y: focus ? slot.focusedTopY : slot.topY,
+                          width: slot.width, height: focus ? slot.focusedHeight : slot.height)
+        return Accent(slot: slot, color: resolveCGColor(accentColor, isDark: theme.isDark),
+                      rect: focus ? rect.insetBy(dx: 0.75, dy: 0.75) : rect)
+    }
+
     private var artwork: some View {
         let band = layout.plotHeight + layout.markerBandHeight
+        let accent = self.accent
+        let accentKey = accent.map { [$0.slot.index] + pilaRGBA($0.color) } ?? []
         let key = TelemetryArtKey("pila.barcode", ints: [Int(truncatingIfNeeded: layout.geometryDigest),
-            Int(truncatingIfNeeded: layout.focusDigest), layout.hasFocusedOverlay ? 1 : 0, showsAverage ? 1 : 0],
+            Int(truncatingIfNeeded: layout.focusDigest), layout.hasFocusedOverlay ? 1 : 0, showsAverage ? 1 : 0] + accentKey,
             strings: activeKeys.sorted(), theme: theme.cacheKey)
         return ZStack(alignment: .topLeading) {
             CachedCGTelemetryArtwork(key: key, width: layout.availableWidth, height: band) { context, _ in
@@ -1059,19 +1206,29 @@ struct PilaBarcode: View {
                 }
                 for slot in layout.slots {
                     context.setAlpha(activeKeys.isEmpty || activeKeys.contains(slot.dayKey) ? 1 : 0.35)
-                    draw(slot, context: context)
+                    draw(slot, context: context, accent: accent)
                 }
             }
             .opacity(highlight == nil ? 1 : 0.35)
             if let slot = highlight {
                 Canvas { context, _ in
-                    context.withCGContext { draw(slot, context: $0) }
+                    context.withCGContext { draw(slot, context: $0, accent: accent) }
                 }
                 .frame(width: layout.availableWidth, height: band)
             }
             ForEach(layout.labels, id: \.index) { label in
-                PilaType.label.text(String(layout.slots[label.index].dayOfMonth), language: loc.language)
+                PilaType.label.text(PilaBarcodeLayout.dayLabel(layout.slots[label.index].dayOfMonth), language: loc.language)
                     .foregroundStyle(theme.pila.inkMuted).fixedSize().position(x: label.centerX, y: band + 8.5)
+            }
+            if isStatic, let accent {
+                GeometryReader { proxy in
+                    let origin = proxy.frame(in: .global).origin
+                    let face = accentFaceId ?? candidate?.faceId ?? "barcode"
+                    Color.clear.preference(key: PilaAccentRegistry.self, value: [
+                        .init(id: face + "." + accent.slot.dayKey, faceId: face, semantic: accentSemantic ?? "barcode",
+                              rect: accent.rect.offsetBy(dx: origin.x, dy: origin.y))
+                    ])
+                }
             }
             if let candidate, let peak = layout.peakSlot {
                 PilaOrb(candidate: candidate, size: .inline).position(x: peak.centerX, y: peak.topY)
@@ -1080,15 +1237,19 @@ struct PilaBarcode: View {
         .frame(width: layout.availableWidth, height: band + (layout.labels.isEmpty ? 0 : 17), alignment: .topLeading)
     }
 
-    private func draw(_ slot: PilaBarcodeLayout.Slot, context: CGContext) {
+    private func draw(_ slot: PilaBarcodeLayout.Slot, context: CGContext, accent: Accent?) {
         let p = theme.pila
         func color(_ color: Color) -> CGColor { resolveCGColor(color, isDark: theme.isDark) }
         func bar(_ y: Double, _ height: Double, inset: Double = 0, outline: Bool = false) {
-            guard height > 0 else { return }
+            guard height > 2 * inset else { return }
             let rect = CGRect(x: slot.centerX - slot.width / 2, y: y, width: slot.width, height: height)
                 .insetBy(dx: inset, dy: inset)
             let r = min(rect.width, rect.height) / 2
-            context.setFillColor(color(p.inkSolid))
+            if !outline, let accent, accent.slot.index == slot.index {
+                context.setFillColor(accent.color)
+            } else {
+                context.setFillColor(color(p.inkSolid))
+            }
             context.addPath(CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil))
             context.drawPath(using: outline ? .stroke : .fill)
         }
@@ -1146,6 +1307,7 @@ struct PilaDotNumerals: View {
     private let text: String
     private let unit: String?
     private let dial: PilaDotNumeralLayout?
+    private let stamp: PilaDotStampFont.Layout?
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
@@ -1153,12 +1315,21 @@ struct PilaDotNumerals: View {
         self.text = text.replacingOccurrences(of: "-", with: "−")
         self.unit = unit
         dial = nil
+        stamp = nil
+    }
+
+    init(stamp: String) {
+        text = stamp
+        unit = nil
+        dial = nil
+        self.stamp = PilaDotStampFont.glyphPoints(for: stamp)
     }
 
     init(layout: PilaDotNumeralLayout) {
         text = String(layout.value) + (layout.percentDots.isEmpty ? "" : "%")
         unit = nil
         dial = layout
+        stamp = nil
     }
 
     var body: some View {
@@ -1172,6 +1343,14 @@ struct PilaDotNumerals: View {
                         context.fill(Path(ellipseIn: pilaCircle(dot.x, dot.y, dot.diameter)), with: .color(theme.pila.inkFaint))
                     }
                 }.frame(width: dial.dialDiameter, height: dial.dialDiameter)
+            } else if let stamp {
+                Canvas { context, _ in
+                    for point in stamp.points {
+                        let x = (Double(point.col) + 0.5) * 1.6
+                        let y = (Double(point.row) + 0.5) * 1.6
+                        context.fill(Path(ellipseIn: pilaCircle(x, y, 1.1)), with: .color(theme.pila.inkFaint))
+                    }
+                }.frame(width: Double(stamp.width) * 1.6, height: 11.2)
             } else {
                 let layout = PilaDotStampFont.kpiLayout(for: text)
                 HStack(alignment: .bottom, spacing: 5) {
@@ -1203,21 +1382,22 @@ struct PilaDotRing: View {
     var body: some View {
         ZStack {
             Canvas { context, _ in
+                let metrics = PilaDotRingDialLayout.Metrics(dialDiameter: diameter)
                 for dot in layout.dots {
                     let filled = dot.fillFraction > 0
-                    let d = filled ? 2.6 * sqrt(dot.fillFraction) : 1.6
+                    let d = metrics.dotDiameter(fillFraction: dot.fillFraction)
                     let rect = pilaCircle(dot.xNorm * diameter, dot.yNorm * diameter, d)
                     context.fill(Path(ellipseIn: rect), with: .color(filled ? theme.pila.ink : theme.pila.inkWhisper))
                 }
                 if let expected = layout.expectedMarkerPoint {
-                    let rect = pilaCircle(expected.x * diameter, expected.y * diameter, 5.5)
-                    context.stroke(Path(ellipseIn: rect), with: .color(theme.pila.inkMuted), lineWidth: 1)
+                    let rect = pilaCircle(expected.x * diameter, expected.y * diameter, metrics.markerDiameter)
+                    context.stroke(Path(ellipseIn: rect), with: .color(theme.pila.inkMuted), lineWidth: metrics.markerStroke)
                 }
             }
             if showsNumeral { PilaDotNumerals(layout: layout.numeralLayout(dialDiameter: diameter)) }
             if let candidate, let index = layout.lastFilledDotIndex {
                 let dot = layout.dots[index]
-                PilaOrb(candidate: candidate, size: .inline).position(x: dot.xNorm * diameter, y: dot.yNorm * diameter)
+                PilaOrb(candidate: candidate, role: .focalLamp).position(x: dot.xNorm * diameter, y: dot.yNorm * diameter)
             }
         }
         .frame(width: diameter, height: diameter)

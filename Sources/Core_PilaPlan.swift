@@ -26,9 +26,9 @@ public struct PilaDotNumeralLayout: Hashable, Sendable {
         let center = diameter / 2
         let scale = diameter / 128
         let pitch = (value < 100 ? 4.5 : 3.5) * scale
-        let dot = (value < 100 ? 2.5 : 2.0) * scale
+        let dot = diameter > 0 ? max(1.4, (value < 100 ? 2.5 : 2.0) * scale) : 0
         let unit = (value < 100 ? 3.0 : 2.5) * scale
-        let percentDot = 1.5 * scale
+        let percentDot = diameter > 0 ? max(1.4, 1.5 * scale) : 0
 
         // Lay out the suffix from the trimmed digit ink, then center the entire readout.
         let points = PilaDotStampFont.glyphPoints(for: String(value)).points
@@ -171,7 +171,25 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     public static let startAngleDeg = 130.0
     public static let sweepAngleDeg = 280.0
     public static let ringRadiusNorm = 0.39
-    public static let filledDotDiameterNorm = 2.6 / 128.0
+    private static let filledDotDiameter = 2.6
+    public static let filledDotDiameterNorm = filledDotDiameter / 128.0
+    public static let markerRadiusNorm = 0.465
+
+    public struct Metrics: Hashable, Sendable {
+        public let markerDiameter, markerStroke, filledDiameter, emptyDiameter: Double
+
+        public init(dialDiameter: Double) {
+            let scale = dialDiameter.isFinite ? max(0, dialDiameter) / 128 : 0
+            markerDiameter = 5.5 * scale
+            markerStroke = scale
+            filledDiameter = filledDotDiameter * scale
+            emptyDiameter = 1.6 * scale
+        }
+
+        public func dotDiameter(fillFraction: Double) -> Double {
+            fillFraction > 0 ? filledDiameter * sqrt(min(1, fillFraction)) : emptyDiameter
+        }
+    }
 
     public let dots: [PilaRingDot]
     public let remainingFraction: Double
@@ -201,7 +219,7 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     }
 
     static func markerPoint(_ fraction: Double) -> Point2D {
-        point(fraction, radius: 0.465)
+        point(fraction, radius: markerRadiusNorm)
     }
 
     public static func build(remainingFraction: Double, expectedRemainingFraction: Double? = nil,

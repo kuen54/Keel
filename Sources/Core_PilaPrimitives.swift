@@ -88,88 +88,106 @@ public enum PilaDotGlyphKind: String, CaseIterable, Hashable, Sendable {
     case at, braces, cube, prompt, signal, hourglass, directory, flag, sparkle, power
     case chevronA, keel, refresh, menu, close, replay, copy, play, pause
     case stepBack, stepForward, missionPrev, missionNext, check
+    case brandAntigravity, brandCodex, brandClaude
 }
 
 public enum PilaDotGlyphCatalog {
+    public static func gridSize(for kind: PilaDotGlyphKind) -> Int {
+        switch kind {
+        case .brandAntigravity, .brandCodex, .brandClaude, .keel: 11
+        default: 9
+        }
+    }
+
     public static func rows(for kind: PilaDotGlyphKind) -> [UInt16] {
         switch kind {
         case .at:
-            return [0b000000000, 0b001111100, 0b010000010, 0b010111010, 0b010101010,
-                    0b010111100, 0b010000000, 0b001111100, 0b000000000]
+            return [0b001111100, 0b011111110, 0b110000011, 0b110111011, 0b110101011,
+                    0b110111111, 0b110000000, 0b011111100, 0b001111100]
         case .braces:
-            return [0b000000000, 0b011000110, 0b010000010, 0b010000010, 0b110000011,
-                    0b010000010, 0b010000010, 0b011000110, 0b000000000]
+            return [0b011100111, 0b011100111, 0b011000110, 0b110000011, 0b110000011,
+                    0b110000011, 0b011000110, 0b011100111, 0b011100111]
         case .cube:
-            return [0b000010000, 0b001101100, 0b010000010, 0b011000110, 0b010111010,
-                    0b010010010, 0b010010010, 0b001101100, 0b000010000]
+            return [0b000111000, 0b011101110, 0b111000111, 0b110101011, 0b111111111,
+                    0b110010011, 0b110110011, 0b011111110, 0b000111000]
         case .prompt:
-            return [0b000000000, 0b011000000, 0b001100000, 0b000110000, 0b000110000,
-                    0b001100000, 0b011000000, 0b000001110, 0b000000000]
+            return [0b110000000, 0b111000000, 0b011100000, 0b001110000, 0b011100000,
+                    0b111000000, 0b110000000, 0b000011111, 0b000011111]
         case .signal:
-            return [0b000000000, 0b000000010, 0b000000010, 0b000001010, 0b000001010,
-                    0b000101010, 0b000101010, 0b010101010, 0b000000000]
+            return [0b000000011, 0b000000011, 0b000000011, 0b000011011, 0b000011011,
+                    0b000011011, 0b011011011, 0b011011011, 0b011011011]
         case .hourglass:
-            return [0b000000000, 0b011111110, 0b001000100, 0b000101000, 0b000010000,
-                    0b000101000, 0b001111100, 0b011111110, 0b000000000]
+            return [0b111111111, 0b111111111, 0b011000110, 0b001101100, 0b000111000,
+                    0b001111100, 0b011111110, 0b111111111, 0b111111111]
         case .directory:
-            return [0b000000000, 0b011100000, 0b011111110, 0b011111110, 0b010000010,
-                    0b010000010, 0b010000010, 0b011111110, 0b000000000]
+            return [0b111100000, 0b111110000, 0b111111111, 0b111111111, 0b110000011,
+                    0b110000011, 0b110000011, 0b111111111, 0b011111110]
         case .flag:
-            return [0b000000000, 0b011100000, 0b011111110, 0b011111110, 0b010011110,
-                    0b010000000, 0b010000000, 0b010000000, 0b000000000]
+            return [0b111110000, 0b111111111, 0b111111111, 0b110111111, 0b110001111,
+                    0b110000000, 0b110000000, 0b110000000, 0b110000000]
         case .sparkle:
-            return [0b000000000, 0b000010000, 0b000010000, 0b000111000, 0b011111110,
-                    0b000111000, 0b000010000, 0b000010000, 0b000000000]
+            return [0b000010000, 0b000010000, 0b000111000, 0b001111100, 0b111111111,
+                    0b001111100, 0b000111000, 0b000010000, 0b000010000]
         case .power:
-            return [0b000010000, 0b001010100, 0b010010010, 0b010010010, 0b010000010,
-                    0b010000010, 0b010000010, 0b001111100, 0b000000000]
+            return [0b000110000, 0b010110010, 0b110110011, 0b110110011, 0b110000011,
+                    0b110000011, 0b111000111, 0b011111110, 0b001111100]
         case .chevronA:
-            return [0b000000000, 0b000010000, 0b000101000, 0b000101000, 0b001000100,
-                    0b001000100, 0b010000010, 0b100000001, 0b000000000]
+            return [0b000000000, 0b000111000, 0b000111000, 0b001101100, 0b001101100,
+                    0b011000110, 0b011000110, 0b110000011, 0b000000000]
         case .keel:
-            return [0b010000010, 0b010000100, 0b010001000, 0b001010000, 0b001010000,
-                    0b010001000, 0b010000100, 0b010000010, 0b010000000]
+            return [0b01100000110, 0b01100001110, 0b01100011100, 0b01100111000, 0b01101110000,
+                    0b01111100000, 0b01101110000, 0b01100111000, 0b01100011100, 0b01100001110, 0b01100000110]
         case .refresh:
-            return [0b000001000, 0b001111100, 0b010001000, 0b010000010, 0b010000010,
-                    0b010000010, 0b000100010, 0b001111100, 0b000100000]
+            return [0b001111001, 0b011111111, 0b111001111, 0b110011111, 0b110000011,
+                    0b111110011, 0b111100111, 0b111111110, 0b100111100]
         case .menu:
-            return [0b000000000, 0b011111110, 0b000000000, 0b000000000, 0b011111110,
-                    0b000000000, 0b000000000, 0b011111110, 0b000000000]
+            return [0b011111110, 0b011111110, 0b000000000, 0b011111110, 0b011111110,
+                    0b000000000, 0b011111110, 0b011111110, 0b000000000]
         case .close:
-            return [0b000000000, 0b010000010, 0b001000100, 0b000101000, 0b000010000,
-                    0b000101000, 0b001000100, 0b010000010, 0b000000000]
+            return [0b110000011, 0b111000111, 0b011101110, 0b001111100, 0b000111000,
+                    0b001111100, 0b011101110, 0b111000111, 0b110000011]
         case .replay:
-            return [0b001000000, 0b010011100, 0b111100010, 0b010000001, 0b001000001,
-                    0b000000001, 0b010000010, 0b001111100, 0b000000000]
+            return [0b001100000, 0b011111100, 0b111111110, 0b111100111, 0b011100011,
+                    0b001000011, 0b110000111, 0b111111110, 0b011111100]
         case .copy:
-            return [0b011111000, 0b010001000, 0b010111110, 0b010100010, 0b010100010,
-                    0b011100010, 0b000100010, 0b000111110, 0b000000000]
+            return [0b111111000, 0b111111000, 0b110000000, 0b110111111, 0b110111111,
+                    0b110110011, 0b000110011, 0b000111111, 0b000111111]
         case .play:
-            return [0b001000000, 0b001100000, 0b001010000, 0b001001000, 0b001000100,
-                    0b001001000, 0b001010000, 0b001100000, 0b001000000]
+            return [0b011000000, 0b011100000, 0b011111000, 0b011111100, 0b011111111,
+                    0b011111100, 0b011111000, 0b011100000, 0b011000000]
         case .pause:
-            return [0b000000000, 0b001000100, 0b001000100, 0b001000100, 0b001000100,
-                    0b001000100, 0b001000100, 0b001000100, 0b000000000]
+            return [0b000000000, 0b011000110, 0b011000110, 0b011000110, 0b011000110,
+                    0b011000110, 0b011000110, 0b011000110, 0b000000000]
         case .stepBack:
-            return [0b000000000, 0b000001000, 0b000010000, 0b000100000, 0b001000000,
-                    0b000100000, 0b000010000, 0b000001000, 0b000000000]
+            return [0b000001100, 0b000011100, 0b000111000, 0b001110000, 0b011100000,
+                    0b001110000, 0b000111000, 0b000011100, 0b000001100]
         case .stepForward:
-            return [0b000000000, 0b000100000, 0b000010000, 0b000001000, 0b000000100,
-                    0b000001000, 0b000010000, 0b000100000, 0b000000000]
+            return [0b001100000, 0b001110000, 0b000111000, 0b000011100, 0b000001110,
+                    0b000011100, 0b000111000, 0b001110000, 0b001100000]
         case .missionPrev:
-            return [0b000000000, 0b000100010, 0b001000100, 0b010001000, 0b100010000,
-                    0b010001000, 0b001000100, 0b000100010, 0b000000000]
+            return [0b000000000, 0b000110011, 0b001100110, 0b011001100, 0b110011000,
+                    0b011001100, 0b001100110, 0b000110011, 0b000000000]
         case .missionNext:
-            return [0b000000000, 0b010001000, 0b001000100, 0b000100010, 0b000010001,
-                    0b000100010, 0b001000100, 0b010001000, 0b000000000]
+            return [0b000000000, 0b110011000, 0b011001100, 0b001100110, 0b000110011,
+                    0b001100110, 0b011001100, 0b110011000, 0b000000000]
         case .check:
-            return [0b000000000, 0b000000000, 0b000000001, 0b000000010, 0b000000100,
-                    0b010001000, 0b001010000, 0b000100000, 0b000000000]
+            return [0b000000000, 0b000000011, 0b000000111, 0b000001110, 0b110011100,
+                    0b111111000, 0b011110000, 0b001100000, 0b000000000]
+        case .brandAntigravity:
+            return [0b00001110000, 0b00011111000, 0b00111011100, 0b00110001100, 0b00110001100,
+                    0b01100000110, 0b01100000110, 0b01100000110, 0b11000000011, 0b11000000011, 0b00000000000]
+        case .brandCodex:
+            return [0b01100000000, 0b01110000000, 0b00111000000, 0b00011100000, 0b00001110000,
+                    0b00011100000, 0b00111000000, 0b01110000000, 0b01100000000, 0b00000111111, 0b00000111111]
+        case .brandClaude:
+            return [0b00001000000, 0b01001000000, 0b00101101000, 0b00111111001, 0b01011111110,
+                    0b00111111100, 0b01111111010, 0b10011111100, 0b00010110100, 0b00000010010, 0b00000010000]
         }
     }
 
     public static func grid(for kind: PilaDotGlyphKind) -> [[Bool]] {
-        rows(for: kind).map { mask in (0..<9).map { mask & (1 << (8 - $0)) != 0 } }
+        let size = gridSize(for: kind)
+        return rows(for: kind).map { mask in (0..<size).map { mask & (1 << (size - 1 - $0)) != 0 } }
     }
 }
 
@@ -322,6 +340,8 @@ extension ActiveInterval: Hashable {
 public struct PilaBarcodeLayout: Hashable, Sendable {
     public enum Mode: String, Hashable, Sendable { case bilateral, baseline }
 
+    public static func dayLabel(_ day: Int) -> String { String(format: "%02d", day) }
+
     public struct Slot: Hashable, Sendable {
         public let index: Int
         public let dayKey: String
@@ -353,6 +373,15 @@ public struct PilaBarcodeLayout: Hashable, Sendable {
     public private(set) var hasFocusedOverlay = false
     private let indexByKey: [String: Int]
     private let peakIndex, todayIndex: Int?
+
+    /// Only an existing positive fill can carry a data accent.
+    public func solidSlot(at index: Int) -> Slot? {
+        guard slots.indices.contains(index) else { return nil }
+        let slot = slots[index]
+        guard slot.state == .value, slot.value > 0, slot.height > 0 else { return nil }
+        if hasFocusedOverlay && (slot.focusedValue <= 0 || slot.focusedHeight <= 1.5) { return nil }
+        return slot
+    }
 
     public var axisY: Double { mode == .bilateral ? plotHeight / 2 : plotHeight }
     public var peakSlot: Slot? { peakIndex.map { slots[$0] } }
@@ -585,28 +614,55 @@ public struct PilaHalftonePathLayout: Hashable, Sendable {
         digest.combine(height)
         digest.combine(bleed)
         digest.combine(curve.geometryDigest)
-        let dx = min(12, width * 0.15), dy = min(12, height * 0.25)
+        let dx = width >= 56 ? 18 : width * 0.25
+        let dy = height >= 64 ? 18 : height * 0.25
+        let xOrigin = (width - (columns - 1) * pitch) / 2
+        let yOrigin = (height - (rows - 1) * pitch) / 2
+
+        // Center the area under the interpolant, including the flat extensions
+        // at both edges. Keep a single affine scale for the field and nodes.
+        func crest(_ x: Double) -> Double {
+            curve.normalizedCrest(atNormalizedX: (x - dx) / (width - 2 * dx))
+        }
+        let mean = (0..<32).reduce(0.0) { sum, i in
+            sum + crest(width * (Double(i) + 0.5) / 32) / 32
+        }
+        let span = (height / 2 - dy) / max(mean, 1 - mean)
         func ordinate(_ level: Double) -> Double {
-            dy + (height - 2 * dy) * (1 - level)
+            min(height - dy, max(dy, height / 2 + (mean - level) * span))
         }
         let nodes = curve.isActive ? curve.samples.indices.map { i -> PilaPoint2D in
             let fraction = curve.samples.count > 1 ? Double(i) / Double(curve.samples.count - 1) : 1
             return .init(x: dx + (width - 2 * dx) * fraction,
                          y: ordinate(curve.samples[i] / curve.peakSampleTPS))
         } : []
-        let xOrigin = (width - (columns - 1) * pitch) / 2
-        let yOrigin = (height - (rows - 1) * pitch) / 2
+
+        // Two low-frequency waves with independent phases, bounded by 1.5 pitches.
+        let phase = Double(curve.geometryDigest & 0xffff) * (2 * Double.pi / 65536)
+        let offset = Double((curve.geometryDigest >> 16) & 0xffff) * (2 * Double.pi / 65536)
         var dots = [Dot]()
         dots.reserveCapacity(Int(columns) * Int(rows))
         for col in 0..<Int(columns) {
             let x = xOrigin + Double(col) * pitch
-            let level = curve.normalizedCrest(atNormalizedX: (x - dx) / (width - 2 * dx))
-            let crest = ordinate(level)
+            let ripple = sin(x / 13 + phase) + 0.5 * sin(x / 7 + offset)
+            let edge = ordinate(crest(x)) + min(pitch, height / 24) * ripple
             for row in 0..<Int(rows) {
                 let y = yOrigin + Double(row) * pitch
-                let distance = (y - crest) / min(height / 4, 13 + 14 * level)
-                let density = curve.isActive ? (0.73 + 0.27 * level) * exp(-0.5 * distance * distance) : 0
-                dots.append(.init(x: x, y: y, diameter: 1 + 3.6 * density, density: density))
+                let depth = (y - edge) / pitch
+                let diameter, density: Double
+                if !curve.isActive || depth < -4 {
+                    (diameter, density) = (1, 0)
+                } else if depth < -1.5 {
+                    diameter = 1 + 0.6 * exp(1.6 * (depth + 1.5))
+                    density = 0
+                } else if depth < 1 {
+                    density = (depth + 1.5) / 2.5
+                    diameter = 1.6 + 1.4 * density
+                } else {
+                    density = 1
+                    diameter = 4 + 0.6 * sin(x / 17 + phase) * cos(y / 21 + offset)
+                }
+                dots.append(.init(x: x, y: y, diameter: diameter, density: density))
             }
         }
         return .init(dots: dots, nodes: nodes, sampleCount: count, geometryDigest: digest.value)

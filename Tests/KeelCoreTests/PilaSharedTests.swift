@@ -49,24 +49,37 @@ struct PilaPrimitivesTests {
     @Test("All icon masks and discrete stamp character bounds")
     func matrices() {
         let glyphs = PilaDotGlyphKind.allCases
-        #expect(glyphs.count == 24)
-        #expect(Set(glyphs.map(PilaDotGlyphCatalog.rows)).count == 24)
+        #expect(glyphs.count == 27)
+        #expect(Set(glyphs.map(PilaDotGlyphCatalog.rows)).count == glyphs.count)
         for kind in glyphs {
             let grid = PilaDotGlyphCatalog.grid(for: kind)
-            #expect(grid.count == 9)
-            #expect(grid.allSatisfy { $0.count == 9 })
-            #expect(grid.joined().contains(true))
-            let nonEmptyColumns = (0..<9).filter { column in grid.contains { $0[column] } }
-            #expect(nonEmptyColumns.count >= 2)
-            #expect(PilaDotGlyphCatalog.rows(for: kind).allSatisfy { $0 < 512 })
-            if kind == .cube { #expect(grid.allSatisfy { $0.contains(true) }) }
-        }
-        // The original ten include filled regions. V4 additions use single-dot strokes.
-        for kind in glyphs.dropFirst(10) {
+            let brand = [PilaDotGlyphKind.keel, .brandAntigravity, .brandCodex, .brandClaude].contains(kind)
+            let n = brand ? 11 : 9
+            #expect(PilaDotGlyphCatalog.gridSize(for: kind) == n)
+            #expect(grid.count == n && grid.allSatisfy { $0.count == n })
+            #expect(grid.joined().filter { $0 }.count >= (brand ? 31 : 21), "\(kind)")
             let rows = PilaDotGlyphCatalog.rows(for: kind)
-            for (upper, lower) in zip(rows, rows.dropFirst()) {
-                let common = upper & lower
-                #expect(common & (common >> 1) == 0)
+            #expect(rows.allSatisfy { $0 < 1 << n })
+            for (mask, row) in zip(rows, grid) {
+                #expect(row.reduce(UInt16(0)) { ($0 << 1) | ($1 ? 1 : 0) } == mask)
+            }
+            // Any three consecutive isolated pixels form a thin main stroke.
+            // Diagonals and tapered tips have fewer than three in a row.
+            for vertical in [false, true] {
+                func filled(_ i: Int, _ j: Int) -> Bool {
+                    (0..<n).contains(i) && (vertical ? grid[j][i] : grid[i][j])
+                }
+                for i in 0..<n {
+                    var run = 0
+                    for j in 0..<n {
+                        let isolated = filled(i, j) && !filled(i - 1, j) && !filled(i + 1, j)
+                        run = isolated ? run + 1 : 0
+                        #expect(run < 3, "\(kind) vertical=\(vertical) \(i),\(j)")
+                    }
+                }
+            }
+            if kind == .brandClaude {
+                #expect(grid[4...6].allSatisfy { $0[4...6].allSatisfy { $0 } })
             }
         }
         for ch in "0123456789%ABCDEFGHIJKLMNOPQRSTUVWXYZ-.:/+" {
@@ -162,7 +175,8 @@ struct PilaSharedTests {
             let plot = PilaHalftonePathLayout.build(snapshot: live)
             #expect(plot.sampleCount == min(20, count))
             #expect(plot.nodes.count == min(8, count))
-            #expect(plot.nodes.last == PilaPoint2D(x: 178, y: 12))
+            #expect(plot.nodes.last?.x == 172)
+            #expect(plot.nodes.allSatisfy { (18...172).contains($0.x) && (18...142).contains($0.y) })
             #expect(plot.dots.allSatisfy { (1...4.6).contains($0.diameter) && (0...1).contains($0.density) })
             #expect(plot.dots.contains { $0.x < 0 } && plot.dots.contains { $0.y > 160 })
             let inset = PilaHalftonePathLayout.build(snapshot: live, bleed: false)
@@ -281,7 +295,7 @@ struct PilaShellTests {
         // Exhaustively visit every order, not a random sample.
         func check(_ prefix: [PilaOrbCandidate], remaining: [PilaOrbCandidate]) {
             if remaining.isEmpty {
-                #expect(PilaOrbBudget.grants(for: prefix) == ["row", "frontier"])
+                #expect(PilaOrbBudget.grants(for: prefix) == ["row", "frontier", "peak"])
                 return
             }
             for i in remaining.indices {
@@ -308,7 +322,7 @@ struct PilaShellTests {
             let winners = candidates.filter { granted.contains($0.id) }
             #expect(granted == PilaOrbBudget.grants(for: candidates.reversed()))
             #expect(granted == PilaOrbBudget.grants(for: candidates + candidates))
-            #expect(winners.count <= 2)
+            #expect(winners.count <= 4)
             #expect(Set(winners.map(\.faceId)).count == winners.count)
             #expect(Set(winners.map(\.dedupKey)).count == winners.count)
             for winner in winners {
@@ -340,5 +354,135 @@ struct PilaShellTests {
         #expect(stack.top == nil && stack.entries.isEmpty)
         let dismissedEmpty = stack.dismissTop()
         #expect(!dismissedEmpty)
+    }
+}
+
+extension PilaSharedTests {
+    @Test func orbRolesAndBudget() {
+        let roles: [PilaOrbRole] = [.lamp, .focalLamp, .inline, .micro]
+        #expect(roles.map(\.outerDiameter) == [42, 32, 22, 12])
+        #expect(roles.map(\.coreDiameter) == [10.1, 7, 5.9, 3.5])
+        #expect(roles.map(\.layoutSize) == [22, 16, 14, 8])
+        #expect(roles.map(\.visibleDiameterRange) == [25...34, 18...26, 13...19, 7...11])
+        let items: [PilaOrbCandidate] = [
+            .init(id: "tab", role: .micro, priority: .p1, semantic: .rose, faceId: "tabs",
+                  dedupKey: "a", specificity: 1, rank: 99),
+            .init(id: "alert", role: .inline, priority: .p1, semantic: .rose, faceId: "rows",
+                  cardId: "live", dedupKey: "a", specificity: 2, rank: 8),
+            .init(id: "second", role: .inline, priority: .p1, semantic: .coral, faceId: "more"),
+            .init(id: "stream", role: .focalLamp, priority: .p2, semantic: .blue, faceId: "path",
+                  cardId: "live", rank: 2),
+            .init(id: "other-stream", role: .focalLamp, priority: .p2, semantic: .blue, faceId: "other"),
+            .init(id: "title", priority: .p3, semantic: .blue, faceId: "flow", cardId: "live", rank: 5),
+            .init(id: "same-face", role: .micro, priority: .p3, semantic: .blue, faceId: "path", rank: 4),
+            .init(id: "money", priority: .p3, semantic: .indigo, faceId: "cost", rank: 3),
+            .init(id: "fourth-hue", priority: .p3, semantic: .mint, faceId: "good", rank: 2),
+            .init(id: "repeat", role: .micro, priority: .p3, semantic: .rose, faceId: "bell", rank: 1),
+            .init(id: "over", priority: .p4, semantic: .blue, faceId: "last")
+        ]
+        #expect(items.last?.role == .lamp && items.last?.cardId == "last")
+        let expected: Set<String> = ["alert", "stream", "money", "repeat"]
+        for i in items.indices {
+            let rotated = Array(items[i...] + items[..<i])
+            #expect(PilaOrbBudget.grants(for: rotated) == expected)
+            #expect(PilaOrbBudget.grants(for: rotated.reversed(), limit: 20) == expected)
+            #expect(PilaOrbBudget.grants(for: rotated, limit: 2) == ["alert", "stream"])
+        }
+    }
+
+    @Test func fixedSlots() {
+        for count in [4, 5] {
+            func layout(_ nameWidth: Double = 24.8) -> PilaTabLayout {
+                PilaTabLayout((0..<count).map {
+                    .init(label: nameWidth, short: 19, liveSuffix: $0 == 3 ? 37.2 : 0)
+                })
+            }
+            let base = layout()
+            #expect(PilaTabLayout.liveReservation == " · 99+")
+            #expect(PilaTabLayout.indexWidth == 14 && PilaTabLayout.indexGap == 4)
+            #expect(base.style == .indexed && base.spacing >= 12)
+            #expect(base.slots[0].x == 0 && base.slots[3].width == 81)
+            #expect(abs(base.slots[count - 1].maxX - 352) <= 0.5)
+            for selected in 0..<count {
+                for sessions in [0, 9, 99, 100, 999] {
+                    for alert in [false, true] {
+                        let items = base.items(selected: selected, liveCount: sessions, hasAlert: alert)
+                        #expect(items.map(\.slot) == base.slots)
+                        #expect(items.indices.filter { items[$0].selected } == [selected])
+                        let live = items[3]
+                        let suffix = sessions == 0 ? "" : " · " + (sessions > 99 ? "99+" : String(sessions))
+                        #expect(live.suffix == suffix && Double(suffix.count) * 6.2 <= live.slot.suffixWidth)
+                        #expect((live.alertCenterX != nil) == (alert && selected != 3))
+                        if let badge = live.alertCenterX { #expect(badge <= 352) }
+                        #expect(items.allSatisfy { abs($0.slot.nameX - $0.slot.x - 18) <= 0.5 })
+                    }
+                }
+            }
+            #expect(layout(52).style == .labels)
+            #expect(layout(80).style == .short)
+        }
+    }
+
+    @Test func dayLabelsAndAccentEligibility() {
+        #expect([1, 9, 10, 31].map(PilaBarcodeLayout.dayLabel) == ["01", "09", "10", "31"])
+        let days = (1...4).map { day in
+            PilaCalendarBarInput(dayKey: "2026-12-0\(day)", dayOfMonth: day,
+                                 value: day == 2 ? 0 : 5, isMissing: day == 3, isFuture: day == 4)
+        }
+        for mode in [PilaBarcodeLayout.Mode.baseline, .bilateral] {
+            let plot = PilaBarcodeLayout.build(slots: days, availableWidth: 352, mode: mode)
+            let focus = plot.focusing([days[0].dayKey: 1])
+            #expect(plot.solidSlot(at: 0)?.value == 5)
+            #expect(focus.solidSlot(at: 0)?.focusedValue == 1)
+            for i in [-1, 1, 2, 3, 4] {
+                #expect(plot.solidSlot(at: i) == nil && focus.solidSlot(at: i) == nil)
+            }
+            #expect(plot.focusing([:]).solidSlot(at: 0) == nil)
+            #expect(plot.focusing([days[0].dayKey: .nan]).solidSlot(at: 0) == nil)
+        }
+    }
+
+    @Test func organicField() {
+        func layout(_ samples: [Double], _ width: Double, _ height: Double) -> PilaHalftonePathLayout {
+            let sample = LiveTPSSnapshot(currentTPS: 1, peakTPS: 100, perSessionTPS: [:],
+                                         sparkline: samples, isWorking: true)
+            return .build(snapshot: sample, width: width, height: height)
+        }
+        for (w, h) in [(56.0, 64.0), (190, 136), (190, 160), (190, 168)] {
+            for samples: [Double] in [[1], [1, 1, 1], [1, 0, 0, 0, 0, 0, 0, 0],
+                                      [0, 0, 0, 0, 0, 0, 0, 1], [1, 0, 1, 0, 1, 0, 1, 0], [2, 7, 8, 4]] {
+                let field = layout(samples, w, h)
+                #expect(field == layout(samples, w, h))
+                #expect(field.nodes.allSatisfy { (18...w-18).contains($0.x) && (18...h-18).contains($0.y) })
+                let dense = field.dots.filter { $0.diameter >= 3.4 }
+                #expect(dense.allSatisfy { $0.density == 1 && $0.diameter <= 4.6 })
+                #expect((0.35...0.65).contains(Double(dense.count) / Double(field.dots.count)))
+                #expect(field.dots.contains { (1.6...3).contains($0.diameter) && $0.density < 1 })
+            }
+        }
+        let a = layout([1], 190, 136), b = layout([2], 190, 136)
+        #expect(a.nodes == b.nodes && a.geometryDigest != b.geometryDigest)
+        #expect(a.dots.map(\.density) != b.dots.map(\.density))
+        #expect(a.dots.contains { $0.diameter == 1 })
+    }
+
+    @Test(arguments: [88.0, 112, 128])
+    func dialScaling(_ d: Double) {
+        let scale = d / 128
+        let metrics = PilaDotRingDialLayout.Metrics(dialDiameter: d)
+        #expect(metrics.dotDiameter(fillFraction: 0) == 1.6 * scale)
+        #expect(metrics.dotDiameter(fillFraction: 1) == 2.6 * scale)
+        #expect(metrics.dotDiameter(fillFraction: 0.25) == 1.3 * scale)
+        #expect(metrics.markerDiameter == 5.5 * scale && metrics.markerStroke == scale)
+        let rim = d * PilaDotRingDialLayout.markerRadiusNorm + (metrics.markerDiameter + metrics.markerStroke) / 2
+        #expect(rim <= d / 2)
+        if d == 88 { #expect(abs(rim - 43.15) < 0.01) }
+        for value in 0...100 {
+            let layout = PilaDotNumeralLayout.build(value: value, dialDiameter: d)
+            #expect(layout.digitDotDiameter == max(1.4, (value < 100 ? 2.5 : 2.0) * scale))
+            #expect(layout.percentDotDiameter == max(1.4, 1.5 * scale))
+            #expect(abs(layout.totalMinX + layout.totalMaxX - d) < 1e-9)
+            #expect(layout.minRingClearance >= 8.5, "\(value) at \(d)")
+        }
     }
 }

@@ -1607,10 +1607,24 @@ private struct PilaMetadata: Codable {
     var isIncreasedContrast = false
     var faces: [PilaFaceRegistry.Record]
     var orbs: [PilaOrbRegistry.Record]
+    var accents: [PilaAccentRegistry.Record] = []
 
     static func read(_ png: URL) throws -> Self {
         let data = try Data(contentsOf: png.appendingPathExtension("pila-meta.json"))
         return try JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+// Phase 0 can still audit and compare captures emitted before accent registration.
+private extension PilaMetadata {
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        palette = try data.decode(String.self, forKey: .palette)
+        scale = try data.decode(Double.self, forKey: .scale)
+        isIncreasedContrast = try data.decodeIfPresent(Bool.self, forKey: .isIncreasedContrast) ?? false
+        faces = try data.decode([PilaFaceRegistry.Record].self, forKey: .faces)
+        orbs = try data.decode([PilaOrbRegistry.Record].self, forKey: .orbs)
+        accents = try data.decodeIfPresent([PilaAccentRegistry.Record].self, forKey: .accents) ?? []
     }
 }
 
@@ -1625,7 +1639,7 @@ private func writePilaJSON(_ value: some Encodable, to url: URL) throws {
 @MainActor
 @discardableResult
 private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, palette: String,
-                             budget: Double? = nil, scale: CGFloat = 2, limit: Int = 2, increased: Bool = false) -> CGSize {
+                             budget: Double? = nil, scale: CGFloat = 2, limit: Int = 4, increased: Bool = false) -> CGSize {
     var candidates = [PilaOrbCandidate]()
     var meta = PilaMetadata(palette: palette, scale: scale, isIncreasedContrast: increased, faces: [], orbs: [])
     let panel = view.environment(\.telemetryStaticRender, true).environment(\.displayScale, scale)
@@ -1645,9 +1659,13 @@ private func renderPilaPanel(_ name: String, _ view: some View, to dir: String, 
             let _ = meta.orbs = orbs
             Color.clear
         }
+        .overlayPreferenceValue(PilaAccentRegistry.self) { accents in
+            let _ = meta.accents = accents
+            Color.clear
+        }
     let size = render(name, capture, to: dir, scale: scale, maxHeightBudget: budget)
     precondition(Set(meta.orbs.map(\.id)) == grants && meta.orbs.count == grants.count, "Orb capture mismatch for \(name)")
-    precondition(meta.orbs.count <= min(limit, 2) && Set(meta.orbs.map(\.faceId)).count == meta.orbs.count,
+    precondition(meta.orbs.count <= min(limit, 4) && Set(meta.orbs.map(\.faceId)).count == meta.orbs.count,
                  "Orb budget exceeded for \(name)")
     if name.contains("-with-live-alert") {
         let highlight = name.contains("-cost-") ? "cost.peak" : "tokens.hero"
@@ -1696,7 +1714,32 @@ private struct PilaPixels {
         rgba = bytes
     }
 
-    func coloredPixels(outside orbs: [CGRect], margin: Double) -> Int {
+    /// Horizontal center-to-center span of the four-connected component.
+    /// S > 0.12 is exact in integer arithmetic, including near-neutral halftone.
+    func visibleDiameter(center: CGPoint) -> Double {
+        let cx = Int(center.x), cy = Int(center.y)
+        guard (0..<width).contains(cx), (0..<height).contains(cy) else { return 0 }
+        var stack = [cy * width + cx]
+        var visited = Set<Int>()
+        var left = cx, right = cx
+        while let index = stack.popLast() {
+            guard visited.insert(index).inserted else { continue }
+            let i = index * 4
+            let r = Int(rgba[i]), g = Int(rgba[i + 1]), b = Int(rgba[i + 2])
+            let high = max(r, g, b)
+            guard (high - min(r, g, b)) * 100 > high * 12 else { continue }
+            let x = index % width, y = index / width
+            left = min(left, x)
+            right = max(right, x)
+            if x > 0 { stack.append(index - 1) }
+            if x + 1 < width { stack.append(index + 1) }
+            if y > 0 { stack.append(index - width) }
+            if y + 1 < height { stack.append(index + width) }
+        }
+        return Double(right - left)
+    }
+
+    func coloredPixels(outside glows: [CGRect], accents: [CGRect]) -> Int {
         var count = 0
         for index in 0..<(width * height) {
             let i = index * 4
@@ -1705,7 +1748,8 @@ private struct PilaPixels {
             // HSV V > .40 and S > .25, without division or rounding.
             guard high > 102, (high - min(r, g, b)) * 4 > high else { continue }
             let x = Double(index % width) + 0.5, y = Double(index / width) + 0.5
-            if !orbs.contains(where: { hypot(x - $0.midX, y - $0.midY) <= $0.width / 2 + margin }) {
+            if !glows.contains(where: { hypot(x - $0.midX, y - $0.midY) <= $0.width / 2 }),
+               !accents.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) {
                 count += 1
             }
         }
@@ -1715,7 +1759,8 @@ private struct PilaPixels {
     /// Squared Euclidean distance transform. The binary horizontal pass
     /// takes the nearer seed on either side. Vertically, each row contributes
     /// a parabola. Retain the lower envelope and its intersection positions.
-    func whitespace(in rect: CGRect, paper: Int, threshold: Int, distance: Double) -> Double {
+    func whitespace(in rect: CGRect, paper: Int, threshold: Int, distance: Double,
+                    glows: [CGRect], accents: [CGRect]) -> Double {
         let w = Int(rect.width), h = Int(rect.height)
         let r = paper >> 16, g = (paper >> 8) & 255, b = paper & 255
         let far = w + h + Int(distance) + 1
@@ -1727,7 +1772,11 @@ private struct PilaPixels {
             for x in 0..<w {
                 let i = (offset + x) * 4
                 let diff = max(abs(Int(rgba[i]) - r), abs(Int(rgba[i + 1]) - g), abs(Int(rgba[i + 2]) - b))
-                d = diff > threshold ? 0 : min(far, d + 1)
+                // Accent rectangles never stand in for the actual ink mask.
+                let point = CGPoint(x: rect.minX + Double(x) + 0.5, y: rect.minY + Double(y) + 0.5)
+                let foreground = diff > threshold && (accents.contains { $0.contains(point) } ||
+                    !glows.contains { hypot(point.x - $0.midX, point.y - $0.midY) <= $0.width / 2 })
+                d = foreground ? 0 : min(far, d + 1)
                 squared[row + x] = d * d
             }
             d = far
@@ -1769,31 +1818,67 @@ private struct PilaPixels {
 private struct PilaMeasurement: Codable {
     let file: String
     var orbCount = 0
+    var accentCount = 0
+    var orbDiameters: [String: Double] = [:]
     var coloredPixels = 0
     var coloredRatio = 0.0
     var whitespace: [String: Double] = [:]
     var failures: [String] = []
 
-    mutating func audit(_ image: CGImage, _ meta: PilaMetadata) throws {
+    mutating func audit(_ image: CGImage, _ meta: PilaMetadata, strict: Bool = false) throws {
         let pixels = try PilaPixels(image)
         let scale = meta.scale
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let toPixels = CGAffineTransform(scaleX: scale, y: scale)
         orbCount = meta.orbs.count
-        if orbCount > 2 { failures.append("More than two orbs") }
+        accentCount = meta.accents.count
+        if orbCount > 4 { failures.append("More than four orbs") }
+        if accentCount > 2 { failures.append("More than two data accents") }
+        if Set(meta.orbs.map(\.semantic)).count > 3 { failures.append("More than three orb hues") }
         if Set(meta.orbs.map(\.faceId)).count < orbCount { failures.append("Multiple orbs on one face") }
         if Set(meta.orbs.map(\.id)).count < orbCount { failures.append("Duplicate orb ID") }
-        let circles = meta.orbs.map { $0.frame.applying(toPixels) }
-        for circle in circles where !bounds.contains(circle) || circle.width <= 0 || abs(circle.width - circle.height) > 1 {
-            failures.append("Invalid orb frame \(circle)")
+        if Set(meta.accents.map(\.faceId)).count < accentCount { failures.append("Multiple accents on one face") }
+        if strict {
+            let heroes: Set<String> = ["cost.hero", "tokens.hero", "time.hero", "live.deck", "replay.mission", "plan.quota"]
+            if meta.faces.contains(where: { heroes.contains($0.id) }) {
+                if meta.orbs.filter({ $0.role.isLamp }).count != 1 { failures.append("Expected one main-card lamp") }
+                if accentCount > 1 { failures.append("Multiple main-chart accents") }
+            }
         }
-        coloredPixels = pixels.coloredPixels(outside: circles, margin: 2 * scale)
+        let circles = meta.orbs.map { $0.outerFrame.applying(toPixels) }
+        let accents = meta.accents.map { $0.rect.applying(toPixels) }
+        for rect in accents where !bounds.contains(rect) || rect.isEmpty {
+            failures.append("Invalid accent rect \(rect)")
+        }
+        for (orb, circle) in zip(meta.orbs, circles) {
+            guard bounds.contains(circle), circle.width > 0, abs(circle.width - circle.height) <= 1 else {
+                failures.append("Invalid orb frame \(circle)")
+                continue
+            }
+            let center = CGPoint(x: circle.midX, y: circle.midY)
+            let diameter = pixels.visibleDiameter(center: center) / scale
+            orbDiameters[orb.id] = diameter
+            if strict {
+                if !orb.role.visibleDiameterRange.contains(diameter) {
+                    failures.append("\(orb.id) \(orb.role.rawValue) visible diameter \(diameter)pt")
+                }
+                if abs(circle.width / scale - orb.role.outerDiameter) > 0.5 ||
+                    orb.coreDiameter != orb.role.coreDiameter || orb.cardWidth <= 0 {
+                    failures.append("Invalid role geometry \(orb.id)")
+                }
+            }
+        }
+        let glows = circles.map { $0.insetBy(dx: -2 * scale, dy: -2 * scale) }
+        coloredPixels = pixels.coloredPixels(outside: glows, accents: accents.map { $0.insetBy(dx: -scale, dy: -scale) })
         coloredRatio = Double(coloredPixels) / Double(image.width * image.height)
-        if coloredRatio > 0.0002 { failures.append("Colored pixels outside orbs exceed 0.02%") }
+        if coloredRatio > 0.0002 { failures.append("Colored pixels outside orbs and accents exceed 0.02%") }
         if meta.faces.isEmpty { failures.append("Missing face registrations") }
         for (i, face) in meta.faces.enumerated() {
             let id = "\(i + 1)-\(face.id)-\(face.kind.rawValue)"
-            let rect = face.frame.applying(toPixels).integral
+            // Snap sub-ULP errors from equal-width SwiftUI columns before
+            // rounding outwards (e.g. -5e-14pt at the left edge).
+            let raw = face.frame.applying(toPixels)
+            let rect = raw.insetBy(dx: 1e-7, dy: 1e-7).integral
             guard !rect.isEmpty, bounds.contains(rect), (0...0xFFFFFF).contains(face.paperRGB) else {
                 failures.append("Invalid face frame or color \(id)")
                 continue
@@ -1801,8 +1886,11 @@ private struct PilaMeasurement: Codable {
             if circles.filter({ rect.contains(CGPoint(x: $0.midX, y: $0.midY)) }).count > 1 {
                 failures.append("Multiple orb centers in \(id)")
             }
+            if let y = face.firstLineTopY, abs(y - face.frame.minY - 20) > 1 {
+                failures.append("First line inset \(y - face.frame.minY)pt in \(id)")
+            }
             // Keep background texture below the mask in both palettes. On cool paper
-            // dense halftone reaches a channel delta of 75 normally and 107 increased.
+            // dense halftone reaches a channel delta of 78 normally and 108 increased.
             let threshold: Int
             let minimum: Double
             switch face.kind {
@@ -1810,7 +1898,8 @@ private struct PilaMeasurement: Codable {
             case .chart: (threshold, minimum) = (meta.isIncreasedContrast ? 76 : 40, 0.67)
             case .field: (threshold, minimum) = (meta.isIncreasedContrast ? 112 : 80, 0.85)
             }
-            let ratio = pixels.whitespace(in: rect, paper: face.paperRGB, threshold: threshold, distance: 6 * scale)
+            let ratio = pixels.whitespace(in: rect, paper: face.paperRGB, threshold: threshold, distance: 6 * scale,
+                                          glows: glows, accents: accents)
             whitespace[id] = ratio
             if ratio < minimum { failures.append("Insufficient whitespace \(id)") }
         }
@@ -1839,9 +1928,17 @@ private struct PilaAuditReport: Codable {
             for increased in [false, true] {
                 let p = PilaSurfaceTokens(isDark: surface != "light", isNotch: surface == "notch", isIncreasedContrast: increased)
                 for (paper, bg) in [("warm", p.paperWarm), ("cool", p.paperCool), ("canvas", p.canvas)] {
-                    for (name, ink) in [("ink", p.ink), ("inkQuiet", p.inkQuiet), ("inkMuted", p.inkMuted)] {
+                    let wash = NSColor(p.hoverWash).usingColorSpace(.sRGB)!
+                    let base = NSColor(bg).usingColorSpace(.sRGB)!
+                    func blend(_ front: CGFloat, _ back: CGFloat) -> Double {
+                        back + (front - back) * wash.alphaComponent
+                    }
+                    let hovered = Color(red: blend(wash.redComponent, base.redComponent),
+                                        green: blend(wash.greenComponent, base.greenComponent),
+                                        blue: blend(wash.blueComponent, base.blueComponent))
+                    for (name, ink) in [("hoverInk", p.ink), ("ink", p.ink), ("inkQuiet", p.inkQuiet), ("inkMuted", p.inkMuted)] {
                         let key = [surface, increased ? "increased" : "normal", paper, name].joined(separator: ".")
-                        let a = luminance(ink), b = luminance(bg)
+                        let a = luminance(ink), b = luminance(name == "hoverInk" ? hovered : bg)
                         let ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
                         contrast[key] = ratio
                         let structural = name == "inkMuted" && !increased
@@ -1855,7 +1952,7 @@ private struct PilaAuditReport: Codable {
         }
     }
 
-    mutating func check(_ url: URL, reference: PilaMetadata? = nil) {
+    mutating func check(_ url: URL, reference: PilaMetadata? = nil, strict: Bool = false) {
         var measurement = PilaMeasurement(file: url.lastPathComponent)
         do {
             let meta = try reference ?? PilaMetadata.read(url)
@@ -1869,13 +1966,28 @@ private struct PilaAuditReport: Codable {
             if reference != nil && (image.width != 1080 || image.height != 1080) {
                 throw PilaAuditError("Calibration expects a 1080 × 1080 reference")
             }
-            try measurement.audit(image, meta)
+            try measurement.audit(image, meta, strict: strict && reference == nil)
+            if reference != nil {
+                // Part 0 reports pixel spans, not Keel point sizes. R3 also
+                // contains a smaller light on the map, separate from its header.
+                let spans = ["sending": 23, "field": 15, "path": 21, "files": 20, "tide": 37, "ledger": 29]
+                for orb in meta.orbs {
+                    guard let expected = spans[orb.id], let actual = measurement.orbDiameters[orb.id],
+                          abs(actual * meta.scale - Double(expected)) <= 1 else {
+                        measurement.failures.append("Reference diameter mismatch \(orb.id)")
+                        continue
+                    }
+                }
+            }
         } catch {
             measurement.failures.append(String(describing: error))
         }
         images.append(measurement)
         let values = measurement.whitespace.sorted { $0.key < $1.key }.map { String(format: "%.2f%%", $0.value * 100) }
-        print("\(measurement.failures.isEmpty ? "PASS" : "FAIL") \(measurement.file) orbs=\(measurement.orbCount) outside=\(measurement.coloredPixels) whitespace=\(values.joined(separator: ","))")
+        let diameters = measurement.orbDiameters.sorted { $0.key < $1.key }.map {
+            String(format: "%@=%.1f", $0.key, $0.value * (reference?.scale ?? 1))
+        }
+        print("\(measurement.failures.isEmpty ? "PASS" : "FAIL") \(measurement.file) orbs=\(measurement.orbCount) \(diameters) \(reference == nil ? "pt" : "px") outside=\(measurement.coloredPixels) whitespace=\(values.joined(separator: ","))")
         for failure in measurement.failures { print("  \(failure)") }
     }
 }
@@ -1901,7 +2013,7 @@ private struct PilaReference {
             .init(id: id, frame: points(x, y, w, h), kind: kind, tone: tone, paperRGB: tone == .warm ? 0xEEECE8 : 0xE9ECEF)
         }
         func orb(_ id: String, _ color: String, _ x: Double, _ y: Double, _ diameter: Double) -> PilaOrbRegistry.Record {
-            .init(id: id, faceId: id, semantic: color, frame: points(x - diameter / 2, y - diameter / 2, diameter, diameter))
+            .init(id: id, faceId: id, semantic: color, role: .lamp, outerFrame: points(x - diameter / 2, y - diameter / 2, diameter, diameter))
         }
         func ref(_ file: String, _ faces: [PilaFaceRegistry.Record], _ orbs: [PilaOrbRegistry.Record]) -> Self {
             .init(file: file, metadata: .init(palette: "light", scale: scale, faces: faces, orbs: orbs))
@@ -1979,7 +2091,11 @@ private enum PilaLint {
                     let code = source.substring(with: NSRange(location: origins[line], length: match.range.location - origins[line]))
                     let target = code.trimmingCharacters(in: .whitespaces).isEmpty ? line + 1 : line
                     let rule = part.dropFirst(prefix.count).prefix(while: { !$0.isWhitespace })
-                    allowed[target, default: []].insert(String(rule))
+                    if rule == "brandFallback" {
+                        allowed[target, default: []].insert("sourceIcon")
+                    } else if rule != "sourceIcon" {
+                        allowed[target, default: []].insert(String(rule))
+                    }
                 }
                 clean.replaceCharacters(in: match.range, with: String(repeating: " ", count: match.range.length))
             }
@@ -2002,21 +2118,24 @@ private enum PilaLint {
 
 @MainActor
 private enum PilaAuditCLI {
-    static func run(_ args: [String]) throws -> Bool {
+    static func run(_ arguments: [String]) throws -> Bool {
+        let strict = arguments.contains("--v41-strict")
+        let args = arguments.filter { $0 != "--v41-strict" }
         guard let mode = args.first else { return false }
         if mode == "--pila-lint" {
             try PilaLint.scan(Array(args.dropFirst()))
             return true
         }
-        guard ["--pila-calibrate", "--pila-audit", "--pila-compare", "--pila-foundation"].contains(mode) else { return false }
+        guard ["--pila-calibrate", "--pila-audit", "--pila-compare", "--pila-foundation", "--pila-brand-blind"].contains(mode) else { return false }
         guard args.count == 2, !args[1].isEmpty, !args[1].hasPrefix("--") else {
             throw PilaAuditError("Usage: \(mode) <directory>")
         }
         let dir = URL(fileURLWithPath: args[1], isDirectory: true)
         let manager = FileManager.default
-        if mode == "--pila-compare" || mode == "--pila-foundation" {
+        if mode == "--pila-compare" || mode == "--pila-foundation" || mode == "--pila-brand-blind" {
             try manager.createDirectory(at: dir, withIntermediateDirectories: true)
             if mode == "--pila-compare" { try compare(in: dir) }
+            else if mode == "--pila-brand-blind" { try brandBlind(in: dir) }
             else { try foundation(in: dir) }
             return true
         }
@@ -2028,7 +2147,7 @@ private enum PilaAuditCLI {
             }
         } else {
             let names = try manager.contentsOfDirectory(atPath: dir.path).sorted()
-            for name in names where name.lowercased().hasSuffix(".png") { report.check(dir.appendingPathComponent(name)) }
+            for name in names where name.lowercased().hasSuffix(".png") { report.check(dir.appendingPathComponent(name), strict: strict) }
             if report.images.isEmpty { report.failures.append("No Light 2× captures") }
             for name in names where name.hasSuffix(".png.pila-meta.json") {
                 if !names.contains(String(name.dropLast(".pila-meta.json".count))) {
@@ -2061,8 +2180,10 @@ private struct PilaFoundationSheet: View {
             PilaHalftonePath(snapshot: sample, candidate: .init(id: "now", priority: .p2, semantic: .blue, faceId: "path"))
         } secondary: {
             VStack(alignment: .leading, spacing: 14) {
-                PilaType.title.text("Throughput")
-                PilaDotNumerals("42.6", unit: "T/S")
+                VStack(alignment: .leading, spacing: 0) {
+                    PilaType.title.text("Flow").frame(height: 24).pilaFirstLine()
+                    PilaType.heroValue.text("42.6 t/s").frame(height: 24)
+                }
                 PilaRegister(style: .list, rows: [.init(key: "Codex", value: "01", selected: true)])
             }
         }
@@ -2089,8 +2210,8 @@ private struct PilaFoundationSheet: View {
                     }
                 }
                 .foregroundStyle(theme.pila.inkMuted)
-                PilaBarcode(layout: plot, candidate: .init(id: "peak", priority: .p3, semantic: .indigo, faceId: "daily"),
-                            showsAverage: true, activeKeys: Set(slots[9...15].map(\.dayKey)))
+                PilaBarcode(layout: plot, accentIndex: plot.peakSlot?.index, accentColor: theme.pila.accentIndigo,
+                            accentFaceId: "daily", accentSemantic: "indigo", showsAverage: true)
             }
         }
     }
@@ -2117,6 +2238,7 @@ private struct PilaFoundationSheet: View {
                         PilaRegister(style: .pillKey, rows: [.init(key: "Plan", value: "Plus")])
                         PilaDotScale(fraction: 0.427, dotCount: 40, tick: 0.6)
                         PilaHatchTrack(fraction: 0.427)
+                        PilaDotNumerals(stamp: "SYNC")
                     }
                 }
             }
@@ -2135,7 +2257,116 @@ private struct PilaFoundationSheet: View {
 }
 
 private extension PilaAuditCLI {
+    static func brandBlind(in dir: URL) throws {
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        var key = [String: [AgentSource]]()
+        for scale in [1.0, 2.0] {
+            let name = "sheet-\(Int(scale))x"
+            var order = AgentSource.allCases.shuffled()
+            if order == key["sheet-1x.png"] { order.append(order.removeFirst()) }
+            let sheet = HStack(spacing: 40) {
+                ForEach(order, id: \.self) { source in
+                    PilaBrandGlyphView(source: source).frame(width: 24, height: 24)
+                }
+            }
+            .padding(32)
+            .background(theme.pila.paperCool)
+            .environment(\.agyTheme, theme)
+            .environment(\.telemetryStaticRender, true)
+            render(name, sheet, to: dir.path, scale: scale)
+            key[name + ".png"] = order
+        }
+        try writePilaJSON(key, to: dir.appendingPathComponent("key.json"))
+    }
+
+    /// The shell can supply measured index/name origins in Phase 1. Use the
+    /// reference slots to detect drift even if a whole row moves together.
+    static func verifyTabOrigins(_ origins: [(x: Double, nameX: Double)], expected: PilaTabLayout) throws {
+        guard origins.count == expected.slots.count else { throw PilaAuditError("Tab count changed") }
+        for (actual, slot) in zip(origins, expected.slots) {
+            guard abs(actual.x - (34 + slot.x)) <= 0.5, abs(actual.nameX - (34 + slot.nameX)) <= 0.5 else {
+                throw PilaAuditError("Tab drift at \(actual), expected \(slot)")
+            }
+        }
+    }
+
+    static func verifyTabReservations() throws {
+        let keys: [DisplayTab: String] = [.cost: "pilaShellCost", .tokens: "pilaShellTokens",
+                                         .time: "pilaShellTime", .session: "pilaShellLive", .subscription: "pilaShellPlan"]
+        for language in AppLanguage.allCases {
+            let loc = Localizer(language: language)
+            for count in [4, 5] {
+                let tabs = Array([DisplayTab.cost, .tokens, .time, .session, .subscription].prefix(count))
+                let layout = PilaTabLayout.fixed(tabs: tabs, loc: loc) { loc(keys[$0]!) }
+                let suffix = PilaType.emphasis.measuredWidth(" · 99+", language: language)
+                guard layout.spacing >= 12, layout.slots[3].suffixWidth == suffix,
+                      abs(layout.slots[count - 1].maxX - 352) < 0.5 else {
+                    throw PilaAuditError("Tab reservations failed for \(language) \(count)")
+                }
+                var x = 34.0
+                let origins = layout.slots.map { slot -> (Double, Double) in
+                    defer { x += slot.width + layout.spacing }
+                    return (x, x + (layout.style == .indexed ? 18 : 0))
+                }
+                try verifyTabOrigins(origins, expected: layout)
+            }
+        }
+    }
+
+    static func verifyAccentAndLineBoxes() throws {
+        let theme = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: false)
+        let days = (1...4).map { day in
+            PilaCalendarBarInput(dayKey: "2026-12-0\(day)", dayOfMonth: day,
+                                 value: day == 2 ? 0 : 10, isMissing: day == 3, isFuture: day == 4)
+        }
+        let plot = PilaBarcodeLayout.build(slots: days, availableWidth: 352, mode: .bilateral)
+        let focused = plot.focusing([days[0].dayKey: 5])
+        for (layout, index, height) in [(plot, 0, 56.0), (focused, 0, 26.5), (plot.focusing([:]), 0, 0),
+                                       (plot, 1, 0), (plot, 2, 0), (plot, 3, 0)] {
+            let card = PilaDuplexCard(axis: .stacked, primaryId: "a", secondaryId: "b", secondaryKind: .chart) {
+                PilaType.title.text("Cost").frame(height: 24).pilaFirstLine()
+            } secondary: {
+                VStack(alignment: .leading, spacing: 12) {
+                    PilaType.label.text("DAILY").frame(height: 17).pilaFirstLine()
+                    PilaBarcode(layout: layout, accentIndex: index, accentColor: theme.pila.accentIndigo,
+                                accentFaceId: "b", accentSemantic: "indigo")
+                }
+            }
+            .frame(width: 396, height: 336)
+            .environment(\.agyTheme, theme)
+            .environment(\.telemetryStaticRender, true)
+            var meta = PilaMetadata(palette: "light", scale: 2, faces: [], orbs: [])
+            let capture = card.overlayPreferenceValue(PilaFaceRegistry.self) { values in
+                let _ = meta.faces = values
+                Color.clear
+            }.overlayPreferenceValue(PilaAccentRegistry.self) { values in
+                let _ = meta.accents = values
+                Color.clear
+            }
+            let renderer = ImageRenderer(content: capture)
+            renderer.scale = 2
+            guard let image = renderer.cgImage, meta.faces.count == 2,
+                  meta.faces.allSatisfy({ abs(($0.firstLineTopY ?? -1) - $0.frame.minY - 20) <= 1 }),
+                  meta.accents.count == (height > 0 ? 1 : 0),
+                  (meta.accents.first?.rect.height ?? 0) == height else {
+                throw PilaAuditError("Invalid duplex or accent registration at slot \(index)")
+            }
+            let pixels = try PilaPixels(image)
+            let rects = meta.accents.map { $0.rect.applying(.init(scaleX: 2, y: 2)).insetBy(dx: -2, dy: -2) }
+            guard pixels.coloredPixels(outside: [], accents: rects) == 0,
+                  (pixels.coloredPixels(outside: [], accents: []) > 0) == (height > 0) else {
+                throw PilaAuditError("Invalid barcode accent ink at slot \(index)")
+            }
+        }
+    }
+
     static func foundation(in dir: URL) throws {
+        try verifyTabReservations()
+        try verifyAccentAndLineBoxes()
+        guard PilaType.heroValue.nsFont.fontName == "Geist-Medium",
+              PilaType.heroValue.size == 22, PilaType.heroValue.lineHeight == 24 else {
+            throw PilaAuditError("Incorrect T2 font")
+        }
         try verifyDuplexPaper()
         let stack = PilaEscapeStackBox()
         var events: [String] = []
@@ -2172,7 +2403,10 @@ private extension PilaAuditCLI {
             let name = "pila-foundation-" + language.rawValue
             renderPilaPanel(name, sheet, to: dir.path, palette: "light")
             let meta = try PilaMetadata.read(dir.appendingPathComponent(name + ".png"))
-            guard Set(meta.orbs.map(\.id)) == ["now", "limited"], meta.faces.count == 8 else {
+            let rate = meta.faces.first { $0.id == "rate" }
+            guard Set(meta.orbs.map(\.id)) == ["now", "limited"], meta.faces.count == 8,
+                  meta.accents.map(\.faceId) == ["daily"], let rate, let first = rate.firstLineTopY,
+                  abs(first - rate.frame.minY - 20) <= 1 else {
                 throw PilaAuditError("Preference capture failed for \(name), \(meta.orbs.count) orbs, \(meta.faces.count) faces")
             }
         }
@@ -2181,6 +2415,31 @@ private extension PilaAuditCLI {
             renderPilaPanel("pila-glyphs-\(Int(scale))x", glyphs(theme), to: dir.path, palette: "light", scale: scale)
         }
         renderPilaPanel("pila-session-empty", empty, to: dir.path, palette: "light")
+        for increased in [false, true] {
+            let colors = AGYTheme(visualMode: .pila, colorScheme: .light, isIncreasedContrast: increased)
+            let roles: [PilaOrbRole] = [.lamp, .focalLamp, .inline, .micro]
+            let lights = VStack(spacing: 10) {
+                ForEach(roles, id: \.self) { role in
+                    PilaCard(faceId: role.rawValue) {
+                        HStack {
+                            PilaType.label.text(role.rawValue.uppercased()).foregroundStyle(colors.pila.inkMuted)
+                            Spacer()
+                            PilaOrb(candidate: .init(id: role.rawValue, role: role, priority: .p3,
+                                                     semantic: .blue, faceId: role.rawValue))
+                        }.frame(height: 24)
+                    }
+                }
+            }.frame(width: 396).background(colors.pila.canvas).environment(\.agyTheme, colors)
+            let name = "pila-roles" + (increased ? "-contrast" : "")
+            renderPilaPanel(name, lights, to: dir.path, palette: "light", increased: increased)
+            let url = dir.appendingPathComponent(name + ".png")
+            let meta = try PilaMetadata.read(url)
+            var report = PilaMeasurement(file: url.lastPathComponent)
+            try report.audit(pilaImage(url), meta, strict: true)
+            guard meta.orbs.map(\.role) == roles, report.failures.isEmpty else {
+                throw PilaAuditError("Orb fixtures failed: \(report.failures) \(report.orbDiameters)")
+            }
+        }
         print("Pila foundation: PASS")
     }
 
@@ -2213,12 +2472,15 @@ private extension PilaAuditCLI {
     }
 
     static func glyphs(_ theme: AGYTheme) -> some View {
+        let kinds = PilaDotGlyphKind.allCases
+        let columns = 9
+        let rows = (kinds.count + columns - 1) / columns
         return PilaCard(tone: .cool, faceId: "glyphs") {
             VStack(spacing: 18) {
-                ForEach(0..<3, id: \.self) { row in
+                ForEach(0..<rows, id: \.self) { row in
                     HStack(spacing: 0) {
-                        ForEach(0..<8, id: \.self) { col in
-                            PilaDotGlyph(kind: PilaDotGlyphKind.allCases[row * 8 + col], size: 16)
+                        ForEach(kinds.dropFirst(row * columns).prefix(columns), id: \.self) { kind in
+                            PilaDotGlyph(kind: kind, size: 18)
                                 .frame(maxWidth: .infinity)
                         }
                     }

@@ -261,11 +261,11 @@ struct PilaDotRingTests {
             #expect(stamp.digitPitch == (value < 100 ? 4.5 : 3.5) * scale)
             #expect(stamp.digitDotDiameter == (value < 100 ? 2.5 : 2.0) * scale)
             #expect(stamp.percentPitch == (value < 100 ? 3.0 : 2.5) * scale)
-            #expect(stamp.percentDotDiameter == 1.5 * scale)
+            #expect(stamp.percentDotDiameter == max(1.4, 1.5 * scale))
             #expect(stamp.digitDots.allSatisfy { $0.diameter == stamp.digitDotDiameter })
             #expect(stamp.percentDots.allSatisfy { $0.diameter == stamp.percentDotDiameter })
             let suffix = try #require(stamp.percentDots.map(\.x).min())
-            #expect(abs(suffix - right - stamp.percentPitch - 0.75 * scale) < 1e-9)
+            #expect(abs(suffix - right - stamp.percentPitch - stamp.percentDotDiameter / 2) < 1e-9)
             #expect(stamp.percentDots.map(\.y).max() == stamp.digitDots.map(\.y).max())
             #expect(stamp.minRingClearance >= 3.7 * scale)
         }
