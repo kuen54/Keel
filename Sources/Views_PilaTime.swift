@@ -835,8 +835,8 @@ private struct TapeArtwork: View, Equatable {
                 // Never mask after Now: a repeated civil hour may already have
                 // recorded activity beyond the current position on this axis.
                 for segment in layout.segments {
-                    let mark = segment.tapeMark(width: size.width)
-                    let rect = CGRect(x: mark.start, y: size.height / 2 - 3, width: mark.end - mark.start, height: 6)
+                    let mark = segment.tapeMark(width: Double(size.width))
+                    let rect = CGRect(x: CGFloat(mark.start), y: size.height / 2 - 3, width: CGFloat(mark.end - mark.start), height: 6)
                     context.addPath(Path(roundedRect: rect, cornerRadius: min(rect.width / 2, 3)).cgPath)
                 }
                 context.fillPath()
