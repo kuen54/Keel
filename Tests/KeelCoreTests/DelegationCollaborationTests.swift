@@ -3796,6 +3796,18 @@ extension DelegationCollaborationTests {
         NotchLiveWingMachine.reduce(&wing, event: .sessionsUpdated(snaps, now: Date(timeIntervalSince1970: Self.baseEpoch)))
         let presentation = try #require(wing.activePresentation)
         #expect(NotchLiveWingMachine.tapRoute(for: presentation) == .jumpOwner(root.sessionKey))
+        #expect(presentation.orphanFingerprint == nil)
+
+        let job = try Self.parsedJob(["childThreadId": root.sessionId])
+        let parented = Self.liveJobs([job], children: [root])
+        #expect(parented.itemByChildSessionKey[entry.sessionKey] != nil)
+        #expect(!SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: parented))
+
+        let cancelled = try Self.parsedJob(["childThreadId": root.sessionId, "state": "cancelled"])
+        let draining = Self.liveJobs([cancelled], children: [root])
+        #expect(draining.drainingChildKeys.contains(entry.sessionKey))
+        #expect(draining.itemByChildSessionKey[entry.sessionKey] == nil)
+        #expect(!SessionLogic.canFocusWithoutFingerprint(entry.sessionKey, in: draining))
     }
 
     @Test("Source authorization epoch gates copy, jump, focus and replay")

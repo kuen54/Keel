@@ -2236,12 +2236,22 @@ public enum SessionLogic {
         let childPid = parseStrictInt(root["childPid"]).flatMap { $0 > 0 ? $0 : nil }
         let supervisorPid = parseStrictInt(root["supervisorPid"]).flatMap { $0 > 0 ? $0 : nil }
         let harness = CoreKit.nonEmptyStr(root, "harness").map { $0.lowercased() }.flatMap { isSafeShellToken($0) ? $0 : nil }
-        let timings = (root["timings"] as? [String: Any]).map { values in
+        let timingFields = root["timings"] as? [String: Any]
+        var malformedTiming = timingFields == nil && root["timings"] != nil && !(root["timings"] is NSNull)
+        func dispatchDate(_ raw: Any?) -> Date? {
+            guard let raw, !(raw is NSNull) else { return nil }
+            let date = AppDate.parseISO8601(raw as? String)
+            if date == nil { malformedTiming = true }
+            return date
+        }
+        let startedAt = dispatchDate(root["startedAt"])
+        let endedAt = dispatchDate(root["endedAt"])
+        let timings = timingFields.map { values in
             DelegationTimings(
-                spawnedAt: AppDate.parseISO8601(values["spawnedAt"] as? String),
+                spawnedAt: dispatchDate(values["spawnedAt"]),
                 initializedAt: AppDate.parseISO8601(values["initializedAt"] as? String),
                 threadReadyAt: AppDate.parseISO8601(values["threadReadyAt"] as? String),
-                turnStartedAt: AppDate.parseISO8601(values["turnStartedAt"] as? String),
+                turnStartedAt: dispatchDate(values["turnStartedAt"]),
                 firstEventAt: AppDate.parseISO8601(values["firstEventAt"] as? String),
                 turnCompletedAt: AppDate.parseISO8601(values["turnCompletedAt"] as? String),
                 finalizedAt: AppDate.parseISO8601(values["finalizedAt"] as? String)
@@ -2310,8 +2320,8 @@ public enum SessionLogic {
             state: DelegationState(raw: CoreKit.str(root, "state")),
             lastTool: TranscriptParse.cleaned(CoreKit.str(root, "lastTool")),
             lastEventAt: CoreKit.nonEmptyStr(root, "lastEventAt").flatMap(AppDate.parseISO8601),
-            startedAt: CoreKit.nonEmptyStr(root, "startedAt").flatMap(AppDate.parseISO8601),
-            endedAt: CoreKit.nonEmptyStr(root, "endedAt").flatMap(AppDate.parseISO8601),
+            startedAt: startedAt,
+            endedAt: endedAt,
             errorSummary: TranscriptParse.cleaned(CoreKit.str(root, "errorSummary")),
             takeoverCommand: CoreKit.nonEmptyStr(root, "takeoverCommand"),
             harness: harness,
@@ -2341,6 +2351,7 @@ public enum SessionLogic {
             remoteTurnConfirmedTerminal: confirmedTerminal,
             remoteTurnSubmitUncertain: submitUncertain,
             hasMalformedProtectionFields: malformed,
+            hasMalformedTimingFields: malformedTiming,
             contextTelemetry: telemetry.hasDisplayableMetrics ? telemetry : nil,
             lineage: delegationLineage(root)
         )
@@ -3499,9 +3510,11 @@ public enum SessionLogic {
         sessionId.hasPrefix(syntheticSessionIdPrefix)
     }
 
-    /// A thread key alone never authorizes focus on the current orphan execution.
+    /// A thread key alone never authorizes focus on a delegated execution.
     public static func canFocusWithoutFingerprint(_ key: SessionKey, in resolution: DelegationResolution) -> Bool {
         resolution.orphanBySessionKey[key] == nil
+            && resolution.itemByChildSessionKey[key] == nil
+            && !resolution.drainingChildKeys.contains(key)
     }
 
     /// Pure interactive focus/jump eligibility (R2 P1-1 / R3 P0-2):

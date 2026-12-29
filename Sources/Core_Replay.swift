@@ -2825,14 +2825,19 @@ public enum ReplayLogic {
 
     private static func verifiableRoundDispatchEpoch(for input: ReplayDelegatedTrackInput) -> Double? {
         let m = input.manifest
-        let resumed = m.round > 1 && CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server"
-        let dispatch = input.roundDispatchTimestamp ?? (resumed ? m.timings?.turnStartedAt?.timeIntervalSince1970 : nil)
+        guard !m.hasMalformedTimingFields else { return nil }
         let spawn = m.timings?.spawnedAt?.timeIntervalSince1970
-        var previous = 0.0
-        for case let timestamp? in [m.startedAtEpoch, spawn, dispatch, m.endedAtEpoch] {
-            guard validEpoch(timestamp) != nil, timestamp >= previous else { return nil }
-            previous = timestamp
+        let turn = m.timings?.turnStartedAt?.timeIntervalSince1970
+        // Both sources must fit the job window, in either order relative to each other.
+        for candidate in [turn, input.roundDispatchTimestamp] {
+            var previous = 0.0
+            for case let timestamp? in [m.startedAtEpoch, spawn, candidate, m.endedAtEpoch] {
+                guard validEpoch(timestamp) != nil, timestamp >= previous else { return nil }
+                previous = timestamp
+            }
         }
+        let resumed = m.round > 1 && CoreKit.nonEmpty(m.backend)?.lowercased() == "app-server"
+        let dispatch = input.roundDispatchTimestamp ?? (resumed ? turn : nil)
         // Only R1 can anchor at the job start, before spawn, without separate dispatch evidence.
         return dispatch ?? (m.round == 1 ? m.startedAtEpoch : nil)
     }

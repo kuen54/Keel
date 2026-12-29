@@ -2196,7 +2196,7 @@ extension ReplayTests {
             ("app-server", 10, nil, nil), ("app-server", 29, nil, nil), ("app-server", 81, nil, nil),
             ("app-server", nil, nil, nil), ("app-server", 9, nil, nil),
             ("exec", 55, nil, nil), ("exec", nil, 35, 35), ("app-server", 55, 35, 35),
-            ("app-server", .infinity, nil, nil)
+            ("app-server", 35, 55, 55), ("app-server", .infinity, nil, nil)
         ]
         for (backend, turn, explicit, expected) in cases {
             let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: 3, state: .done,
@@ -2249,27 +2249,75 @@ extension ReplayTests {
         }
     }
 
+    @Test("Malformed JSON timing evidence blocks replay even with another valid dispatch source")
+    func malformedRoundDispatchJSON() throws {
+        let turn = instant(40).ISO8601Format()
+        let explicit = instant(35).timeIntervalSince1970
+        func decode(_ overrides: [String: Any]) throws -> DelegationManifestRecord {
+            let base: [String: Any] = [
+                "jobId": "job", "childThreadId": "thread", "round": 2, "backend": "app-server",
+                "startedAt": instant(10).ISO8601Format(), "endedAt": instant(80).ISO8601Format(),
+                "timings": ["turnStartedAt": turn]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: base.merging(overrides) { _, new in new })
+            return try #require(SessionLogic.parseDelegationManifestJSON(data))
+        }
+        let malformed: [[String: Any]] = [
+            ["timings": ["spawnedAt": "invalid", "turnStartedAt": turn]],
+            ["timings": ["spawnedAt": 0, "turnStartedAt": turn]],
+            ["startedAt": "invalid"], ["endedAt": 0], ["timings": "bad"], ["timings": []],
+            ["timings": ["turnStartedAt": "invalid"]]
+        ]
+        for fields in malformed {
+            let manifest = try decode(fields)
+            #expect(manifest.hasMalformedTimingFields, "\(fields)")
+            #expect(!manifest.hasMalformedProtectionFields)
+            try checkRoundDispatch(.init(manifest: manifest), expected: nil)
+            try checkRoundDispatch(.init(manifest: manifest, roundDispatchTimestamp: explicit), expected: nil)
+        }
+        let null = NSNull()
+        let unspecified: [[String: Any]] = [
+            ["startedAt": null, "endedAt": null, "timings": null],
+            ["timings": ["spawnedAt": null, "turnStartedAt": null]]
+        ]
+        for fields in unspecified {
+            let manifest = try decode(fields)
+            #expect(!manifest.hasMalformedTimingFields)
+            try checkRoundDispatch(.init(manifest: manifest, roundDispatchTimestamp: explicit), expected: 35)
+        }
+        let valid = try decode(["timings": ["spawnedAt": null, "turnStartedAt": turn]])
+        #expect(!valid.hasMalformedTimingFields)
+        try checkRoundDispatch(.init(manifest: valid), expected: 40)
+        let contradictory = try decode([
+            "startedAt": "1970-01-01T00:01:40Z", "endedAt": "1970-01-01T00:02:00Z",
+            "timings": ["spawnedAt": "1970-01-01T00:01:45Z", "turnStartedAt": "1970-01-01T00:01:30Z"]
+        ])
+        #expect(!contradictory.hasMalformedTimingFields)
+        try checkRoundDispatch(.init(manifest: contradictory, roundDispatchTimestamp: 110), expected: nil)
+    }
+
     @Test("Every present dispatch boundary must be finite, positive and ordered")
     func invalidRoundDispatchBoundaries() throws {
         func input(round: Int = 3, start: Double? = 100, spawn: Double? = 105,
-                   end: Double? = 120, explicit: Double? = nil) -> ReplayDelegatedTrackInput {
+                   turn: Double = 110, end: Double? = 120, explicit: Double? = nil) -> ReplayDelegatedTrackInput {
             let manifest = DelegationManifestRecord(jobId: "job", childThreadId: "thread", round: round, state: .done,
                 startedAt: start.map { Date(timeIntervalSince1970: $0) }, endedAt: end.map { Date(timeIntervalSince1970: $0) },
                 backend: "app-server", timings: .init(spawnedAt: spawn.map { Date(timeIntervalSince1970: $0) },
-                                                     turnStartedAt: Date(timeIntervalSince1970: 110)))
+                                                     turnStartedAt: Date(timeIntervalSince1970: turn)))
             return ReplayDelegatedTrackInput(manifest: manifest, roundDispatchTimestamp: explicit)
         }
-        for invalid in [Double.infinity, .nan, 0, -1] {
+        for invalid in [Double.infinity, -.infinity, .nan, 0, -1] {
             let explicit = input(explicit: invalid)
             #expect(explicit != input())
             #expect(explicit == input(explicit: invalid))
             for malformed in [explicit, input(start: invalid), input(spawn: invalid), input(end: invalid),
                               input(start: invalid, explicit: 110), input(spawn: invalid, explicit: 110),
-                              input(end: invalid, explicit: 110)] {
+                              input(turn: invalid, explicit: 110), input(end: invalid, explicit: 110)] {
                 try checkRoundDispatch(malformed, expected: nil)
             }
         }
         for malformed in [input(spawn: 90), input(spawn: 90, explicit: 110),
+                          input(turn: 104, explicit: 110), input(turn: 121, explicit: 110),
                           input(explicit: 130), input(spawn: nil, explicit: 99), input(explicit: 104),
                           input(round: 1, spawn: 90), input(round: 1, spawn: nil, end: 90),
                           input(round: 1, spawn: 121), input(round: 1, explicit: 104)] {

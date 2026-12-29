@@ -863,21 +863,17 @@ final class SessionStore: ObservableObject {
 
     @discardableResult
     func focusSession(sessionKey: SessionKey, intent: SessionFocusIntent) -> Bool {
-        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
-            ?? sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
-        let effective: SessionInfo = {
-            guard session.isDelegatedChild, let pk = session.parentSessionKey,
-                  let parent = liveSnapshot.sessions.first(where: { $0.sessionKey == pk })
-                      ?? sessions.first(where: { $0.sessionKey == pk }) else { return session }
-            let isHeadless = !hasInteractiveTarget(for: session.sessionKey)
-            return isHeadless ? parent : session
-        }()
-        guard SessionLogic.canFocusWithoutFingerprint(sessionKey, in: liveSnapshot.resolution),
-              SessionLogic.canFocusWithoutFingerprint(effective.sessionKey, in: liveSnapshot.resolution) else {
+        guard SessionLogic.canFocusWithoutFingerprint(sessionKey, in: liveSnapshot.resolution) else {
             setJumpHint("taskUpdated")
             return false
         }
-        return performFocus(effective, intent: intent)
+        guard let session = liveSnapshot.sessions.first(where: { $0.sessionKey == sessionKey })
+            ?? sessions.first(where: { $0.sessionKey == sessionKey }) else { return false }
+        guard !session.isDelegatedChild else {
+            setJumpHint("taskUpdated")
+            return false
+        }
+        return performFocus(session, intent: intent)
     }
 
     private func performFocus(_ effective: SessionInfo, intent: SessionFocusIntent) -> Bool {

@@ -849,6 +849,7 @@ public struct DelegationManifestRecord: Equatable, Sendable {
     public let remoteTurnConfirmedTerminal: Bool?
     public let remoteTurnSubmitUncertain: Bool
     public let hasMalformedProtectionFields: Bool
+    public let hasMalformedTimingFields: Bool
     public let contextTelemetry: DelegationContextTelemetry?
     public let lineage: DelegationLineage?
 
@@ -937,6 +938,7 @@ public struct DelegationManifestRecord: Equatable, Sendable {
         remoteTurnConfirmedTerminal: Bool? = nil,
         remoteTurnSubmitUncertain: Bool = false,
         hasMalformedProtectionFields: Bool = false,
+        hasMalformedTimingFields: Bool = false,
         contextTelemetry: DelegationContextTelemetry? = nil,
         lineage: DelegationLineage? = nil
     ) {
@@ -994,6 +996,7 @@ public struct DelegationManifestRecord: Equatable, Sendable {
         self.remoteTurnConfirmedTerminal = remoteTurnConfirmedTerminal
         self.remoteTurnSubmitUncertain = remoteTurnSubmitUncertain
         self.hasMalformedProtectionFields = hasMalformedProtectionFields
+        self.hasMalformedTimingFields = hasMalformedTimingFields
         self.contextTelemetry = contextTelemetry
         self.lineage = lineage
     }
