@@ -1200,18 +1200,20 @@ struct MultiSourceStateTests {
                 let collapsed = layout(index, at: date, mode: .pila, single: single)
                 let expanded = layout(index, at: date, mode: .pila, expanded: true, single: single)
                 #expect(collapsed.dialRows == (count == 0 ? 0 : single && (3...4).contains(count) ? 2 : 1))
-                #expect(collapsed.vernierRows == (single && count <= 4 ? 0 : min(4, max(0, count - 2))))
+                let dials = single ? (count <= 4 ? count : 2) : min(count, 1)
+                #expect(collapsed.vernierRows == min(count, 6) - dials)
+                #expect(expanded.vernierRows == min(count, 8) - dials)
                 #expect(collapsed.extrasMask & 1 == 1)
                 #expect((collapsed.extrasMask & (1 << 5) != 0) == (count > 6))
                 #expect(collapsed.extrasMask & (1 << 6) == 0)
                 #expect(collapsed.extrasMask >> 7 == max(0, count - 6))
                 #expect((expanded.extrasMask & (1 << 6) != 0) == (count > 6))
-                #expect(expanded.dialRows == collapsed.dialRows && expanded.vernierRows == collapsed.vernierRows)
+                #expect(expanded.dialRows == collapsed.dialRows)
                 #expect(expanded.extrasMask & ~(1 << 6) == collapsed.extrasMask)
                 buckets.insert(collapsed)
                 buckets.insert(expanded)
             }
-            #expect(buckets.count == (single ? 11 : 12))
+            #expect(buckets.count == (single ? 11 : 13))
         }
         #expect(layout(100, at: now, mode: .pila).extrasMask >> 7 == 31)
         #expect(layout(100, at: now, mode: .pila) == layout(200, at: now, mode: .pila))
@@ -3465,5 +3467,92 @@ struct MultiSourceStateTests {
         #expect(res.batchTerminalSources == [.antigravity])
         #expect(res.batchScanAuthEpoch == 1)
         #expect(res.batchDataRevision == 2)
+    }
+}
+
+extension MultiSourceStateTests {
+    @Test("Tri-gauge expansion is opt-in and resets on loss of a source, panel visibility or observed windows")
+    func pilaTriGaugeExpansion() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        func summary(_ source: AgentSource, _ balances: [Int]) -> PlanSourceSummary {
+            let rows = balances.enumerated().map { index, balance in
+                PlanWindowSummary(id: String(index), source: source, poolKind: .codexScoped, poolId: String(index),
+                    slot: index, trackKey: String(index), label: "test", durationSeconds: 18000, durationTag: "5H",
+                    isMain: false, observation: .observed, usedPercent: 100 - balance, remainingPercent: balance,
+                    resetAt: now.addingTimeInterval(3600), sampledAt: now, pace: nil, burnProjection: nil)
+            }
+            return PlanSourceSummary(source: source, status: .ready, isRefreshing: false, isOfflineCached: false,
+                                     notice: .none, planTier: nil, updatedAt: now, activeWindows: rows, expiredWindows: [])
+        }
+        let agy = summary(.antigravity, [85])
+        let codex = summary(.codex, [70, 55, 41, 72, 54, 90, 14])
+        let claude = summary(.claudeCode, [0])
+        let limited = PlanSummaryBuilder.buildSourceSummary(source: .antigravity,
+            phase: .failed(error: .rateLimited, retryAt: now.addingTimeInterval(125)),
+            burnProjector: QuotaBurnProjector(), now: now)
+        let deck = PilaPlanDeck([agy, codex, claude], now: now)
+        #expect(deck.lamp == .warning)
+        #expect(deck.expanded(nil, visible: true) == nil)
+        let clicked = deck.toggling(.codex, current: nil)
+        #expect(clicked == .codex)
+        #expect(deck.toggling(.codex, current: clicked) == nil)
+        #expect(deck.toggling(.claudeCode, current: clicked) == .claudeCode)
+        #expect(deck.expanded(clicked, visible: false) == nil)
+        #expect(PilaPlanDeck([agy, claude], now: now).expanded(clicked, visible: true) == nil)
+        #expect(PilaPlanDeck([codex], now: now).expanded(clicked, visible: true) == nil)
+        let failed = PilaPlanDeck([limited, codex, claude], now: now)
+        #expect(failed.expanded(.antigravity, visible: true) == nil)
+        #expect(failed.expanded(nil, visible: true) == nil)
+        #expect(failed.toggling(.antigravity, current: clicked) == .codex)
+        #expect(failed.expanded(clicked, visible: true) == .codex)
+        let empty = PilaPlanDeck([agy, summary(.codex, [])], now: now)
+        #expect(empty.expanded(clicked, visible: true) == nil)
+        #expect(deck.columns[1].lower.count == 6)
+        #expect(deck.columns[1].hidden == 1)
+        #expect(deck.columns[1].viewport(expanded: false) == 5)
+        #expect(deck.columns[1].viewport(expanded: true) == 6)
+        var stack = PilaEscapeStack()
+        stack.push(id: "plan-detail", ownerTrack: "track-b")
+        stack.push(id: "plan-login", ownerTrack: "track-b")
+        let dismissedLogin = stack.dismissTop()
+        #expect(dismissedLogin)
+        #expect(stack.top?.id == "plan-detail")
+        let dismissedDetail = stack.dismissTop()
+        #expect(dismissedDetail)
+        #expect(stack.top == nil)
+        let windows = PilaPlanWindows(codex, isSingleSource: false)
+        #expect(windows.presentationRisk(isOverflowExpanded: false)?.kind == .hiddenLow)
+        #expect(windows.presentationRisk(isOverflowExpanded: true) == nil)
+    }
+
+    @Test("Login disclosure is private in static exports and unavailable without an identity")
+    func pilaPlanIdentityVisibility() {
+        for identity in [true, false] {
+            #expect(PilaPlanAccordion.showsLoginInfo(hasIdentity: identity, isStaticRender: false) == identity)
+            #expect(!PilaPlanAccordion.showsLoginInfo(hasIdentity: identity, isStaticRender: true))
+        }
+    }
+}
+
+extension MultiSourceStateTests {
+    @Test("Plan shares headings only for complete matching family columns and duration rows")
+    func pilaDialColumnHeadings() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let short = PlanQuotaWindowInput(label: "5h", utilization: 19, resetsAt: now.addingTimeInterval(7200))
+        let weekly = PlanQuotaWindowInput(label: "7d", utilization: 32, resetsAt: now.addingTimeInterval(86400))
+        func windows(_ gemini: [PlanQuotaWindowInput], _ partner: [PlanQuotaWindowInput],
+                     single: Bool = true) -> PilaPlanWindows {
+            let snapshot = PlanQuotaSnapshot(fiveHour: short, sevenDay: short, agyGeminiWeekly: gemini,
+                                             agyPartnerWeekly: partner)
+            let summary = PlanSummaryBuilder.buildSourceSummary(source: .antigravity,
+                phase: .ready(snapshot: snapshot, source: .live, updatedAt: now, notice: .none),
+                burnProjector: QuotaBurnProjector(), now: now)
+            return PilaPlanWindows(summary, isSingleSource: single)
+        }
+        #expect(windows([weekly], [weekly]).sharesColumnHeadings)
+        #expect(!windows([weekly], [weekly], single: false).sharesColumnHeadings)
+        #expect(!windows([weekly], []).sharesColumnHeadings)
+        #expect(!windows([weekly, weekly], []).sharesColumnHeadings)
+        #expect(!windows([], [weekly, weekly]).sharesColumnHeadings)
     }
 }

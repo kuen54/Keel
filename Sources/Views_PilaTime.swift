@@ -1,75 +1,9 @@
 import SwiftUI
 
-// MARK: - Legacy shell
-
-@MainActor private final class TimeRouterBox: ObservableObject {
-    let router: PilaTimeRouter
-
-    init(actions: PilaTimeActions) {
-        router = PilaTimeRouter(actions: actions, onSelectMonth: { _ in })
-    }
-
-    func bind(_ input: PilaTimeInput) {
-        router.actions = input.actions
-        // The old shell only knows how to navigate to a day.
-        router.onSelectMonth = { [year = input.viewingYear, actions = input.actions] month in
-            let key = AppDate.formatDayKey(year: year, month: month, day: 1)
-            actions.onSelectDay(PilaTimeSelection(dayKey: key))
-        }
-    }
-}
-
-private extension WeekTimeChartData {
-    func grid(todayKey: String) -> PilaTimeWeekGridLayout {
-        var days = [String: DayTimeUsage]()
-        for row in rows {
-            days[row.dayKey] = DayTimeUsage(intervals: row.intervals, totalSeconds: row.totalSeconds)
-        }
-        return .build(dayKeys: dayKeys, days: days, todayKey: todayKey)
-    }
-}
-
-struct PilaTimeView: View {
-    let input: PilaTimeInput
-    @StateObject private var routerBox: TimeRouterBox
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-
-    init(input: PilaTimeInput) {
-        self.input = input
-        _routerBox = StateObject(wrappedValue: TimeRouterBox(actions: input.actions))
-    }
-
-    var body: some View {
-        routerBox.bind(input)
-        // The legacy caller owns the device/filter identity. Its input only
-        // exposes the effective sources, so compare the actual data by value.
-        let context = PilaRenderContext(revision: 0, effectiveUsageSources: input.effectiveUsageSources,
-            usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
-        let year = input.viewingYear
-        let month = input.viewingMonth
-        let today = input.todayKey
-        let seconds = input.yearData?.days.mapValues(\.totalSeconds)
-        let snapshot = PilaTimeRenderSnapshot(
-            context: context, timeRange: input.timeRange, viewingYear: year, viewingMonth: month,
-            todayKey: today, timeData: input.timeData, weekChartData: input.weekChartData,
-            weekGrid: input.weekChartData?.grid(todayKey: today),
-            monthGrid: input.timeRange == .month ? input.timeData.map {
-                .build(year: year, month: month, days: $0.days, todayKey: today)
-            } : nil,
-            yearSecondsByDay: seconds,
-            yearGrid: seconds.map { .build(year: year, secondsByDay: $0, todayKey: today) },
-            selection: input.selection, canDecrementRange: input.canDecrementRange,
-            canIncrementRange: input.canIncrementRange, isLoading: input.isLoading, loadFailed: input.loadFailed
-        )
-        return PilaTimeRenderedView(snapshot: snapshot, router: routerBox.router).equatable()
-    }
-}
-
-// A StateObject directly observing a channel would invalidate its owning page
-// on every crossing. Keep the lifetime here and subscribe only in the leaves.
+// The chart and readout subscribe in their leaves. Crossing a cell never
+// invalidates the page, reprojects telemetry or redraws the cached base.
 @MainActor private final class TimeHoverChannels: ObservableObject {
-    let week = PilaChartHoverChannel<PilaTimeWeekHoverTarget>()
+    let week = PilaChartHoverChannel<PilaGridCoord>()
     let month = PilaChartHoverChannel<PilaGridCoord>()
     let year = PilaChartHoverChannel<PilaGridCoord>()
     let columns = PilaChartHoverChannel<String>()
@@ -86,8 +20,8 @@ struct PilaTimeRenderedView: View, Equatable {
     let snapshot: PilaTimeRenderSnapshot
     let router: PilaTimeRouter
     @StateObject private var hover = TimeHoverChannels()
+    @Environment(\.pilaHoverPreview) private var preview
     @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.telemetryPanelVisible) private var panelVisible
 
@@ -98,14 +32,16 @@ struct PilaTimeRenderedView: View, Equatable {
     private var interactive: Bool { panelVisible && !staticRender }
 
     var body: some View {
-        VStack(spacing: 8) {
-            toolbar
+        VStack(alignment: .leading, spacing: 10) {
+            PilaTypeSelector(options: TimeRange.allCases, selection: snapshot.timeRange,
+                             onSelect: { if interactive { router.actions.onSelectRange($0) } },
+                             label: { $0.label(loc) })
+                .padding(.horizontal, 22)
             content
         }
         .padding(.horizontal, 12)
         .allowsHitTesting(interactive)
-        .onChange(of: panelVisible) { if !$0 { hover.clear() } }
-        .onChange(of: staticRender) { if $0 { hover.clear() } }
+        .onChange(of: interactive) { if !$0 { hover.clear() } }
         .onChange(of: snapshot.timeRange) { _ in hover.clear() }
         .onChange(of: snapshot.context.effectiveUsageSources) { _ in hover.clear() }
         .onChange(of: snapshot.context.usageFilter) { _ in hover.clear() }
@@ -113,311 +49,803 @@ struct PilaTimeRenderedView: View, Equatable {
         .onDisappear { hover.clear() }
     }
 
-    // Preserve cached observations during background refresh. A confirmed
-    // zero-filled calendar still supports date and month navigation.
+    private var weekInspection: PilaChartHoverChannel<PilaGridCoord> {
+        guard staticRender, case .week(let point) = preview else { return hover.week }
+        let channel = PilaChartHoverChannel<PilaGridCoord>()
+        channel.update(point)
+        return channel
+    }
+
+    // A confirmed zero-filled calendar is still navigable. Retain usable
+    // observations across background loads and show any failure in the footer.
     @ViewBuilder private var content: some View {
-        let today = snapshot.todayKey
-        let year = snapshot.viewingYear
         switch snapshot.timeRange {
         case .week:
-            if let week = snapshot.weekChartData, !week.rows.isEmpty {
-                WeekPage(snapshot: snapshot, router: router, week: week,
-                         weekGrid: snapshot.weekGrid ?? week.grid(todayKey: today),
-                         hoverChannel: hover.week, interactive: interactive)
+            if let week = snapshot.weekChartData, let grid = snapshot.weekGrid, week.rows.count == 7 {
+                WeekPage(snapshot: snapshot, router: router, week: week, grid: grid,
+                         channel: weekInspection, interactive: interactive)
             } else { stateCard }
         case .month:
-            if let grid = snapshot.monthGrid ?? snapshot.timeData.map({
-                .build(year: year, month: snapshot.viewingMonth, days: $0.days, todayKey: today)
-            }), let last = grid.cells.last(where: \.isInMonth) {
-                MonthPage(snapshot: snapshot, router: router, monthGrid: grid, visibleRowCount: last.row + 1,
-                          hoverChannel: hover.month, interactive: interactive)
+            if let grid = snapshot.monthGrid, let last = grid.cells.last(where: \.isInMonth) {
+                MonthPage(snapshot: snapshot, router: router, grid: grid, rows: last.row + 1,
+                          channel: hover.month, interactive: interactive)
             } else { stateCard }
         case .year:
-            if let grid = snapshot.yearGrid ?? snapshot.yearSecondsByDay.map({
-                .build(year: year, secondsByDay: $0, todayKey: today)
-            }), grid.columnCount > 0 {
-                YearPage(snapshot: snapshot, router: router, yearGrid: grid, hoverChannel: hover.year,
-                         monthHoverChannel: hover.columns, interactive: interactive)
+            if let grid = snapshot.yearGrid, grid.columnCount > 0 {
+                YearPage(snapshot: snapshot, router: router, grid: grid, channel: hover.year,
+                         months: hover.columns, interactive: interactive)
             } else { stateCard }
         }
     }
 
     @ViewBuilder private var stateCard: some View {
+        let title = snapshot.timeRange.label(loc)
         if snapshot.isLoading {
-            PilaSkeletonCard(title: snapshot.timeRange == .year ? loc("timeLoadingYear") : loc("pilaLoading"))
-                .environment(\.telemetryReduceMotion, true)
+            PilaSkeletonCard(title: title, labels: snapshot.timeRange == .year ?
+                [loc("timeYearTotal"), loc("timeActiveDays"), loc("timeStreak")] :
+                [title, loc("timeDailyAvg"), loc("timeLongest")], faceId: "time-loading")
         } else if snapshot.loadFailed {
-            PilaStateCard(glyph: .flag, title: loc("pilaLoadFailed"), description: loc("pilaStateNetworkErrorHint"),
-                          onRetry: { if interactive { router.actions.onRetry() } })
+            PilaStateCard(state: .network, title: title, description: loc("pilaTimeRetryHint"),
+                          candidate: .init(id: "time-hero-lamp", role: .lamp, priority: .p1, semantic: .coral,
+                                           faceId: "time.hero", cardId: "time.hero", specificity: 2)) {
+                if interactive { router.actions.onRetry() }
+            }
         } else {
-            PilaStateCard(glyph: .hourglass, title: loc("noData"), description: loc("pilaAllZeroPeriod"))
-        }
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 4) {
-            PilaSegmentedTrack(options: TimeRange.allCases, selection: snapshot.timeRange, tone: .warm,
-                               onSelect: { if interactive { router.actions.onSelectRange($0) } }) { range, selected in
-                monoText(range.label(loc).uppercased(), 9.5, weight: .medium,
-                         color: selected ? theme.pila.inkPrimary : theme.pila.inkSecondary, tracking: 0.5)
-            }
-            .frame(width: 176)
-            Spacer(minLength: 0)
-            if snapshot.timeRange == .week {
-                step(previous: true, enabled: snapshot.canDecrementRange)
-                monoText(snapshot.weekChartData?.weekRangeLabel ?? "—", 10,
-                         weight: .medium, color: theme.pila.inkPrimary, tabular: true)
-                    .lineLimit(1).frame(minWidth: 88)
-                step(previous: false, enabled: snapshot.canIncrementRange)
-            }
-        }
-    }
-
-    private func step(previous: Bool, enabled: Bool) -> some View {
-        let label = loc(previous ? "stepperPrevious" : "stepperNext")
-        return Image(systemName: previous ? "chevron.left" : "chevron.right")
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(enabled ? theme.pila.inkPrimary : theme.pila.readableMetaInk)
-            .frame(width: 26, height: 26)
-            .background(enabled ? theme.pila.cardElevated : .clear, in: Circle())
-            .modifier(TelemetryStaticSafeActionModifier(
-                isStaticRender: staticRender, cursorToken: "pila-time-step-\(previous)",
-                enabled: enabled && interactive, helpText: label, a11yLabel: label, isSelected: false,
-                onHoverChanged: nil, onActivate: {
-                    if previous { router.actions.onDecrementRange() }
-                    else { router.actions.onIncrementRange() }
-                }
-            ))
-    }
-}
-
-// MARK: - Summary and inspection
-
-// Each component has the same explicit height in the ticket budget and the view.
-// The split ticket clips its two panes independently, including during static export.
-private enum TimePane {
-    case week(rows: Int, expanded: Bool)
-    case month(rows: Int)
-    case year(rows: Int)
-
-    static let axis: CGFloat = 14
-    static let readout: CGFloat = 28
-    static let band: CGFloat = 34
-    static let spacing: CGFloat = 12
-    static let footer: CGFloat = 22
-    static let inset: CGFloat = 14
-    static let weekRow: CGFloat = 22
-    static let monthRow: CGFloat = 27
-    static let yearRow: CGFloat = 13
-
-    var contentHeight: CGFloat {
-        switch self {
-        case .week(let rows, let expanded):
-            return Self.axis + 4 + CGFloat(rows) * Self.weekRow + Self.spacing + Self.readout
-                + (expanded ? Self.spacing + Self.band : 0)
-        case .month(let rows):
-            return Self.axis + 5 + CGFloat(rows) * Self.monthRow + Self.spacing + Self.readout + 10 + Self.band
-        case .year(let rows):
-            return Self.axis + 5 + CGFloat(rows) * Self.yearRow + Self.spacing + Self.readout
+            PilaStateCard(state: .empty, title: title,
+                          description: PilaType.uppercase(loc("pilaAllZeroPeriod"), language: loc.language),
+                          faceId: "time-empty")
         }
     }
 }
 
-private struct TimeCard<Content: View>: View {
-    let pane: TimePane
-    let metrics: [(label: String, value: String)]
-    var averageNote: String?
-    let showOverlap: Bool
-    @ViewBuilder let content: () -> Content
+struct PilaTimeFooter: View {
+    let partial, estimated, merged, failed: Bool
+    let retry: () -> Void
+    @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let ticket = PilaBridgeTicketMetrics(axis: .horizontalSeam)
-        let topHeight = 2 * TimePane.inset + 40 + (averageNote == nil ? 0 : 18)
-        let bottomHeight = 2 * TimePane.inset + pane.contentHeight + (showOverlap ? TimePane.spacing + TimePane.footer : 0)
-        let totalHeight = topHeight + ticket.seamGap + bottomHeight
-        let splitFraction = (topHeight + ticket.seamGap / 2) / totalHeight
-        PilaSplitTicketCard(metrics: ticket, splitFraction: splitFraction, tone: .cool) {
-            summary.padding(TimePane.inset)
-        } secondary: {
-            VStack(alignment: .leading, spacing: TimePane.spacing) {
-                content()
-                if showOverlap { OverlapFooter(tone: .cool) }
-            }
-            .padding(TimePane.inset)
-        }
-        .frame(height: totalHeight)
-        .environment(\.layoutDirection, .leftToRight)
-    }
-
-    private var summary: some View {
-        let colors = theme.pila
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                ForEach(metrics.indices, id: \.self) { index in
-                    VStack(alignment: .leading, spacing: 3) {
-                        monoText(metrics[index].label.uppercased(), 8.5, weight: .medium,
-                                 color: colors.readableMetaInk, tracking: 0.8)
-                            .frame(height: 13)
-                        Text(verbatim: metrics[index].value)
-                            .font(.system(size: 19, weight: .medium).monospacedDigit())
-                            .foregroundStyle(colors.inkPrimary)
-                            .frame(height: 24)
+        if partial || estimated || merged || failed {
+            VStack(alignment: .leading, spacing: 0) {
+                if failed {
+                    HStack(spacing: 16) {
+                        PilaAlertKey(text: loc("pilaLoadFailed"))
+                        PilaLink(title: loc("retry"), action: retry)
                     }
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
                 }
+                if partial { note(loc("timePartialSourcesNote"), type: .value) }
+                if estimated { note(loc("timeEstimatedNote"), type: .quiet) }
+                if merged { note(loc("pilaTimeMerged"), type: .label) }
             }
-            if let averageNote {
-                monoText(averageNote, 9, color: colors.readableMetaInk)
-                    .lineLimit(1).frame(height: 13)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 34)
         }
+    }
+
+    private func note(_ text: String, type: PilaType) -> some View {
+        type.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+            .foregroundStyle(type == .label ? theme.pila.inkMuted : type == .quiet ? theme.pila.inkQuiet : theme.pila.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: type.lineHeight)
     }
 }
 
-private struct OverlapFooter: View {
-    let tone: PilaCardTone
+// MARK: - Shared register
+
+private func timeDuration(_ seconds: Int) -> String {
+    if seconds < 3600 { return seconds > 0 ? "\(max(1, seconds / 60))M" : "0M" }
+    return PilaType.uppercase(TimeLogic.formatDurationShort(seconds))
+}
+
+private func timeDay(_ key: String, language: AppLanguage) -> String {
+    PilaType.uppercase(TimeDateFormatters.displayDate(key, languageCode: language.rawValue), language: language)
+}
+
+private func monthNames(_ language: AppLanguage, short: Bool) -> [String] {
+    var calendar = AppDate.gregorian
+    calendar.locale = Locale(identifier: language.rawValue)
+    return short ? calendar.shortStandaloneMonthSymbols : calendar.standaloneMonthSymbols
+}
+
+private struct TimeHero<Inspection: View>: View {
+    let title: String
+    let seconds: Int
+    let context: String
+    let metrics: [TimeMetric]
+    var inspectionKey: String?
+    @ViewBuilder let inspection: (CGFloat) -> Inspection
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    private var keyWidth: CGFloat {
+        let labels = metrics.map(\.key) + [inspectionKey].compactMap { $0 }
+        let longest = labels.reduce(CGFloat.zero) { width, label in
+            let text = PilaType.uppercase(label, language: loc.language)
+            return max(width, PilaType.label.measuredWidth(text, language: loc.language))
+        }
+        return min(152, max(104, ceil(longest) + 12))
+    }
+
+    var body: some View {
+        let width = keyWidth
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                PilaType.title.text(title, language: loc.language)
+                Spacer(minLength: 0)
+                let key = PilaType.uppercase(loc("timeTab"), language: loc.language)
+                PilaType.label.text("\(key) // \(context)", language: loc.language)
+                    .foregroundStyle(theme.pila.inkMuted)
+                    .fixedSize()
+                PilaOrb(candidate: .init(id: "time-hero-lamp", role: .lamp, priority: .p4, semantic: .blue,
+                                         faceId: "time.hero", cardId: "time.hero"))
+            }
+            .frame(height: 24)
+            .pilaFirstLine()
+            PilaType.heroValue.text(String(format: "%.1f HR", Double(seconds) / 3600), language: loc.language)
+                .fixedSize()
+                .frame(height: 24)
+                .padding(.bottom, 16)
+            ForEach(metrics.indices, id: \.self) { index in
+                TimeMetricRow(metric: metrics[index], keyWidth: width)
+            }
+            inspection(width)
+        }
+        .foregroundStyle(theme.pila.ink)
+    }
+}
+
+private struct TimeMetric {
+    let key, value: String
+    var note: String?
+}
+
+private struct TimeMetricRow: View {
+    let metric: TimeMetric
+    let keyWidth: CGFloat
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Rectangle().fill(tone == .cool ? theme.pila.hairlineCool : theme.pila.hairlineWarm).frame(height: 0.75)
-            monoText(loc("timeOverlapMergedNote"), 9, color: theme.pila.readableMetaInk)
-                .lineLimit(1).minimumScaleFactor(0.9)
-        }
-        .frame(height: TimePane.footer)
-    }
-}
-
-private struct TimeReadout: View {
-    let label: String
-    let duration: String
-    var interval: ActiveInterval?
-    var peak = false
-    var tone: PilaCardTone = .cool
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        let colors = theme.pila
-        HStack(spacing: 8) {
-            monoText(label, 9.5, weight: .medium, color: colors.inkSecondary, tabular: true)
-            monoText(duration, 10, weight: .semibold, color: colors.inkPrimary, tabular: true)
-            Spacer(minLength: 0)
-            if let interval {
-                let clocks = "\(TimeLogic.formatClock(interval.startSec))–\(TimeLogic.formatClock(interval.endSec))"
-                monoText(String(format: loc("pilaSessionSpanFmt"), clocks), 9.5, color: colors.inkSecondary, tabular: true)
+        HStack(spacing: 12) {
+            label(metric.key)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: keyWidth - 12, alignment: .leading)
+            HStack(spacing: 0) {
+                PilaType.value.text(metric.value, language: loc.language)
+                if let note = metric.note { label(" · " + note) }
             }
-            if peak { PilaOvalBadge(text: loc("peakTag"), tone: tone) }
+            .fixedSize()
         }
-        .lineLimit(1)
-        .minimumScaleFactor(0.9)
-        .padding(.horizontal, 11)
-        .frame(height: TimePane.readout)
-        .background(colors.cardElevated, in: Capsule())
+        .frame(minHeight: 17)
         .accessibilityElement(children: .combine)
     }
+
+    private func label(_ text: String) -> some View {
+        PilaType.label.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+            .foregroundStyle(theme.pila.inkMuted)
+    }
 }
 
-private struct DayBand: View {
-    let layout: PilaDayTimelineLayout
-    let totalSeconds: Int
+// MARK: - Static fields
+
+private enum TimeField {
+    case week(PilaTimeWeekGridLayout)
+    case month(PilaTimeMonthGridLayout, rows: Int)
+    case year(PilaTimeYearGridLayout)
+
+    enum Key: Hashable {
+        case week(UInt64), month(UInt64, Int), year(UInt64)
+    }
+
+    var key: Key {
+        switch self {
+        case .week(let grid): return .week(grid.geometryDigest)
+        case .month(let grid, let rows): return .month(grid.geometryDigest, rows)
+        case .year(let grid): return .year(grid.geometryDigest)
+        }
+    }
+
+    var dimensions: (cols: Int, rows: Int, columnMajor: Bool) {
+        switch self {
+        case .week: return (24, 7, false)
+        case .month(let grid, let rows): return (grid.columnCount, rows, false)
+        case .year(let grid): return (grid.columnCount, grid.rowCount, true)
+        }
+    }
+
+    func dayKey(_ point: PilaGridCoord) -> String? {
+        switch self {
+        case .week(let grid): return grid.cell(dayIndex: point.row, hour: point.col)?.dayKey
+        case .month(let grid, _): return grid.cell(col: point.col, row: point.row)?.dayKey
+        case .year(let grid): return grid.cell(col: point.col, row: point.row)?.dayKey
+        }
+    }
+
+    var faceId: String {
+        switch self {
+        case .week: "time-week-field"
+        case .month: "time-month-field"
+        case .year: "time-year-field"
+        }
+    }
+
+    // The inner panel is 420pt on both surfaces. Reserve only the visible
+    // edges and gaps of the 352pt content strip, independent of inspection.
+    static let monthWidth: CGFloat = 352 - 8 - 52
+    var size: CGSize {
+        switch self {
+        case .week: CGSize(width: 352 - 38 - 54, height: 7 * 24)
+        case .month(_, let rows): CGSize(width: Self.monthWidth, height: CGFloat(rows) * 26)
+        case .year: CGSize(width: 352 - 28, height: 42)
+        }
+    }
+
+    var geometry: FieldGeometry {
+        FieldGeometry(dx: size.width / CGFloat(dimensions.cols), dy: size.height / CGFloat(dimensions.rows))
+    }
+}
+
+private struct FieldGeometry {
+    let dx, dy: CGFloat
+
+    func center(_ col: Int, _ row: Int) -> CGPoint {
+        CGPoint(x: (CGFloat(col) + 0.5) * dx, y: (CGFloat(row) + 0.5) * dy)
+    }
+
+    func hourDot(_ cell: PilaTimeHourCell) -> CGRect {
+        let p = center(cell.hour, cell.dayIndex)
+        return pilaCircle(p.x, p.y, 7 * sqrt(cell.normalizedIntensity))
+    }
+
+    func monthMark(_ cell: PilaTimeMonthCell, metrics: TimeAxisMetrics) -> (number: CGPoint, dot: CGRect) {
+        let type: PilaType = cell.isToday ? .emphasis : .quiet
+        let width = metrics.width(String(cell.dayOfMonth ?? 0), type: type)
+        let radius = 5 * sqrt(cell.normalizedIntensity)
+        let layout = PilaTimeMonthComposite(column: cell.col, pitch: dx, numberWidth: width, dotRadius: radius)
+        let y = center(cell.col, cell.row).y
+        return (CGPoint(x: layout.numberTrailingX, y: y), pilaCircle(layout.dotCenterX, y, radius * 2))
+    }
+
+    func yearDot(_ cell: PilaYearHalftoneCell) -> CGRect {
+        let p = center(cell.col, cell.row)
+        return pilaCircle(p.x, p.y, cell.dotRadius(maxRadius: 2.3) * 2)
+    }
+
+    func ring(_ coord: PilaGridCoord, in field: TimeField, metrics: TimeAxisMetrics) -> CGRect {
+        let point = center(coord.col, coord.row)
+        switch field {
+        case .week: return pilaCircle(point.x, point.y, min(dx * 0.9, 11))
+        case .month(let grid, _):
+            guard let cell = grid.cell(col: coord.col, row: coord.row) else { return .zero }
+            let dot = monthMark(cell, metrics: metrics).dot
+            return pilaCircle(dot.midX, dot.midY, cell.seconds > 0 ? 14 : 18)
+        case .year: return pilaCircle(point.x, point.y, min(dx, dy) * 0.9)
+        }
+    }
+}
+
+private struct TimeArtwork: View, Equatable {
+    let field: TimeField
+    let accent: PilaGridCoord?
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+    @Environment(\.telemetryStaticRender) private var staticRender
+
+    private struct Key: Hashable {
+        let geometry: TimeField.Key
+        let accent: PilaGridCoord?
+        let theme: AGYTheme.CacheKey
+        let language: AppLanguage
+        let family: CGMonoFontFamily
+        let tracking: CGFloat
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.field.key == rhs.field.key && lhs.accent == rhs.accent
+    }
+
+    private var metrics: TimeAxisMetrics {
+        TimeAxisMetrics(language: loc.language, increasedContrast: theme.isIncreasedContrast)
+    }
+
+    private var accentRect: CGRect? {
+        guard let accent else { return nil }
+        let geometry = field.geometry
+        switch field {
+        case .week(let grid):
+            return grid.cell(dayIndex: accent.row, hour: accent.col).map(geometry.hourDot)
+        case .month(let grid, _):
+            return grid.cell(col: accent.col, row: accent.row).map { geometry.monthMark($0, metrics: metrics).dot }
+        case .year(let grid):
+            return grid.cell(col: accent.col, row: accent.row).map(geometry.yearDot)
+        }
+    }
+
+    var body: some View {
+        let key = Key(geometry: field.key, accent: accent, theme: theme.cacheKey, language: loc.language,
+                      family: .geistMono, tracking: PilaType.quiet.tracking)
+        let rect = accentRect
+        CachedCGTelemetryArtwork(key: key, width: field.size.width, height: field.size.height) { context, _ in
+            draw(context, accentRect: rect)
+        }
+        .background {
+            if staticRender, let rect {
+                GeometryReader { proxy in
+                    let origin = proxy.frame(in: .global).origin
+                    Color.clear.preference(key: PilaAccentRegistry.self, value: [
+                        .init(id: field.faceId + ".now", faceId: field.faceId, semantic: "blue",
+                              rect: rect.offsetBy(dx: origin.x, dy: origin.y))
+                    ])
+                }
+            }
+        }
+    }
+
+    private func draw(_ context: CGContext, accentRect: CGRect?) {
+        let geometry = field.geometry
+        let colors = theme.pila
+        let gridInk = resolveCGColor(colors.inkWhisper, isDark: theme.isDark)
+        let activeInk = resolveCGColor(colors.inkSolid, isDark: theme.isDark)
+
+        func dot(_ rect: CGRect, color: CGColor) {
+            context.setFillColor(color)
+            context.fillEllipse(in: rect)
+        }
+
+        switch field {
+        case .week(let grid):
+            for cell in grid.cells {
+                let p = geometry.center(cell.hour, cell.dayIndex)
+                dot(pilaCircle(p.x, p.y, 1.6), color: gridInk)
+                if cell.hourActiveSeconds > 0, accent != PilaGridCoord(col: cell.hour, row: cell.dayIndex) {
+                    dot(geometry.hourDot(cell), color: activeInk)
+                }
+            }
+        case .month(let grid, let rows):
+            let ink = resolveCGColor(colors.ink, isDark: theme.isDark)
+            let quiet = resolveCGColor(colors.inkQuiet, isDark: theme.isDark)
+            for cell in grid.cells where cell.isInMonth && cell.row < rows {
+                guard let day = cell.dayOfMonth else { continue }
+                let mark = geometry.monthMark(cell, metrics: metrics)
+                let type: PilaType = cell.isToday ? .emphasis : .quiet
+                CachedCGTextLineStore.shared.draw(
+                    in: context, text: String(day), size: type.size, weight: type.weight,
+                    color: cell.isToday ? ink : quiet, at: mark.number, anchor: .trailing,
+                    tracking: type.tracking, tabular: true, family: .geistMono,
+                    language: loc.language, isIncreasedContrast: theme.isIncreasedContrast
+                )
+                if cell.seconds > 0, accent != PilaGridCoord(col: cell.col, row: cell.row) {
+                    dot(mark.dot, color: activeInk)
+                }
+            }
+        case .year(let grid):
+            // Area encodes duration. Distinguish the peak from the rest of
+            // the field when the two halftone inks gain extra contrast.
+            let dense = resolveCGColor(colors.halftoneDense, isDark: theme.isDark)
+            for cell in grid.cells where cell.isInYear && accent != PilaGridCoord(col: cell.col, row: cell.row) {
+                let ink = colors.isIncreasedContrast && cell.normalizedIntensity == 1 ? activeInk : dense
+                dot(geometry.yearDot(cell), color: cell.seconds > 0 ? ink : gridInk)
+            }
+        }
+        if let accentRect {
+            dot(accentRect, color: resolveCGColor(colors.accentBlue, isDark: theme.isDark))
+        }
+    }
+}
+
+// MARK: - One accessible control per coordinate field
+
+private struct TimeGrid: View {
+    let field: TimeField
+    let accent: PilaGridCoord?
     let todayKey: String
-    var snapshotMinute: Int?
-    var highlightedHour: Int?
+    let interactive: Bool
+    let start: PilaGridCoord
+    var selection: PilaGridCoord?
+    var selectedRow: Int?
+    @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
+    let readout: (PilaGridCoord) -> String
+    let onSelect: (PilaGridCoord) -> Void
+    @FocusState private var focused: Bool
+    @Environment(\.agyTheme) private var theme
+
+    @Environment(\.localizer) private var loc
+
+    private var current: PilaGridCoord { channel.target ?? selection ?? start }
+
+    var body: some View {
+        if interactive {
+            Button {
+                if accepts(current) { onSelect(current) }
+            } label: { artwork }
+                .buttonStyle(.plain)
+                .focused($focused)
+                .overlay {
+                    GeometryReader { proxy in
+                        Color.clear.contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                if case .active(let point) = phase {
+                                    channel.update(target(at: point, size: proxy.size))
+                                } else { channel.clear() }
+                            }
+                            .onTapGesture { point in
+                                guard let hit = target(at: point, size: proxy.size) else { return }
+                                focused = true
+                                channel.update(hit)
+                                onSelect(hit)
+                            }
+                    }
+                }
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left: move(.left)
+                    case .right: move(.right)
+                    case .up: move(.up)
+                    case .down: move(.down)
+                    default: break
+                    }
+                }
+                .onExitCommand {
+                    focused = false
+                    channel.clear()
+                }
+                .onChange(of: focused) { if !$0 { channel.clear() } }
+                .onDisappear { channel.clear() }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: readout(current)))
+                .accessibilityAction { if accepts(current) { onSelect(current) } }
+                .accessibilityAdjustableAction { move($0 == .increment ? .next : .previous) }
+        } else {
+            artwork.accessibilityHidden(true)
+        }
+    }
+
+    private var artwork: some View {
+        let point = channel.target ?? selection ?? (focused ? start : nil)
+        let fade: Bool = {
+            if case .month = field { return false } // Keep calendar text at Q contrast.
+            return point != nil || selectedRow != nil
+        }()
+        return TimeArtwork(field: field, accent: accent).equatable()
+            .opacity(fade ? 0.35 : 1)
+            .overlay {
+                if point != nil || selectedRow != nil {
+                    Canvas { context, _ in
+                        let geometry = field.geometry
+                        if case .week(let grid) = field, let row = point?.row ?? selectedRow {
+                            let hours = point.map { $0.col...$0.col } ?? 0...23
+                            for hour in hours {
+                                guard let cell = grid.cell(dayIndex: row, hour: hour), cell.hourActiveSeconds > 0 else { continue }
+                                let isAccent = accent == PilaGridCoord(col: hour, row: row)
+                                context.fill(Path(ellipseIn: geometry.hourDot(cell)),
+                                             with: .color(isAccent ? theme.pila.accentBlue : theme.pila.inkSolid))
+                            }
+                        }
+                        guard let point else { return }
+                        if case .year(let grid) = field, let cell = grid.cell(col: point.col, row: point.row) {
+                            context.fill(Path(ellipseIn: geometry.yearDot(cell)),
+                                         with: .color(accent == point ? theme.pila.accentBlue : theme.pila.ink))
+                        }
+                        let metrics = TimeAxisMetrics(language: loc.language, increasedContrast: theme.isIncreasedContrast)
+                        let ring = geometry.ring(point, in: field, metrics: metrics)
+                        context.stroke(Path(ellipseIn: ring), with: .color(theme.pila.ink), lineWidth: 0.75)
+                    }
+                }
+            }
+    }
+
+    private func accepts(_ point: PilaGridCoord) -> Bool {
+        guard let key = field.dayKey(point) else { return false }
+        return key >= "1970-01-01" && key <= todayKey
+    }
+
+    private func target(at point: CGPoint, size: CGSize) -> PilaGridCoord? {
+        guard size.width > 0, size.height > 0,
+              let col = PilaTimeGridLayout.index(point.x / size.width, count: field.dimensions.cols),
+              let row = PilaTimeGridLayout.index(point.y / size.height, count: field.dimensions.rows)
+        else { return nil }
+        let target = PilaGridCoord(col: col, row: row)
+        return accepts(target) ? target : nil
+    }
+
+    private func move(_ direction: PilaTimeGridLayout.Move) {
+        let grid = field.dimensions
+        if let next = PilaTimeGridLayout.moving(current, direction, columns: grid.cols, rows: grid.rows,
+                                                columnMajor: grid.columnMajor, accepts: accepts) {
+            channel.update(next)
+        }
+    }
+}
+
+// MARK: - Week
+
+private struct WeekPage: View {
+    let snapshot: PilaTimeRenderSnapshot
+    let router: PilaTimeRouter
+    let week: WeekTimeChartData
+    let grid: PilaTimeWeekGridLayout
+    let channel: PilaChartHoverChannel<PilaGridCoord>
+    let interactive: Bool
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.pilaTimeStaticMinute) private var staticMinute
+    var gate = PilaMotionGate()
+
+    private var denominator: String {
+        switch week.averageDivisor {
+        case .elapsed: return loc("pilaTimeElapsedDays")
+        case .valid: return loc("pilaTimeValidDays")
+        }
+    }
+
+    private var weekLabel: String {
+        [week.dayKeys.first, week.dayKeys.last].compactMap { $0?.suffix(5) }
+            .joined(separator: "–").replacingOccurrences(of: "-", with: ".")
+    }
+
+    private var selectedRow: WeekTimeRowData? {
+        week.rows.first { $0.dayKey == snapshot.selection?.dayKey && $0.dayKey <= snapshot.todayKey }
+    }
+
+    private var selectedCell: PilaGridCoord? {
+        guard let row = selectedRow, let hour = snapshot.selection?.hour, (0..<24).contains(hour) else { return nil }
+        return PilaGridCoord(col: hour, row: row.index)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            PilaTimePlanDuplex(primaryId: "time.hero", secondaryId: TimeField.week(grid).faceId,
+                               primaryKind: .register, secondaryKind: .chart, secondaryTone: .cool,
+                               primaryHeight: 40 + 48 + 16 + 3 * 17, secondaryHeight: 40 + 17 + 6 + 7 * 24) {
+                TimeHero(title: loc("timeWeek"), seconds: week.weekTotal, context: weekLabel, metrics: [
+                    .init(key: loc("timeDailyAvg"), value: timeDuration(week.avgTotal), note: denominator),
+                    .init(key: loc("timeLongest"), value: week.longestSec == 0 && week.weekTotal > 0 ?
+                          "—" : timeDuration(week.longestSec))
+                ]) { _ in
+                    WeekInspection(grid: grid, channel: channel)
+                }
+            } secondary: {
+                // Opening the tape appends a sibling without shifting any row.
+                field
+            }
+            if let row = selectedRow {
+                DayTape(row: row, todayKey: snapshot.todayKey,
+                        selection: selectedCell.flatMap { grid.cell(dayIndex: $0.row, hour: $0.col) },
+                        interactive: interactive, close: router.actions.onClearDay)
+                    .transition(.opacity)
+            }
+        }
+        .pilaEscapeEntry(id: "time-selected-day", active: selectedRow != nil && interactive, ownerTrack: "track-b") {
+            router.actions.onClearDay()
+        }
+        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: selectedRow != nil)
+        .onChange(of: week.dayKeys) { _ in channel.clear() }
+    }
+
+    private var field: some View {
+        let today = week.rows.first(where: \.isToday)
+        let accent = today.flatMap { grid.accent(atMinute: staticMinute ?? $0.nowMin) }
+        let initial = selectedRow ?? today ?? week.rows.first { $0.dayKey >= "1970-01-01" } ?? week.rows[0]
+        let symbols = mondayFirstWeekdaySymbols(loc)
+        return VStack(spacing: 6) {
+            TimeHourAxis().pilaFirstLine().padding(.leading, 38).padding(.trailing, 54)
+            HStack(spacing: 4) {
+                edges(symbols: symbols, totals: false)
+                TimeGrid(field: .week(grid), accent: accent, todayKey: snapshot.todayKey, interactive: interactive,
+                         start: .init(col: 0, row: initial.index), selection: selectedCell,
+                         selectedRow: selectedRow?.index, channel: channel, readout: accessibilityText) { point in
+                    router.actions.onSelectDay(.init(dayKey: week.rows[point.row].dayKey, hour: point.col))
+                }
+                .overlay(alignment: .top) {
+                    if let today {
+                        TimeNowOverlay(dayKey: today.dayKey, todayKey: snapshot.todayKey,
+                                       snapshotMinute: today.nowMin, tape: false)
+                            .frame(height: 24).offset(y: CGFloat(today.index) * 24)
+                    }
+                }
+                edges(symbols: symbols, totals: true)
+            }
+            .frame(height: 7 * 24)
+        }
+    }
+
+    private func edges(symbols: [String], totals: Bool) -> some View {
+        VStack(spacing: 0) {
+            ForEach(week.rows, id: \.dayKey) { row in
+                let day = PilaTimeSelection.fullDay(row.dayKey, today: snapshot.todayKey)
+                if totals {
+                    let label = PilaType.value.text(timeDuration(row.totalSeconds)).foregroundStyle(theme.pila.ink)
+                        .fixedSize()
+                        .frame(width: 50, height: 24, alignment: .trailing)
+                        .contentShape(Rectangle())
+                    if interactive, let day {
+                        label.onTapGesture { router.actions.onSelectDay(day) }
+                    } else { label }
+                } else {
+                    TimeWeekday(row: row, day: day, selection: snapshot.selection, name: symbols[row.index],
+                                interactive: interactive, onSelect: router.actions.onSelectDay)
+                }
+            }
+        }
+    }
+
+    private func accessibilityText(_ point: PilaGridCoord) -> String {
+        guard let cell = grid.cell(dayIndex: point.row, hour: point.col) else { return loc("noData") }
+        let date = timeDay(cell.dayKey, language: loc.language)
+        let hour = hourText(cell, loc: loc)
+        return [date, hour, sessionText(cell.containingInterval, loc: loc)].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+private struct TimeWeekday: View {
+    let row: WeekTimeRowData
+    let day, selection: PilaTimeSelection?
+    let name: String
+    let interactive: Bool
+    let onSelect: (PilaTimeSelection) -> Void
+    @State private var hovered = false
     @Environment(\.agyTheme) private var theme
     @Environment(\.localizer) private var loc
 
     var body: some View {
-        Group {
-            if totalSeconds > 0 && layout.segments.isEmpty {
-                monoText(loc("timeEstimatedNote"), 9, color: theme.pila.readableMetaInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                PilaMintPaperTapeView(layout: layout, todayKey: todayKey, snapshotMinute: snapshotMinute,
-                                      highlightedHour: highlightedHour)
-            }
+        if interactive, let day {
+            Button { onSelect(day) } label: { label }
+                .buttonStyle(.plain)
+                .modifier(PilaActionFocus())
+                .onHover { hovered = $0 }
+                .onDisappear { hovered = false }
+                .accessibilityLabel(Text(verbatim: timeDay(day.dayKey, language: loc.language)
+                    + " · " + timeDuration(row.totalSeconds)))
+                .accessibilityAddTraits(day.dayKey == selection?.dayKey ? .isSelected : [])
+        } else { label }
+    }
+
+    private var label: some View {
+        HStack(spacing: 6) {
+            if row.isToday { Circle().fill(theme.pila.ink).frame(width: 4, height: 4) }
+            let text = PilaType.uppercase(name, language: loc.language)
+            (row.isToday ? PilaType.emphasis : .label).text(text, language: loc.language)
+                .foregroundStyle(ink)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: TimePane.band)
+        .fixedSize()
+        .frame(width: 34, height: 24, alignment: .leading)
+        .background {
+            if interactive && hovered { RoundedRectangle(cornerRadius: 6).fill(theme.pila.hoverWash) }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var ink: Color {
+        let base = PilaWeekdayInk.resolve(day: day, isToday: row.isToday, selection: selection)
+        switch base.onHover(interactive && hovered) {
+        case .ink: return theme.pila.ink
+        case .inkQuiet: return theme.pila.inkQuiet
+        case .inkMuted: return theme.pila.inkMuted
+        }
     }
 }
 
-private struct PilaMintPaperTapeView: View {
-    let layout: PilaDayTimelineLayout
-    let todayKey: String
-    let snapshotMinute: Int?
-    let highlightedHour: Int?
+private func hourText(_ cell: PilaTimeHourCell, loc: Localizer) -> String {
+    let active = String(format: loc("pilaHourActiveFmt"), cell.hourActiveMinutes)
+    return TimeLogic.formatClock(cell.hour * 3600) + " " + PilaType.uppercase(active, language: loc.language)
+}
+
+private func sessionText(_ interval: ActiveInterval?, loc: Localizer) -> String? {
+    guard let interval else { return nil }
+    let clocks = "\(TimeLogic.formatClock(interval.startSec))–\(TimeLogic.formatClock(interval.endSec))"
+    return PilaType.uppercase(String(format: loc("pilaSessionSpanFmt"), clocks), language: loc.language)
+}
+
+private struct WeekInspection: View {
+    let grid: PilaTimeWeekGridLayout
+    @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        VStack(spacing: 2) {
-            TapeArtwork(layout: layout).equatable()
-                .frame(height: 18)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            Color.clear.frame(height: TimePane.axis)
-        }
-        .overlay {
-            TimeNowOverlay(dayKey: layout.dayKey, todayKey: todayKey, snapshotMinute: snapshotMinute,
-                           tape: true, highlightedHour: highlightedHour)
-        }
-        .environment(\.layoutDirection, .leftToRight)
-        .allowsHitTesting(false)
-    }
-
-    private struct TapeArtwork: View, Equatable {
-        let layout: PilaDayTimelineLayout
-        @Environment(\.agyTheme) private var theme
-
-        private enum Key: Hashable {
-            case mintTape(UInt64, AGYTheme.CacheKey)
-        }
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.layout.geometryDigest == rhs.layout.geometryDigest
-        }
-
-        var body: some View {
-            GeometryReader { proxy in
-                CachedCGTelemetryArtwork(key: Key.mintTape(layout.geometryDigest, theme.cacheKey),
-                                         width: proxy.size.width, height: proxy.size.height, draw: draw)
-            }
-        }
-
-        private func draw(_ context: CGContext, size: CGSize) {
-            let colors = theme.pila
-            let ink = resolveCGColor(colors.mintPaperTapeInk, isDark: theme.isDark)
-            context.setFillColor(resolveCGColor(colors.mintPaperTapeBg, isDark: theme.isDark))
-            context.fill(CGRect(origin: .zero, size: size))
-            context.setFillColor(cgColorWithAlphaScale(ink, 0.20))
-            for tick in 0...4 {
-                let x = (size.width - 0.5) * CGFloat(tick) / 4
-                context.fill(CGRect(x: x, y: 3, width: 0.5, height: size.height - 6))
-            }
-
-            context.setFillColor(ink)
-            let height: CGFloat = colors.isDark ? 12 : 6
-            for segment in layout.segments {
-                let mark = segment.tapeMark(width: size.width)
-                // Give brief bursts extra vertical ink only. Keep both time edges exact.
-                let h = mark.isTick ? min(size.height, height + 4) : height
-                let rect = CGRect(x: mark.start, y: (size.height - h) / 2, width: mark.end - mark.start, height: h)
-                if mark.isTick {
-                    context.addRect(rect)
-                    continue
+        HStack(spacing: 10) {
+            if let point = channel.target, let cell = grid.cell(dayIndex: point.row, hour: point.col) {
+                PilaType.emphasis.text("\(shortMonthDay(cell.dayKey))  \(hourText(cell, loc: loc))", language: loc.language)
+                if let session = sessionText(cell.containingInterval, loc: loc) {
+                    PilaType.quiet.text(session, language: loc.language).foregroundStyle(theme.pila.inkQuiet)
                 }
-                let radius = min(rect.width, rect.height) / 2
-                context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
             }
-            context.fillPath()
         }
+        .fixedSize()
+        .frame(height: 17)
+        .accessibilityHidden(true)
     }
 }
 
-// Week snapshots already pin a civil minute. A renderer can also supply one
-// for Month, which otherwise has no clock in its data contract.
+// MARK: - Selected day, real activity only
+
+private struct DayTape: View {
+    let row: WeekTimeRowData
+    let todayKey: String
+    let selection: PilaTimeHourCell?
+    let interactive: Bool
+    let close: () -> Void
+    @Environment(\.localizer) private var loc
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let layout = PilaDayTimelineLayout.build(dayKey: row.dayKey, intervals: row.intervals)
+        let interval = selection == nil ? PilaTimeSelection.interval(in: row.intervals) : selection?.containingInterval
+        PilaCard(tone: .warm, faceId: "time-day-tape", kind: .register) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    let date = timeDay(row.dayKey, language: loc.language)
+                    PilaType.value.text("\(date)  \(timeDuration(row.totalSeconds))", language: loc.language)
+                    if let session = sessionText(interval, loc: loc) {
+                        PilaType.quiet.text(session, language: loc.language).foregroundStyle(theme.pila.inkQuiet)
+                    }
+                    Spacer(minLength: 0)
+                    closeLink
+                }
+                .frame(height: 24)
+                if row.totalSeconds > 0 && layout.segments.isEmpty {
+                    PilaType.quiet.text(PilaType.uppercase(loc("timeEstimatedNote"), language: loc.language),
+                                        language: loc.language)
+                        .foregroundStyle(theme.pila.inkQuiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    if let selection {
+                        PilaType.value.text(hourText(selection, loc: loc), language: loc.language).frame(height: 17)
+                    }
+                    TapeArtwork(layout: layout).equatable()
+                        .frame(height: 18)
+                        .padding(.bottom, 17)
+                        .overlay {
+                            TimeNowOverlay(dayKey: row.dayKey, todayKey: todayKey, snapshotMinute: row.nowMin, tape: true)
+                        }
+                }
+            }
+            .foregroundStyle(theme.pila.ink)
+        }
+    }
+
+    @ViewBuilder private var closeLink: some View {
+        let text = "× " + PilaType.uppercase(loc("pilaTimeClose"), language: loc.language)
+        let label = PilaType.value.text(text, language: loc.language).fixedSize()
+            .frame(minHeight: 24).contentShape(Rectangle())
+        if interactive {
+            Button(action: close) { label }.buttonStyle(.plain)
+        } else { label }
+    }
+}
+
+private struct TapeArtwork: View, Equatable {
+    let layout: PilaDayTimelineLayout
+    @Environment(\.agyTheme) private var theme
+
+    private struct Key: Hashable {
+        let digest: UInt64
+        let theme: AGYTheme.CacheKey
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.layout.geometryDigest == rhs.layout.geometryDigest }
+
+    var body: some View {
+        GeometryReader { proxy in
+            CachedCGTelemetryArtwork(key: Key(digest: layout.geometryDigest, theme: theme.cacheKey),
+                                     width: proxy.size.width, height: proxy.size.height) { context, size in
+                context.setFillColor(resolveCGColor(theme.pila.hairline, isDark: theme.isDark))
+                context.fill(CGRect(x: 0, y: size.height / 2, width: size.width, height: 0.5))
+                context.setFillColor(resolveCGColor(theme.pila.inkSolid, isDark: theme.isDark))
+                // Never mask after Now: a repeated civil hour may already have
+                // recorded activity beyond the current position on this axis.
+                for segment in layout.segments {
+                    let mark = segment.tapeMark(width: Double(size.width))
+                    let rect = CGRect(x: CGFloat(mark.start), y: size.height / 2 - 3, width: CGFloat(mark.end - mark.start), height: 6)
+                    context.addPath(Path(roundedRect: rect, cornerRadius: min(rect.width / 2, 3)).cgPath)
+                }
+                context.fillPath()
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 private enum PilaTimeStaticMinute: EnvironmentKey {
     static let defaultValue: Int? = nil
 }
@@ -429,14 +857,28 @@ extension EnvironmentValues {
     }
 }
 
+private struct TimeAxisMetrics {
+    let language: AppLanguage
+    let increasedContrast: Bool
+
+    func width(_ text: String, type: PilaType) -> CGFloat {
+        CachedCGTextLineStore.shared.measure(
+            text, size: type.size, weight: type.weight, tracking: type.tracking,
+            tabular: true, family: .geistMono, language: language, isIncreasedContrast: increasedContrast
+        ).width
+    }
+
+    var tickWidth: CGFloat { ceil(width("00", type: .label)) }
+    var clockWidth: CGFloat { ceil(width("00:00", type: .emphasis)) }
+}
+
 private struct TimeNowOverlay: View {
     let dayKey: String
     let todayKey: String
-    let snapshotMinute: Int?
+    let snapshotMinute: Int
     let tape: Bool
-    var highlightedHour: Int? = nil
     @Environment(\.agyTheme) private var theme
-    @Environment(\.displayScale) private var displayScale
+    @Environment(\.localizer) private var loc
     @Environment(\.telemetryStaticRender) private var staticRender
     @Environment(\.pilaTimeStaticMinute) private var staticMinute
     @Environment(\.telemetryPanelVisible) private var panelVisible
@@ -449,7 +891,7 @@ private struct TimeNowOverlay: View {
             } else if staticRender {
                 markings(marker(at: pinnedDate, width: width), width: width)
             } else if panelVisible {
-                // A civil minute changes discretely, including under Reduce Motion.
+                // Preserve the original minute cadence, scoped to the clock leaf.
                 let start = calendar.dateInterval(of: .minute, for: Date())?.start ?? Date()
                 TimelineView(.periodic(from: start, by: 60)) { clock in
                     markings(marker(at: clock.date, width: width), width: width)
@@ -469,422 +911,60 @@ private struct TimeNowOverlay: View {
     }
 
     private var pinnedDate: Date? {
-        guard let minute = staticMinute ?? snapshotMinute, (0..<1440).contains(minute),
-              let day = AppDate.parseDayKeyComponents(todayKey) else { return nil }
+        let minute = staticMinute ?? snapshotMinute
+        guard (0..<1440).contains(minute), let day = AppDate.parseDayKeyComponents(todayKey) else { return nil }
         return calendar.date(from: DateComponents(year: day.year, month: day.month, day: day.day,
                                                   hour: minute / 60, minute: minute % 60))
     }
 
     private func marker(at date: Date?, width: CGFloat) -> PilaTimeNowMarkerLayout? {
         guard let date else { return nil }
-        // Retire yesterday's mark even if the new snapshot hasn't arrived yet.
         let local = calendar
         let today = ScanCalendarIdentity.make(now: date, timeZone: local.timeZone).localDayKey
-        return PilaTimeNowMarkerLayout.build(dayKey: dayKey, todayKey: today, now: date,
-                                             calendar: local, axisWidth: width)
+        let metrics = TimeAxisMetrics(language: loc.language, increasedContrast: theme.isIncreasedContrast)
+        return PilaTimeNowMarkerLayout.build(dayKey: dayKey, todayKey: today, now: date, calendar: local,
+                                              axisWidth: width, clockWidth: metrics.clockWidth,
+                                              tickWidth: metrics.tickWidth)
     }
 
     private func markings(_ marker: PilaTimeNowMarkerLayout?, width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
-            if tape, let range = PilaTapeOverlay.highlight(hour: highlightedHour, now: marker, width: width) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(theme.pila.mintPaperTapeInk.opacity(0.18))
-                    .frame(width: range.upperBound - range.lowerBound, height: 18)
-                    .offset(x: range.lowerBound)
-                    .frame(width: width, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            }
             if let marker {
-                let pixel = 1 / max(1, displayScale)
-                let left = min(width - 0.5, floor(width * marker.fraction / pixel) * pixel)
-                let top: CGFloat = tape ? 0 : 3
-                let diameter: CGFloat = tape ? 4.5 : 3.5
-                Rectangle().fill(theme.pila.inkSecondary)
-                    .frame(width: 0.5, height: tape ? 18 : TimePane.weekRow - 2 * top)
-                    .offset(x: left, y: top)
-                Circle().fill(theme.pila.inkPrimary).frame(width: diameter, height: diameter)
-                    .position(x: left + 0.25, y: top)
+                let thickness: CGFloat = tape ? 0.5 : 0.75
+                let x = max(0, min(width - thickness, width * marker.fraction - thickness / 2))
+                Rectangle().fill(theme.pila.ink)
+                    .frame(width: thickness, height: tape ? 18 : 12)
+                    .offset(x: x, y: tape ? 0 : 5)
+                    .accessibilityHidden(true)
             }
-            if tape {
-                TimeHourAxis(marker: marker).offset(y: TimePane.band - TimePane.axis)
-            }
+            if tape { TimeHourAxis(marker: marker).offset(y: 18) }
         }
-        .frame(width: width, height: tape ? TimePane.band : TimePane.weekRow, alignment: .topLeading)
+        .frame(width: width, height: tape ? 35 : 22, alignment: .topLeading)
     }
 }
 
 private struct TimeHourAxis: View {
     var marker: PilaTimeNowMarkerLayout?
     @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
 
     var body: some View {
         GeometryReader { proxy in
+            let half = TimeAxisMetrics(language: loc.language, increasedContrast: theme.isIncreasedContrast).tickWidth / 2
             ForEach([0, 6, 12, 18, 24], id: \.self) { hour in
                 if marker?.hiddenFixedTicks.contains(hour) != true {
-                    monoText(String(format: "%02d", hour), 9, color: theme.pila.readableMetaInk, tabular: true)
-                        .position(x: max(6, min(proxy.size.width - 6, proxy.size.width * CGFloat(hour) / 24)),
-                                  y: TimePane.axis / 2)
+                    let x = max(half, min(proxy.size.width - half, proxy.size.width * CGFloat(hour) / 24))
+                    PilaType.label.text(String(format: "%02d", hour))
+                        .foregroundStyle(theme.pila.inkMuted)
+                        .fixedSize().position(x: x, y: 8.5)
                 }
             }
             if let marker {
-                monoText(marker.clockLabel, 9, weight: .semibold, color: theme.pila.inkPrimary, tabular: true)
-                    .position(x: proxy.size.width * marker.clampedLabelFraction, y: TimePane.axis / 2)
+                PilaType.emphasis.text(marker.clockLabel).foregroundStyle(theme.pila.ink)
+                    .fixedSize().position(x: proxy.size.width * marker.clampedLabelFraction, y: 8.5)
             }
         }
-        .frame(height: TimePane.axis)
-    }
-}
-
-// MARK: - Static fields and independent pointer layers
-
-private enum TimeField {
-    case week(PilaTimeWeekGridLayout)
-    case month(PilaTimeMonthGridLayout, rows: Int)
-    case year(PilaTimeYearGridLayout)
-
-    enum Key: Hashable {
-        case week(UInt64), month(UInt64, Int), year(UInt64)
-    }
-
-    var key: Key {
-        switch self {
-        case .week(let grid): return .week(grid.geometryDigest)
-        case .month(let grid, let rows): return .month(grid.geometryDigest, rows)
-        case .year(let grid): return .year(grid.geometryDigest)
-        }
-    }
-
-    func geometry(in size: CGSize) -> FieldGeometry {
-        switch self {
-        case .week(let grid):
-            return FieldGeometry(size: size, cols: 24, rows: grid.dayKeys.count, maxRadius: 5)
-        case .month(let grid, let rows):
-            return FieldGeometry(size: size, cols: grid.columnCount, rows: rows, maxRadius: 7, offset: 8)
-        case .year(let grid):
-            return FieldGeometry(size: size, cols: grid.columnCount, rows: grid.rowCount, maxRadius: 2.2)
-        }
-    }
-}
-
-private struct FieldGeometry {
-    let dx, dy, radius, offset: CGFloat
-
-    init(size: CGSize, cols: Int, rows: Int, maxRadius: CGFloat, offset: CGFloat = 0) {
-        dx = size.width / CGFloat(cols)
-        dy = size.height / CGFloat(rows)
-        radius = min(maxRadius, min(dx, dy) * 0.34)
-        self.offset = offset
-    }
-
-    func center(_ col: Int, _ row: Int) -> CGPoint {
-        CGPoint(x: (CGFloat(col) + 0.5) * dx + offset, y: (CGFloat(row) + 0.5) * dy)
-    }
-
-    func ring(_ coord: PilaGridCoord) -> CGRect {
-        let point = center(coord.col, coord.row)
-        let r = min(min(dx, dy) * 0.45, radius + 2)
-        return CGRect(x: point.x - r, y: point.y - r, width: 2 * r, height: 2 * r)
-    }
-}
-
-private struct TimeArtwork: View, Equatable {
-    let field: TimeField
-    @Environment(\.agyTheme) private var theme
-
-    private struct Key: Hashable {
-        let geometry: TimeField.Key
-        let theme: AGYTheme.CacheKey
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.field.key == rhs.field.key }
-
-    var body: some View {
-        GeometryReader { proxy in
-            CachedCGTelemetryArtwork(key: Key(geometry: field.key, theme: theme.cacheKey),
-                                     width: proxy.size.width, height: proxy.size.height, draw: draw)
-        }
-    }
-
-    private func draw(_ context: CGContext, size: CGSize) {
-        let geometry = field.geometry(in: size)
-        let colors = theme.pila
-        let sparse = resolveCGColor(colors.mistGraySparse, isDark: theme.isDark)
-        let cobalt = resolveCGColor(colors.ceramicCobalt, isDark: theme.isDark)
-        let ink = resolveCGColor(colors.inkPrimary, isDark: theme.isDark)
-        let meta = resolveCGColor(colors.readableMetaInk, isDark: theme.isDark)
-
-        // Keep the same ink coverage for all positive values. Only area encodes duration.
-        let coverage: CGFloat = colors.isDark ? 1 : 0.72
-        func dot(_ col: Int, _ row: Int, intensity: Double, activeInk: CGColor, radius: Double? = nil) {
-            let p = geometry.center(col, row)
-            let r = radius ?? (intensity > 0 ? geometry.radius * sqrt(intensity) : 0.9)
-            context.setFillColor(intensity > 0 ? activeInk : sparse)
-            context.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
-        }
-
-        switch field {
-        case .week(let grid):
-            let hours = (0..<24).map {
-                cgColorWithAlphaScale(resolveCGColor(colors.timeHourInk(hour: $0), isDark: theme.isDark), coverage)
-            }
-            for cell in grid.cells {
-                dot(cell.hour, cell.dayIndex, intensity: cell.normalizedIntensity, activeInk: hours[cell.hour])
-            }
-        case .month(let grid, let rows):
-            let dayInk = cgColorWithAlphaScale(cobalt, coverage)
-            for cell in grid.cells where cell.isInMonth && cell.row < rows {
-                guard let day = cell.dayOfMonth else { continue }
-                let p = geometry.center(cell.col, cell.row)
-                drawCGMonoText(in: context, text: String(day), size: 10,
-                               weight: cell.isToday ? .semibold : .regular, color: cell.isToday ? ink : meta,
-                               at: CGPoint(x: p.x - 17, y: p.y))
-                if cell.isToday {
-                    context.setFillColor(ink)
-                    context.fill(CGRect(x: p.x - 21, y: p.y + 7, width: 8, height: 1))
-                }
-                dot(cell.col, cell.row, intensity: cell.normalizedIntensity, activeInk: dayInk)
-            }
-        case .year(let grid):
-            let peak = grid.cells.first { $0.normalizedIntensity == 1 }?.dayKey
-            let gray = resolveCGColor(colors.yearActiveInk, isDark: theme.isDark)
-            for cell in grid.cells where cell.isInYear {
-                let active = cell.isToday || cell.dayKey == peak ? cobalt : gray
-                dot(cell.col, cell.row, intensity: cell.normalizedIntensity, activeInk: active,
-                    radius: cell.dotRadius(maxRadius: geometry.radius))
-            }
-        }
-    }
-}
-
-private struct TimeGrid<Target: Equatable>: View {
-    let field: TimeField
-    let channel: PilaChartHoverChannel<Target>
-    let interactive: Bool
-    var selection: Target?
-    let coordinate: (Target) -> PilaGridCoord?
-    let hitTest: (Double, Double) -> Target?
-    let onSelect: (Target) -> Void
-
-    var body: some View {
-        TimeArtwork(field: field).equatable()
-            .overlay {
-                GeometryReader { proxy in
-                    let size = proxy.size
-                    GridFocus(channel: channel, selection: selection, coordinate: coordinate,
-                              geometry: field.geometry(in: size))
-                        .frame(width: size.width, height: size.height)
-                        .contentShape(Rectangle())
-                        .onContinuousHover { phase in
-                            guard interactive else { return }
-                            if case .active(let point) = phase {
-                                channel.update(target(at: point, size: size))
-                            } else {
-                                channel.clear()
-                            }
-                        }
-                        .onTapGesture(coordinateSpace: .local) { point in
-                            guard interactive, let hit = target(at: point, size: size) else { return }
-                            onSelect(hit)
-                        }
-                }
-            }
-            .environment(\.layoutDirection, .leftToRight)
-            .onDisappear { channel.clear() }
-    }
-
-    private func target(at point: CGPoint, size: CGSize) -> Target? {
-        guard size.width > 0, size.height > 0 else { return nil }
-        return hitTest(Double(point.x / size.width), Double(point.y / size.height))
-    }
-}
-
-private struct GridFocus<Target: Equatable>: View {
-    @ObservedObject var channel: PilaChartHoverChannel<Target>
-    let selection: Target?
-    let coordinate: (Target) -> PilaGridCoord?
-    let geometry: FieldGeometry
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let point = (channel.target ?? selection).flatMap(coordinate)
-        Canvas { context, _ in
-            if let point {
-                context.stroke(Path(ellipseIn: geometry.ring(point)), with: .color(theme.pila.signalTextBlue), lineWidth: 1)
-            }
-        }
-    }
-}
-
-// MARK: - Week
-
-private struct PilaTimeWeekHoverTarget: Equatable {
-    let row: Int
-    var hour: Int?
-
-    var coordinate: PilaGridCoord? { hour.map { PilaGridCoord(col: $0, row: row) } }
-}
-
-private struct WeekPage: View {
-    let snapshot: PilaTimeRenderSnapshot
-    let router: PilaTimeRouter
-    let week: WeekTimeChartData
-    let weekGrid: PilaTimeWeekGridLayout
-    let hoverChannel: PilaChartHoverChannel<PilaTimeWeekHoverTarget>
-    let interactive: Bool
-    @State private var dismissed: PilaTimeSelection?
-    @Environment(\.agyTheme) private var theme
-    @Environment(\.localizer) private var loc
-    @Environment(\.telemetryStaticRender) private var staticRender
-    var gate = PilaMotionGate()
-
-    private var averageNote: String {
-        switch week.averageDivisor {
-        case .elapsed: return loc("pilaWeekAvgElapsedNote")
-        case .valid: return loc("pilaWeekAvgValidNote")
-        }
-    }
-
-    private var selected: PilaTimeWeekHoverTarget? {
-        guard let selection = snapshot.selection,
-              let index = week.dayKeys.firstIndex(of: selection.dayKey), week.rows.indices.contains(index) else { return nil }
-        return PilaTimeWeekHoverTarget(row: index, hour: selection.hour)
-    }
-
-    var body: some View {
-        let selection = selected
-        let peak = week.rows.max { $0.totalSeconds < $1.totalSeconds }
-        let symbols = mondayFirstWeekdaySymbols(loc)
-        let expanded = selection != nil && dismissed != snapshot.selection
-        TimeCard(pane: .week(rows: weekGrid.dayKeys.count, expanded: expanded), metrics: [
-            (loc("timeWeekTotal"), TimeLogic.formatDurationShort(week.weekTotal)),
-            (loc("timeDailyAvg"), TimeLogic.formatDurationShort(week.avgTotal)),
-            (loc("timeLongest"), TimeLogic.formatDurationShort(week.longestSec))
-        ], averageNote: averageNote, showOverlap: snapshot.context.effectiveUsageSources.count >= 2) {
-            VStack(spacing: 4) {
-                TimeHourAxis().padding(.leading, 38).padding(.trailing, 54)
-                HStack(spacing: 4) {
-                    dayEdges(symbols: symbols, totals: false)
-                    TimeGrid(field: .week(weekGrid), channel: hoverChannel, interactive: interactive,
-                             selection: selection, coordinate: \.coordinate, hitTest: { x, y in
-                        weekGrid.hitTest(normX: x, normY: y).map { .init(row: $0.dayIndex, hour: $0.hour) }
-                    }, onSelect: select)
-                    .overlay(alignment: .top) {
-                        if let row = week.rows.first(where: \.isToday) {
-                            TimeNowOverlay(dayKey: row.dayKey, todayKey: snapshot.todayKey,
-                                           snapshotMinute: row.nowMin, tape: false)
-                                .frame(height: TimePane.weekRow)
-                                .offset(y: CGFloat(row.index) * TimePane.weekRow)
-                        }
-                    }
-                    dayEdges(symbols: symbols, totals: true)
-                }
-                .frame(height: CGFloat(weekGrid.dayKeys.count) * TimePane.weekRow)
-            }
-            if let peak {
-                WeekReadout(week: week, grid: weekGrid, selection: selection, peak: peak, channel: hoverChannel)
-            }
-            if expanded, let selection {
-                let row = week.rows[selection.row]
-                WeekBand(row: row, todayKey: snapshot.todayKey, layout: .build(dayKey: row.dayKey, intervals: row.intervals),
-                         selection: selection, channel: hoverChannel, interactive: interactive,
-                         collapse: { dismissed = snapshot.selection })
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .animation(PilaMotion.gated(PilaMotion.surfaceMove, gate: gate), value: expanded)
-        .onChange(of: snapshot.selection) { _ in dismissed = nil }
-        .onChange(of: week.dayKeys) { _ in hoverChannel.clear() }
-    }
-
-    private func dayEdges(symbols: [String], totals: Bool) -> some View {
-        VStack(spacing: 0) {
-            ForEach(week.rows, id: \.dayKey) { row in
-                let target = PilaTimeWeekHoverTarget(row: row.index)
-                let symbol = symbols[row.index]
-                let value = TimeLogic.formatDurationShort(row.totalSeconds)
-                let label = "\(symbol) \(shortMonthDay(row.dayKey)) · \(value)"
-                let pinned = row.dayKey == snapshot.selection?.dayKey
-                HStack(spacing: 3) {
-                    if totals {
-                        monoText(value, 10, weight: pinned ? .semibold : .medium, color: theme.pila.inkPrimary, tabular: true)
-                    } else {
-                        monoText(symbol.uppercased(), 9.5, weight: pinned || row.isToday ? .semibold : .regular,
-                                 color: pinned || row.isToday ? theme.pila.inkPrimary : theme.pila.inkSecondary)
-                        if row.isToday { Circle().fill(theme.pila.inkPrimary).frame(width: 3, height: 3) }
-                    }
-                }
-                .frame(width: totals ? 50 : 34, height: TimePane.weekRow, alignment: totals ? .trailing : .leading)
-                .modifier(TelemetryStaticSafeActionModifier(
-                    isStaticRender: staticRender, cursorToken: "pila-day-\(row.dayKey)-\(totals)", enabled: interactive,
-                    helpText: label, a11yLabel: label, isSelected: pinned,
-                    onHoverChanged: { inside in
-                        guard interactive else { return }
-                        if inside { hoverChannel.update(target) }
-                        else if hoverChannel.target == target { hoverChannel.clear() }
-                    }, onActivate: { select(target) }
-                ))
-            }
-        }
-    }
-
-    private func select(_ target: PilaTimeWeekHoverTarget) {
-        guard interactive, week.rows.indices.contains(target.row) else { return }
-        dismissed = nil
-        router.actions.onSelectDay(PilaTimeSelection(dayKey: week.rows[target.row].dayKey, hour: target.hour))
-    }
-}
-
-private struct WeekReadout: View {
-    let week: WeekTimeChartData
-    let grid: PilaTimeWeekGridLayout
-    let selection: PilaTimeWeekHoverTarget?
-    let peak: WeekTimeRowData
-    @ObservedObject var channel: PilaChartHoverChannel<PilaTimeWeekHoverTarget>
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        let focus = channel.target ?? selection
-        let row = focus.flatMap { week.rows.indices.contains($0.row) ? week.rows[$0.row] : nil } ?? peak
-        if let hour = focus?.hour, let cell = grid.cell(dayIndex: row.index, hour: hour) {
-            let label = "\(shortMonthDay(cell.dayKey))  \(TimeLogic.formatClock(hour * 3600))"
-            TimeReadout(label: label, duration: String(format: loc("pilaHourActiveFmt"), cell.hourActiveMinutes),
-                        interval: cell.hourActiveSeconds > 0 ? cell.containingInterval : nil,
-                        peak: cell.hourActiveSeconds > 0 && cell.isPeakHour)
-        } else {
-            TimeReadout(label: TimeDateFormatters.displayDate(row.dayKey, languageCode: loc.language.rawValue),
-                        duration: TimeLogic.formatDurationShort(row.totalSeconds),
-                        interval: PilaTimeSelection.interval(in: row.intervals),
-                        peak: row.totalSeconds > 0 && row.dayKey == peak.dayKey)
-        }
-    }
-}
-
-private struct WeekBand: View {
-    let row: WeekTimeRowData
-    let todayKey: String
-    let layout: PilaDayTimelineLayout
-    let selection: PilaTimeWeekHoverTarget
-    @ObservedObject var channel: PilaChartHoverChannel<PilaTimeWeekHoverTarget>
-    let interactive: Bool
-    let collapse: () -> Void
-    @Environment(\.localizer) private var loc
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let focus = channel.target ?? selection
-        HStack(spacing: 10) {
-            monoText(shortMonthDay(row.dayKey), 9.5, weight: .medium, color: theme.pila.inkPrimary)
-            DayBand(layout: layout, totalSeconds: row.totalSeconds, todayKey: todayKey, snapshotMinute: row.nowMin,
-                    highlightedHour: focus.row == row.index ? focus.hour : nil)
-            Button(action: { if interactive { collapse() } }) {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.pila.inkSecondary)
-                    .frame(width: 22, height: 22)
-                    .background(theme.pila.cardElevated, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(loc("delegationCollapseRunning"))
-        }
+        .frame(height: 17)
     }
 }
 
@@ -893,96 +973,90 @@ private struct WeekBand: View {
 private struct MonthPage: View {
     let snapshot: PilaTimeRenderSnapshot
     let router: PilaTimeRouter
-    let monthGrid: PilaTimeMonthGridLayout
-    let visibleRowCount: Int
-    let hoverChannel: PilaChartHoverChannel<PilaGridCoord>
+    let grid: PilaTimeMonthGridLayout
+    let rows: Int
+    let channel: PilaChartHoverChannel<PilaGridCoord>
     let interactive: Bool
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
 
     var body: some View {
-        let days = snapshot.timeData?.days ?? [:]
-        let keys = monthGrid.cells.compactMap(\.dayKey)
-        let average = monthGrid.monthTotalSeconds / max(1, monthGrid.activeDayCount)
-        let longest = TimeLogic.longestIntervalSeconds(in: days, dayKeys: keys)
-        let peak = monthGrid.cells.filter(\.isInMonth).max { $0.seconds < $1.seconds }
-        let today = monthGrid.cells.first { $0.isToday && $0.seconds > 0 }
-        let peakTotal = monthGrid.weekTotals.max() ?? 0
-        let symbols = mondayFirstWeekdaySymbols(loc)
-        TimeCard(pane: .month(rows: visibleRowCount), metrics: [
-            (loc("timeMonthTotal"), TimeLogic.formatDurationShort(monthGrid.monthTotalSeconds)),
-            (loc("timeDailyAvg"), TimeLogic.formatDurationShort(average)),
-            (loc("timeLongest"), TimeLogic.formatDurationShort(longest))
-        ], averageNote: loc("pilaMonthAvgActiveNote"), showOverlap: snapshot.context.effectiveUsageSources.count >= 2) {
-            VStack(spacing: 5) {
-                HStack(spacing: 0) {
-                    ForEach(symbols.indices, id: \.self) { index in
-                        monoText(symbols[index].uppercased(), 9, color: theme.pila.readableMetaInk)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-                .frame(height: TimePane.axis)
-                .padding(.trailing, 60)
-                HStack(spacing: 8) {
-                    TimeGrid(field: .month(monthGrid, rows: visibleRowCount), channel: hoverChannel,
-                             interactive: interactive, coordinate: { $0 }, hitTest: hitTest) { coord in
-                        guard let cell = monthGrid.cell(col: coord.col, row: coord.row), cell.isInMonth,
-                              let key = cell.dayKey, key <= snapshot.todayKey else { return }
-                        router.actions.onSelectDay(PilaTimeSelection(dayKey: key))
-                    }
-                    VStack(spacing: 0) {
-                        ForEach(0..<visibleRowCount, id: \.self) { row in
-                            let total = monthGrid.weekTotals[row]
-                            let isPeak = total > 0 && total == peakTotal
-                            monoText(TimeLogic.formatDurationShort(total), 10, weight: isPeak ? .semibold : .medium,
-                                     color: isPeak ? theme.pila.signalTextBlue : theme.pila.inkSecondary, tabular: true)
-                                .frame(width: 52, height: TimePane.monthRow, alignment: .trailing)
-                        }
-                    }
-                }
-                .frame(height: CGFloat(visibleRowCount) * TimePane.monthRow)
+        let selected = grid.cells.first { $0.isInMonth && $0.dayKey == snapshot.selection?.dayKey }
+        let today = grid.cells.first(where: \.isToday)
+        let peak = grid.cells.first { $0.normalizedIntensity == 1 }
+        let fallback = selected ?? today ?? peak ?? grid.cells.first(where: \.isInMonth)
+        let average = grid.monthTotalSeconds / max(1, grid.activeDayCount)
+        let longest = TimeLogic.longestIntervalSeconds(in: snapshot.timeData?.days ?? [:],
+                                                       dayKeys: grid.cells.compactMap(\.dayKey))
+        let title = monthNames(loc.language, short: false)[grid.month - 1]
+        let context = String(format: "%04d.%02d", grid.year, grid.month)
+        PilaTimePlanDuplex(primaryId: "time.hero", secondaryId: TimeField.month(grid, rows: rows).faceId,
+                           primaryKind: .register, secondaryKind: .chart, secondaryTone: .cool,
+                           primaryHeight: 40 + 48 + 16 + 3 * 17, secondaryHeight: 40 + 17 + 8 + CGFloat(rows) * 26) {
+            TimeHero(title: title, seconds: grid.monthTotalSeconds, context: context, metrics: [
+                .init(key: loc("pilaTimeActiveDayAvg"), value: grid.activeDayCount > 0 ? timeDuration(average) : "—"),
+                .init(key: loc("timeLongest"), value: longest == 0 && grid.monthTotalSeconds > 0 ? "—" : timeDuration(longest))
+            ], inspectionKey: loc("pilaTimeSelected")) { width in
+                MonthInspection(grid: grid, fallback: fallback, channel: channel, keyWidth: width)
             }
-            if let fallback = today ?? peak {
-                MonthInspection(grid: monthGrid, todayKey: snapshot.todayKey, fallback: fallback, peakKey: peak?.dayKey,
-                                timelines: timelines(for: keys, days: days), channel: hoverChannel)
+        } secondary: {
+            if let fallback {
+                calendar(start: .init(col: fallback.col, row: fallback.row))
             }
         }
-        .onChange(of: monthGrid.month) { _ in hoverChannel.clear() }
-        .onChange(of: monthGrid.year) { _ in hoverChannel.clear() }
+        .onChange(of: grid.month) { _ in channel.clear() }
+        .onChange(of: grid.year) { _ in channel.clear() }
     }
 
-    private func hitTest(_ x: Double, _ y: Double) -> PilaGridCoord? {
-        guard let col = PilaTimeGridLayout.index(x, count: monthGrid.columnCount),
-              let row = PilaTimeGridLayout.index(y, count: visibleRowCount),
-              monthGrid.cell(col: col, row: row)?.isInMonth == true else { return nil }
-        return PilaGridCoord(col: col, row: row)
-    }
-
-    // Keep interval sorting out of the pointer path, including on revisits.
-    private func timelines(for keys: [String], days: [String: DayTimeUsage]) -> [String: PilaDayTimelineLayout] {
-        Dictionary(uniqueKeysWithValues: keys.map { key in
-            (key, .build(dayKey: key, intervals: days[key]?.intervals ?? []))
-        })
+    private func calendar(start: PilaGridCoord) -> some View {
+        let symbols = mondayFirstWeekdaySymbols(loc)
+        let pitch = TimeField.monthWidth / CGFloat(grid.columnCount)
+        return VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                ForEach(symbols.indices, id: \.self) { index in
+                    let axis = PilaTimeMonthComposite.axis(column: index, pitch: pitch)
+                    PilaType.label.text(PilaType.uppercase(symbols[index], language: loc.language), language: loc.language)
+                        .foregroundStyle(theme.pila.inkMuted).fixedSize()
+                        .position(x: axis, y: 8.5)
+                }
+            }
+            .frame(width: TimeField.monthWidth, height: 17)
+            .pilaFirstLine()
+            HStack(spacing: 8) {
+                TimeGrid(field: .month(grid, rows: rows), accent: grid.accent, todayKey: snapshot.todayKey, interactive: interactive,
+                         start: start, channel: channel, readout: { point in
+                    guard let cell = grid.cell(col: point.col, row: point.row), let key = cell.dayKey else { return loc("noData") }
+                    return timeDay(key, language: loc.language) + " · " + timeDuration(cell.seconds)
+                }, onSelect: { point in
+                    guard let key = grid.cell(col: point.col, row: point.row)?.dayKey else { return }
+                    router.actions.onSelectDay(.init(dayKey: key))
+                })
+                VStack(spacing: 0) {
+                    ForEach(0..<rows, id: \.self) { row in
+                        PilaType.value.text(timeDuration(grid.weekTotals[row]))
+                            .foregroundStyle(theme.pila.ink).fixedSize()
+                            .frame(width: 52, height: 26, alignment: .trailing)
+                    }
+                }
+            }
+            .frame(height: CGFloat(rows) * 26)
+        }
     }
 }
 
 private struct MonthInspection: View {
     let grid: PilaTimeMonthGridLayout
-    let todayKey: String
-    let fallback: PilaTimeMonthCell
-    let peakKey: String?
-    let timelines: [String: PilaDayTimelineLayout]
+    let fallback: PilaTimeMonthCell?
     @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
+    let keyWidth: CGFloat
     @Environment(\.localizer) private var loc
 
     var body: some View {
         let cell = channel.target.flatMap { grid.cell(col: $0.col, row: $0.row) } ?? fallback
-        if let key = cell.dayKey, let layout = timelines[key] {
-            VStack(spacing: 10) {
-                TimeReadout(label: TimeDateFormatters.displayDate(key, languageCode: loc.language.rawValue),
-                            duration: TimeLogic.formatDurationShort(cell.seconds), peak: cell.seconds > 0 && key == peakKey)
-                DayBand(layout: layout, totalSeconds: cell.seconds, todayKey: todayKey)
-            }
+        if let cell, let day = cell.dayKey {
+            let value = timeDay(day, language: loc.language) + " · " + timeDuration(cell.seconds)
+            TimeMetricRow(metric: .init(key: loc("pilaTimeSelected"), value: value), keyWidth: keyWidth)
+                .accessibilityHidden(channel.target != nil)
         }
     }
 }
@@ -990,280 +1064,220 @@ private struct MonthInspection: View {
 // MARK: - Year
 
 private struct YearPage: View {
+    private let axisGap: CGFloat = 24
     let snapshot: PilaTimeRenderSnapshot
     let router: PilaTimeRouter
-    let yearGrid: PilaTimeYearGridLayout
-    let hoverChannel: PilaChartHoverChannel<PilaGridCoord>
-    let monthHoverChannel: PilaChartHoverChannel<String>
+    let grid: PilaTimeYearGridLayout
+    let channel: PilaChartHoverChannel<PilaGridCoord>
+    let months: PilaChartHoverChannel<String>
     let interactive: Bool
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
-    @Environment(\.telemetryStaticRender) private var staticRender
 
     var body: some View {
-        let summary = TimeLogic.yearSummary(days: snapshot.yearSecondsByDay ?? totalsFromGrid, year: yearGrid.year)
-        let peak = yearGrid.cells.first { $0.normalizedIntensity == 1 }
-        VStack(spacing: 8) {
-            TimeCard(pane: .year(rows: yearGrid.rowCount), metrics: [
-                (loc("timeYearTotal"), TimeLogic.formatDurationShort(summary.totalSeconds)),
-                (loc("timeActiveDays"), String(format: loc("daysUnitFmt"), summary.activeDays)),
-                (loc("timeStreak"), String(format: loc("daysUnitFmt"), summary.longestStreakDays))
-            ], showOverlap: false) {
-                calendar
-                YearReadout(grid: yearGrid, peak: peak, channel: hoverChannel)
-            }
-            PilaCard(tone: .warm) {
-                VStack(spacing: 8) {
-                    monthSelector
-                    MonthReadout(columns: yearGrid.monthlyColumns, selection: selectedMonth, channel: monthHoverChannel)
-                    if snapshot.context.effectiveUsageSources.count >= 2 { OverlapFooter(tone: .warm) }
+        let summary = TimeLogic.yearSummary(days: snapshot.yearSecondsByDay ?? [:], year: grid.year)
+        let peak = grid.cells.first { $0.normalizedIntensity == 1 }
+        let selected = grid.cells.first { $0.isInYear && $0.dayKey == snapshot.selection?.dayKey }
+        let fallback = selected ?? grid.cells.first(where: \.isToday) ?? peak ?? grid.cells.first(where: \.isInYear)
+        let labels = monthNames(loc.language, short: true).map { PilaType.uppercase($0, language: loc.language) }
+        let selection = selected?.dayKey.map { String($0.prefix(7)) + "-01" }
+        VStack(spacing: 10) {
+            PilaTimePlanDuplex(primaryId: "time.hero", secondaryId: TimeField.year(grid).faceId,
+                               primaryKind: .register, secondaryKind: .field, secondaryTone: .cool,
+                               primaryHeight: 40 + 48 + 16 + 4 * 17, secondaryHeight: 40 + 17 + axisGap + 3 * 17) {
+                TimeHero(title: String(grid.year), seconds: summary.totalSeconds, context: String(grid.year), metrics: [
+                    .init(key: loc("timeActiveDays"), value: String(format: loc("daysUnitFmt"), summary.activeDays)),
+                    .init(key: loc("timeStreak"), value: String(format: loc("daysUnitFmt"), summary.longestStreakDays)),
+                    .init(key: loc("peakTag"), value: peak.map(readout) ?? "—")
+                ], inspectionKey: loc("pilaTimeDay")) { width in
+                    YearInspection(grid: grid, channel: channel, keyWidth: width)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+            } secondary: {
+                if let fallback {
+                    calendar(labels: labels, selection: selection, start: .init(col: fallback.col, row: fallback.row))
+                }
+            }
+            PilaCard(tone: .warm, faceId: "time-year-months", kind: .chart) {
+                YearMonths(layout: barcode, labels: labels, selectedKey: selection,
+                           channel: months, interactive: interactive, onSelect: router.onSelectMonth)
             }
         }
-        .onChange(of: yearGrid.year) { _ in
-            hoverChannel.clear()
-            monthHoverChannel.clear()
+        .onChange(of: grid.year) { _ in
+            channel.clear()
+            months.clear()
         }
     }
 
-    private var totalsFromGrid: [String: Int] {
-        var days = [String: Int]()
-        for cell in yearGrid.cells where cell.isInYear {
-            if let key = cell.dayKey { days[key] = cell.seconds }
+    private var barcode: PilaBarcodeLayout {
+        let inputs = grid.monthlyColumns.columns.map { column in
+            PilaCalendarBarInput(dayKey: column.dayKey, dayOfMonth: column.dayOfMonth, value: column.value,
+                                 isMissing: column.state == .missing, isFuture: column.state == .future,
+                                 isToday: column.isToday)
         }
-        return days
+        return PilaBarcodeLayout.build(slots: inputs, availableWidth: 352, mode: .baseline, plotHeight: 48,
+                                       fillInternalDayGaps: false)
     }
 
-    private var monthIndex: [Int: [PilaGridCoord]] {
-        var index = [Int: [PilaGridCoord]]()
-        for cell in yearGrid.cells where cell.isInYear {
-            guard let key = cell.dayKey,
-                  let day = AppDate.parseDayKeyComponents(key, minYear: yearGrid.year, maxYear: yearGrid.year) else { continue }
-            index[day.month, default: []].append(PilaGridCoord(col: cell.col, row: cell.row))
-        }
-        return index
+    private func readout(_ cell: PilaYearHalftoneCell) -> String {
+        guard let key = cell.dayKey else { return loc("noData") }
+        return timeDay(key, language: loc.language) + " · " + timeDuration(cell.seconds)
     }
 
-    // A selected day may be supplied by a host. The shell's browsing month
-    // can belong to a different year and isn't a selection in this grid.
-    private var selectedMonth: PilaDailyColumn? {
-        guard let selection = snapshot.selection,
-              let day = AppDate.parseDayKeyComponents(selection.dayKey, minYear: yearGrid.year, maxYear: yearGrid.year)
-        else { return nil }
-        let key = AppDate.formatDayKey(year: yearGrid.year, month: day.month, day: 1)
-        return yearGrid.monthlyColumns.column(dayKey: key)
-    }
-
-    private var calendar: some View {
-        let labels = TimeLogic.monthLabelColumns(year: yearGrid.year)
+    private func calendar(labels: [String], selection: String?, start: PilaGridCoord) -> some View {
         let symbols = mondayFirstWeekdaySymbols(loc)
-        let meta = theme.pila.readableMetaInk
-        let index = monthIndex
-        return VStack(spacing: 5) {
-            GeometryReader { proxy in
-                let pitch = proxy.size.width / CGFloat(yearGrid.columnCount)
-                ForEach(labels, id: \.month) { label in
-                    monoText(shortMonthNames[label.month - 1], 8.5, color: meta)
-                        .fixedSize().offset(x: CGFloat(label.col) * pitch)
+        let index = Dictionary(grouping: grid.cells.filter(\.isInYear), by: { String(($0.dayKey ?? "").prefix(7)) })
+        return VStack(spacing: axisGap) {
+            HStack(spacing: 0) {
+                ForEach(labels.indices, id: \.self) { i in
+                    PilaType.label.text(labels[i], language: loc.language)
+                        .foregroundStyle(theme.pila.inkMuted).fixedSize().frame(maxWidth: .infinity)
                 }
             }
-            .frame(height: TimePane.axis)
-            .padding(.leading, 26)
+            .frame(height: 17)
+            .pilaFirstLine()
+            .padding(.leading, 28)
             HStack(spacing: 4) {
                 VStack(spacing: 0) {
-                    ForEach(0..<yearGrid.rowCount, id: \.self) { row in
-                        monoText(row.isMultiple(of: 2) ? symbols[row].uppercased() : "", 8.5, color: meta)
-                            .frame(width: 22, height: TimePane.yearRow, alignment: .leading)
+                    ForEach([0, 3, 6], id: \.self) { i in
+                        PilaType.label.text(PilaType.uppercase(symbols[i], language: loc.language), language: loc.language)
+                            .foregroundStyle(theme.pila.inkMuted).fixedSize()
+                            .frame(width: 24, height: 17, alignment: .leading)
                     }
                 }
-                TimeGrid(field: .year(yearGrid), channel: hoverChannel, interactive: interactive,
-                         coordinate: { $0 }, hitTest: { x, y in
-                    yearGrid.hitTest(normX: x, normY: y).map { PilaGridCoord(col: $0.col, row: $0.row) }
-                }) { point in
-                    guard let key = yearGrid.cell(col: point.col, row: point.row)?.dayKey,
-                          key <= snapshot.todayKey else { return }
-                    router.actions.onSelectDay(PilaTimeSelection(dayKey: key))
-                }
+                TimeGrid(field: .year(grid), accent: grid.accent, todayKey: snapshot.todayKey, interactive: interactive, start: start,
+                         channel: channel, readout: { point in
+                    grid.cell(col: point.col, row: point.row).map(readout) ?? loc("noData")
+                }, onSelect: { point in
+                    guard let key = grid.cell(col: point.col, row: point.row)?.dayKey else { return }
+                    router.actions.onSelectDay(.init(dayKey: key))
+                })
+                .frame(height: 42)
                 .background {
-                    YearMonthHighlightLayer(grid: yearGrid, index: index, selection: selectedMonth,
-                                            channel: monthHoverChannel)
+                    YearMonthHighlight(grid: grid, index: index, selectedKey: selection, channel: channel, months: months)
                         .allowsHitTesting(false)
                 }
             }
-            .frame(height: CGFloat(yearGrid.rowCount) * TimePane.yearRow)
         }
     }
+}
 
-    private var monthSelector: some View {
-        let layout = yearGrid.monthlyColumns
-        let selection = selectedMonth
-        return VStack(spacing: 0) {
-            GeometryReader { proxy in
-                let size = proxy.size
-                YearMonthBars(layout: layout).equatable()
-                    .overlay {
-                        YearBarFocus(layout: layout, selection: selection, channel: monthHoverChannel)
-                    }
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        guard interactive else { return }
-                        if case .active(let point) = phase {
-                            monthHoverChannel.update(month(at: point, size: size)?.dayKey)
+private struct YearInspection: View {
+    let grid: PilaTimeYearGridLayout
+    @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
+    let keyWidth: CGFloat
+    @Environment(\.localizer) private var loc
+
+    var body: some View {
+        Group {
+            if let point = channel.target, let cell = grid.cell(col: point.col, row: point.row), let key = cell.dayKey {
+                let value = timeDay(key, language: loc.language) + " · " + timeDuration(cell.seconds)
+                TimeMetricRow(metric: .init(key: loc("pilaTimeDay"), value: value), keyWidth: keyWidth)
+            } else { Color.clear }
+        }
+        .frame(height: 17)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct YearMonthHighlight: View {
+    let grid: PilaTimeYearGridLayout
+    let index: [String: [PilaYearHalftoneCell]]
+    let selectedKey: String?
+    @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
+    @ObservedObject var months: PilaChartHoverChannel<String>
+    @Environment(\.agyTheme) private var theme
+
+    var body: some View {
+        let day = channel.target.flatMap { grid.cell(col: $0.col, row: $0.row)?.dayKey }
+        if let key = months.target ?? day ?? selectedKey, let cells = index[String(key.prefix(7))] {
+            Canvas { context, _ in
+                let geometry = TimeField.year(grid).geometry
+                var pads = Path()
+                for cell in cells {
+                    let rect = CGRect(x: CGFloat(cell.col) * geometry.dx, y: CGFloat(cell.row) * geometry.dy,
+                                      width: geometry.dx, height: geometry.dy)
+                    pads.addRect(rect)
+                }
+                context.fill(pads, with: .color(theme.pila.hoverWash))
+            }
+        }
+    }
+}
+
+private struct YearMonths: View {
+    let layout: PilaBarcodeLayout
+    let labels: [String]
+    let selectedKey: String?
+    @ObservedObject var channel: PilaChartHoverChannel<String>
+    let interactive: Bool
+    let onSelect: (Int) -> Void
+    @Environment(\.agyTheme) private var theme
+    @Environment(\.localizer) private var loc
+
+    private var selected: PilaBarcodeLayout.Slot? {
+        (channel.target ?? selectedKey).flatMap { layout.slot(dayKey: $0) }
+    }
+
+    var body: some View {
+        let active = selected ?? layout.todaySlot ?? layout.peakSlot
+        VStack(alignment: .leading, spacing: 22) {
+            HStack(spacing: 8) {
+                if let active, !active.isPeak {
+                    PilaType.emphasis.text(text(active), language: loc.language)
+                }
+                Spacer(minLength: 0)
+                if let peak = layout.peakSlot {
+                    PilaBadgeKey(text: loc("peakTag"))
+                    PilaType.value.text(text(peak), language: loc.language)
+                } else {
+                    PilaType.quiet.text(PilaType.uppercase(loc("pilaAllZeroPeriod"), language: loc.language),
+                                        language: loc.language)
+                        .foregroundStyle(theme.pila.inkQuiet)
+                }
+            }
+            .frame(height: 17)
+            VStack(spacing: 0) {
+                PilaBarcode(layout: layout, selectedDayKey: selected?.dayKey, onInspect: { slot in
+                    if interactive { channel.update(slot?.dayKey) }
+                }, onSelect: { slot in
+                    if interactive { onSelect(slot.dayOfMonth) }
+                }, readout: text)
+                HStack(spacing: 0) {
+                    ForEach(layout.slots, id: \.dayKey) { slot in
+                        if slot.index == 0 || slot.index == layout.slots.count - 1 || slot.isPeak ||
+                            slot.isToday || active?.dayKey == slot.dayKey {
+                            month(slot, active: active?.dayKey == slot.dayKey)
                         } else {
-                            monthHoverChannel.clear()
+                            Color.clear.frame(width: layout.slotPitch, height: 24)
                         }
                     }
-                    .onTapGesture(coordinateSpace: .local) { point in
-                        guard let column = month(at: point, size: size) else { return }
-                        router.onSelectMonth(column.dayOfMonth)
-                    }
-            }
-            .frame(height: 86)
-            HStack(spacing: 0) {
-                ForEach(layout.columns, id: \.dayKey) { column in
-                    let name = shortMonthNames[column.dayOfMonth - 1]
-                    let enabled = canSelect(column)
-                    monoText(name, 9, weight: column.isPeak ? .semibold : .regular,
-                             color: column.isPeak ? theme.pila.inkPrimary : theme.pila.readableMetaInk)
-                        .frame(maxWidth: .infinity, minHeight: 21)
-                        .modifier(TelemetryStaticSafeActionModifier(
-                            isStaticRender: staticRender, cursorToken: "pila-month-\(column.dayKey)", enabled: enabled,
-                            helpText: name, a11yLabel: name, isSelected: selection?.dayKey == column.dayKey,
-                            onHoverChanged: { inside in
-                                guard enabled else { return }
-                                if inside { monthHoverChannel.update(column.dayKey) }
-                                else if monthHoverChannel.target == column.dayKey { monthHoverChannel.clear() }
-                            }, onActivate: { if enabled { router.onSelectMonth(column.dayOfMonth) } }
-                        ))
                 }
             }
         }
-        .environment(\.layoutDirection, .leftToRight)
+        .foregroundStyle(theme.pila.ink)
     }
 
-    private func canSelect(_ column: PilaDailyColumn) -> Bool {
-        // A confirmed zero has a calendar to inspect, just like a positive total.
-        interactive && (column.state == .value || column.state == .zero) && column.dayKey <= snapshot.todayKey
+    private func text(_ slot: PilaBarcodeLayout.Slot) -> String {
+        labels[slot.index] + " · " + timeDuration(Int((slot.value * 3600).rounded()))
     }
 
-    private func month(at point: CGPoint, size: CGSize) -> PilaDailyColumn? {
-        let layout = yearGrid.monthlyColumns
-        guard size.width > 0, (0...size.height).contains(point.y),
-              let column = layout.hitTest(x: point.x / size.width * layout.availableWidth),
-              canSelect(column) else { return nil }
-        return column
-    }
-}
-
-private struct YearMonthBars: View, Equatable {
-    let layout: PilaDailyColumnLayout
-    @Environment(\.agyTheme) private var theme
-
-    private enum Key: Hashable {
-        case months(UInt64, AGYTheme.CacheKey)
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.layout.geometryDigest == rhs.layout.geometryDigest
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            CachedCGTelemetryArtwork(key: Key.months(layout.geometryDigest, theme.cacheKey),
-                                     width: proxy.size.width, height: proxy.size.height) { context, size in
-                let colors = theme.pila
-                let normal = colors.apertureShutterNormal.opacity(colors.isDark ? 1 : 0.8)
-                for column in layout.columns where column.state == .value || column.state == .zero {
-                    let ink = column.state == .zero ? colors.mistGrayDense :
-                        (column.isPeak ? colors.ceramicCobalt : normal)
-                    context.setFillColor(resolveCGColor(ink, isDark: theme.isDark))
-                    context.addPath(Self.path(column, layout: layout, size: size))
-                    context.fillPath()
+    @ViewBuilder private func month(_ slot: PilaBarcodeLayout.Slot, active: Bool) -> some View {
+        let enabled = slot.state != .future && slot.state != .missing
+        let color = active ? theme.pila.ink : enabled ? theme.pila.inkQuiet : theme.pila.inkMuted
+        let label = (active ? PilaType.emphasis : .quiet).text(labels[slot.index], language: loc.language)
+            .foregroundStyle(color).fixedSize()
+            .frame(width: layout.slotPitch, height: 24)
+            .contentShape(Rectangle())
+        if interactive && enabled {
+            Button { onSelect(slot.dayOfMonth) } label: { label }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { channel.update(slot.dayKey) }
+                    else if channel.target == slot.dayKey { channel.clear() }
                 }
-            }
+                .accessibilityLabel(Text(verbatim: text(slot)))
+        } else {
+            label.disabled(!enabled)
         }
-    }
-
-    static func path(_ column: PilaDailyColumn, layout: PilaDailyColumnLayout, size: CGSize) -> CGPath {
-        let x = (column.hitMinX + column.hitMaxX) / 2 / layout.availableWidth * size.width
-        let baseline = size.height - 3
-        guard column.heightFraction > 0 else {
-            return CGPath(ellipseIn: CGRect(x: x - 1.5, y: baseline - 3, width: 3, height: 3), transform: nil)
-        }
-        let height = max(0, baseline - 3) * column.heightFraction
-        let rect = CGRect(x: x - 3.75, y: baseline - height, width: 7.5, height: height)
-        let radius = min(rect.width, rect.height) / 2
-        return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-    }
-}
-
-private struct YearBarFocus: View {
-    let layout: PilaDailyColumnLayout
-    let selection: PilaDailyColumn?
-    @ObservedObject var channel: PilaChartHoverChannel<String>
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let column = channel.target.flatMap { layout.column(dayKey: $0) } ?? selection
-        Canvas { context, size in
-            if let column, column.state == .value || column.state == .zero {
-                let path = YearMonthBars.path(column, layout: layout, size: size)
-                context.fill(Path(path), with: .color(theme.pila.apertureFocusBlade))
-            }
-        }
-    }
-}
-
-private struct YearMonthHighlightLayer: View {
-    let grid: PilaTimeYearGridLayout
-    let index: [Int: [PilaGridCoord]]
-    let selection: PilaDailyColumn?
-    @ObservedObject var channel: PilaChartHoverChannel<String>
-    @Environment(\.agyTheme) private var theme
-
-    var body: some View {
-        let month = channel.target.flatMap { grid.monthlyColumns.column(dayKey: $0) } ?? selection
-        if let month, let points = index[month.dayOfMonth] {
-            Canvas { context, size in
-                let geometry = TimeField.year(grid).geometry(in: size)
-                var pads = Path()
-                for point in points {
-                    let rect = CGRect(x: CGFloat(point.col) * geometry.dx, y: CGFloat(point.row) * geometry.dy,
-                                      width: geometry.dx, height: geometry.dy)
-                    pads.addRoundedRect(in: rect, cornerSize: CGSize(width: 1.5, height: 1.5))
-                }
-                context.fill(pads, with: .color(theme.pila.yearMonthHighlight))
-            }
-        }
-    }
-}
-
-private struct YearReadout: View {
-    let grid: PilaTimeYearGridLayout
-    let peak: PilaYearHalftoneCell?
-    @ObservedObject var channel: PilaChartHoverChannel<PilaGridCoord>
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        let cell = channel.target.flatMap { grid.cell(col: $0.col, row: $0.row) } ?? peak
-        let label = cell?.dayKey.map { TimeDateFormatters.displayDate($0, languageCode: loc.language.rawValue) }
-        return TimeReadout(label: label ?? loc("pilaAllZeroPeriod"),
-                           duration: TimeLogic.formatDurationShort(cell?.seconds ?? 0), peak: peak != nil && cell?.dayKey == peak?.dayKey)
-    }
-}
-
-private struct MonthReadout: View {
-    let columns: PilaDailyColumnLayout
-    let selection: PilaDailyColumn?
-    @ObservedObject var channel: PilaChartHoverChannel<String>
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        let column = channel.target.flatMap { columns.column(dayKey: $0) } ?? selection ?? columns.peakColumn
-        TimeReadout(label: column.map { shortMonthNames[$0.dayOfMonth - 1] } ?? loc("pilaAllZeroPeriod"),
-                    duration: TimeLogic.formatDurationShort(Int(((column?.value ?? 0) * 3600).rounded())),
-                    peak: column?.isPeak == true, tone: .warm)
     }
 }

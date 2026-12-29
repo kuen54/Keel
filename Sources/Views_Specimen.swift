@@ -378,7 +378,7 @@ extension SpecimenAspect {
 extension AGYTheme {
     var specimenLogoInk: Color {
         switch visualMode {
-        case .pila: return inkPrimary
+        case .pila: return pila.ink
         case .classic, .instrument: return accent
         }
     }
@@ -486,7 +486,7 @@ struct ArchivalSpecimenCardView: View {
             .background {
                 switch snapshot.visualMode {
                 case .pila:
-                    RoundedRectangle(cornerRadius: 18, style: .continuous).fill(theme.pila.cardWarm)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.pila.paperWarm)
                 case .classic, .instrument:
                     theme.surfaceRaised.opacity(theme.isDark ? 0.14 : 0.35)
                 }
@@ -737,7 +737,7 @@ struct ArchivalSpecimenCardView: View {
         let stripH: CGFloat = 34, gapH: CGFloat = 8, topoH = max(44, size.height - stripH - gapH)
         let topoRect = CGRect(x: 0, y: 0, width: size.width, height: topoH)
         let monthRect = CGRect(x: 0, y: topoH + gapH, width: size.width, height: stripH)
-        ctx.fillRect(topoRect, color: theme.surface.opacity(theme.isDark ? 0.40 : 0.45))
+        ctx.fillRect(topoRect, color: snapshot.visualMode == .pila ? theme.pila.paperCool : theme.surface.opacity(theme.isDark ? 0.40 : 0.45))
 
         var meridians = Path()
         for col in TimeLogic.monthLabelColumns(year: snapshot.yearLabel).map(\.col) where col > 0 {
@@ -749,7 +749,7 @@ struct ArchivalSpecimenCardView: View {
         guard let field = snapshot.yearContourField, let monthly = snapshot.yearMonthlyHours else {
             // Honest missing-year state: NEVER fabricate topography from single-month data.
             let labelInk: Color = switch snapshot.visualMode {
-            case .pila: theme.pila.readableMetaInk
+            case .pila: theme.pila.inkQuiet
             case .classic, .instrument: theme.inkMuted.opacity(0.6)
             }
             drawContourFrame(in: &ctx, rect: topoRect)

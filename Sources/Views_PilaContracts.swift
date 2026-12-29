@@ -3,105 +3,6 @@ import SwiftUI
 // The shared shells own state machines, source attribution, routing and clocks.
 // These values are the complete inputs at the page boundary.
 
-struct PilaUsageActions {
-    let onToggleDay: ((Int, DailyUsage?) -> Void)?
-    let onToggleWorkspace: ((WorkspaceUsage) -> Void)?
-    let onCollapseDrillDown: (() -> Void)?
-    let onOpenReplay: ((String) -> Void)?
-}
-
-struct PilaUsageInput {
-    let usage: PeriodUsage
-    let bundle: CurrentMonthBundle?
-    let daily: [DailyUsage]?
-    let selectedScope: Binding<UsagePeriodScope>?
-    let year, month: Int
-    let todayKey: String
-    let effectiveUsageSources: Set<AgentSource>
-    let usageFilter: UsageSourceFilter
-    let deviceScopeRevision: UInt64
-    let sourceBreakdown: UsageSourceBreakdown?
-    let splitSummary: UsageSourceSplitSummary?
-    let dailyModelSources: [String: [String: Set<AgentSource>]]
-    let gitOutcomes: [String: WorkspaceGitOutcome]
-    let drillDownPhase: CostDrillDownPhase
-    let focusedModelId: Binding<String?>
-    let focusObservable: ModelFocusObservable?
-    let showSourceBadge: Bool
-    let actions: PilaUsageActions
-}
-
-// Cost and Tokens share the same period, source and focus contract.
-typealias PilaCostInput = PilaUsageInput
-typealias PilaTokensInput = PilaUsageInput
-
-struct PilaDrillDownInput {
-    let phase: CostDrillDownPhase
-    let metric: DisplayTab
-    let showSourceBadge: Bool
-    let actions: PilaUsageActions
-}
-
-struct PilaTimeActions {
-    let onSelectRange: (TimeRange) -> Void
-    let onDecrementRange: () -> Void
-    let onIncrementRange: () -> Void
-    let onRetry: () -> Void
-    let onSelectDay: (PilaTimeSelection) -> Void
-}
-
-struct PilaTimeInput {
-    let timeRange: TimeRange
-    let viewingYear, viewingMonth: Int
-    let todayKey: String
-    let timeData, yearData: TimeData?
-    let selection: PilaTimeSelection?
-    let weekChartData: WeekTimeChartData?
-    let canDecrementRange, canIncrementRange: Bool
-    let isLoading, loadFailed: Bool
-    let effectiveUsageSources: Set<AgentSource>
-    let actions: PilaTimeActions
-}
-
-struct PilaLiveDeckActions {
-    let onSelectFilter: (SessionStatusFilter) -> Void
-    let onSelectDeckMode: (SessionDeckMode) -> Void
-    let onSelectRow: (LiveRowKey) -> Void
-    let onActivateRoot: (SessionKey) -> Void
-    let onActivateDelegation: (DelegationActionFingerprint) -> Void
-    let onRevealDelegation: (DelegationKey, SessionKey?) -> Void
-    let onToggleDetail: (DelegationKey) -> Void
-    let onToggleOrphanDetail: (SessionKey) -> Void
-    let onExpandMore: (SessionKey) -> Void
-    let onCollapseMore: (SessionKey) -> Void
-    let onCopyCompact: (SessionKey) -> Void
-    // Preserve the rendered target for verification by the shell, including orphan replay.
-    let onOpenReplay: (LiveRowKey, DelegationActionFingerprint?) -> Void
-    let onOpenDelegationAction: (DelegationActionFingerprint, DelegationRowAction) -> Void
-    let onHoverRow: (LiveRowKey?) -> Void
-}
-
-struct PilaLiveDeckInput {
-    let pathInput: PilaLivePathInput
-    let snapshot: LiveSessionSnapshot
-    let filter: SessionStatusFilter
-    let deckMode: SessionDeckMode
-    let expandedDetailKey: DelegationKey?
-    let expandedOrphanKey: SessionKey?
-    let showSourceBadges, codexHandlerAvailable: Bool
-    let hoverBox: SessionHoverBox?
-    let copyFeedbackBox: LiveCopyFeedbackBox?
-    let actions: PilaLiveDeckActions
-}
-
-struct PilaPlanSourceActions {
-    let onRetry: () -> Void
-    let onToggleOverflow: () -> Void
-    let onToggleAuthDisclosure: () -> Void
-}
-
-// MARK: - Value snapshots and shell-owned routes
-
 /// Revisions identify the data and action epoch rendered on screen. Hover and
 /// countdown ticks are deliberately local to the components that display them.
 struct PilaRenderContext: Equatable {
@@ -113,140 +14,193 @@ struct PilaRenderContext: Equatable {
     let language: AppLanguage
 }
 
-struct PilaUsageRenderSnapshot: Equatable {
-    let context: PilaRenderContext
-    let metric: DisplayTab
-    let usage: PeriodUsage
-    let bundle: CurrentMonthBundle?
-    let daily: [DailyUsage]?
-    let selectedScope: UsagePeriodScope?
-    let year, month: Int
-    let todayKey: String
-    let sourceBreakdown: UsageSourceBreakdown?
-    let splitSummary: UsageSourceSplitSummary?
-    let dailyModelSources: [String: [String: Set<AgentSource>]]
-    let gitOutcomes: [String: WorkspaceGitOutcome]
-    let drillDownPhase: CostDrillDownPhase
-    let focusedModel: ModelFocusTarget?
-    let showSourceBadge: Bool
-    let canToggleDay, canToggleWorkspace, canCollapseDrillDown, canOpenReplay: Bool
-}
+// MARK: - Shared panel contracts
 
-struct PilaTimeRenderSnapshot: Equatable {
-    let context: PilaRenderContext
-    let timeRange: TimeRange
-    let viewingYear, viewingMonth: Int
-    let todayKey: String
-    let timeData: TimeData?
-    let weekChartData: WeekTimeChartData?
-    let weekGrid: PilaTimeWeekGridLayout?
-    let monthGrid: PilaTimeMonthGridLayout?
-    let yearSecondsByDay: [String: Int]?
-    let yearGrid: PilaTimeYearGridLayout?
-    let selection: PilaTimeSelection?
-    let canDecrementRange, canIncrementRange: Bool
-    let isLoading, loadFailed: Bool
-}
+/// The reducer owns ordering. Invoke callbacks only after popping so that a
+/// dismissal may synchronously present another entry, even with the same ID.
+final class PilaEscapeStackBox: ObservableObject {
+    @Published private(set) var stack = PilaEscapeStack()
+    private var actions: [String: () -> Void] = [:]
 
-struct PilaLiveRenderSnapshot: Equatable {
-    let context: PilaRenderContext
-    let projection: LiveProjection
-    let topology: PilaTopologyStripLayout
-    let titlesByKey, instructionsByKey: [SessionKey: String]
-    let contextSnapshotsByKey: [SessionKey: SessionContextSnapshot]
-    let sourceAuthEpoch: UInt64
-    let selectedRowKey: LiveRowKey?
-    let expandedParentKeys: Set<SessionKey>
-    let filter: SessionStatusFilter
-    let deckMode: SessionDeckMode
-    let expandedDetailKey: DelegationKey?
-    let expandedOrphanKey: SessionKey?
-    let showSourceBadges, codexAvailable: Bool
+    func push(id: String, ownerTrack: String = "", dismiss: @escaping () -> Void) {
+        actions[id] = dismiss
+        stack.push(id: id, ownerTrack: ownerTrack)
+    }
 
-    func fingerprint(for item: DelegationItem, copyAction: LiveCopyAction? = nil) -> DelegationActionFingerprint {
-        let command = copyAction.flatMap { SessionLogic.resolvedCopyCommand(for: item, action: $0) }
-        return .init(item: item, expectedCommand: command, sourceAuthEpoch: sourceAuthEpoch)
+    func setUsage(_ layer: PilaUsageEscape, active: Bool, dismiss: @escaping () -> Void) {
+        if active { push(id: layer.rawValue, ownerTrack: "track-a", dismiss: dismiss) }
+        else { remove(id: layer.rawValue) }
+    }
+
+    func remove(id: String) {
+        guard actions.removeValue(forKey: id) != nil else { return }
+        stack.remove(id: id)
+    }
+
+    @discardableResult
+    func dismissTop() -> Bool {
+        guard let id = stack.top?.id, stack.dismissTop() else { return false }
+        let action = actions.removeValue(forKey: id)
+        action?()
+        return true
     }
 }
 
-struct PilaPlanSourceRenderSnapshot: Equatable {
-    let context: PilaRenderContext
-    let source: AgentSource
-    let phase: QuotaPhase<OAuthUsage>
-    let summary: PlanSourceSummary
-    let isOverflowExpanded, isSingleSource: Bool
-    let isAlternateCoolCard, isAuthDisclosureExpanded, compact: Bool
-    let topologyDriver: ActiveTopologyDriver
+private enum PilaEscapeEnvironment: EnvironmentKey {
+    static let defaultValue: PilaEscapeStackBox? = nil
 }
 
-// Keep each router alive for the shell's lifetime. Resolve actions on dispatch
-// so an unchanged value snapshot cannot freeze an old binding or callback.
-@MainActor final class PilaUsageRouter {
-    var actions: PilaUsageActions
-    var onSelectScope: (UsagePeriodScope) -> Void
-    var onFocus: (ModelFocusTarget?) -> Void
+private enum PilaPinnedDayEnvironment: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
 
-    init(actions: PilaUsageActions, onSelectScope: @escaping (UsagePeriodScope) -> Void,
-         onFocus: @escaping (ModelFocusTarget?) -> Void) {
-        self.actions = actions
-        self.onSelectScope = onSelectScope
-        self.onFocus = onFocus
+private enum PilaGrantEnvironment: EnvironmentKey {
+    static let defaultValue: Set<String> = []
+}
+
+// ImageRenderer has no pointer. Only the gallery supplies this explicit
+// inspection target. Ordinary static exports never read live hover state.
+enum PilaHoverPreview: Equatable {
+    case day(String)
+    case week(PilaGridCoord)
+    case livePreview
+    case plan(AgentSource)
+}
+
+private enum PilaHoverEnvironment: EnvironmentKey {
+    static let defaultValue: PilaHoverPreview? = nil
+}
+
+extension EnvironmentValues {
+    var pilaHoverPreview: PilaHoverPreview? {
+        get { self[PilaHoverEnvironment.self] }
+        set { self[PilaHoverEnvironment.self] = newValue }
+    }
+
+    var pilaPinnedDay: String? {
+        get { self[PilaPinnedDayEnvironment.self] }
+        set { self[PilaPinnedDayEnvironment.self] = newValue }
+    }
+
+    var pilaEscape: PilaEscapeStackBox? {
+        get { self[PilaEscapeEnvironment.self] }
+        set { self[PilaEscapeEnvironment.self] = newValue }
+    }
+
+    var pilaOrbGrants: Set<String> {
+        get { self[PilaGrantEnvironment.self] }
+        set { self[PilaGrantEnvironment.self] = newValue }
     }
 }
 
-@MainActor final class PilaTimeRouter {
-    var actions: PilaTimeActions
-    var onSelectMonth: (Int) -> Void
-
-    init(actions: PilaTimeActions, onSelectMonth: @escaping (Int) -> Void) {
-        self.actions = actions
-        self.onSelectMonth = onSelectMonth
+// Frames are measured in points, relative to the rendered root's top left.
+// Candidates are deliberately independent of geometry and current TPS.
+struct PilaOrbCandidatesKey: PreferenceKey {
+    static let defaultValue: [PilaOrbCandidate] = []
+    static func reduce(value: inout [PilaOrbCandidate], nextValue: () -> [PilaOrbCandidate]) {
+        value.append(contentsOf: nextValue())
     }
 }
 
-@MainActor final class PilaLiveRouter {
-    var actions: PilaLiveDeckActions
-    init(actions: PilaLiveDeckActions) { self.actions = actions }
+struct PilaAccentRegistry: PreferenceKey {
+    struct Record: Equatable, Codable {
+        let id, faceId, semantic: String
+        let rect: CGRect
+    }
+
+    static let defaultValue: [Record] = []
+    static func reduce(value: inout [Record], nextValue: () -> [Record]) {
+        value.append(contentsOf: nextValue())
+    }
 }
 
-@MainActor final class PilaPlanSourceRouter {
-    var actions: PilaPlanSourceActions
-    init(actions: PilaPlanSourceActions) { self.actions = actions }
+struct PilaOrbRegistry: PreferenceKey {
+    struct Record: Equatable, Codable {
+        let id, faceId, semantic: String
+        let role: PilaOrbRole
+        let outerFrame: CGRect
+        let coreDiameter, cardWidth: Double
+        var frame: CGRect { outerFrame }
+
+        init(id: String, faceId: String, semantic: String, role: PilaOrbRole,
+             outerFrame: CGRect, cardWidth: Double = 396) {
+            self.id = id
+            self.faceId = faceId
+            self.semantic = semantic
+            self.role = role
+            self.outerFrame = outerFrame
+            self.coreDiameter = role.coreDiameter
+            self.cardWidth = cardWidth
+        }
+
+        // v4.0 consumers still read "frame". Always serialize the same rectangle.
+        private enum CodingKeys: CodingKey {
+            case id, faceId, semantic, role, outerFrame, frame, coreDiameter, cardWidth
+        }
+
+        init(from decoder: Decoder) throws {
+            let data = try decoder.container(keyedBy: CodingKeys.self)
+            id = try data.decode(String.self, forKey: .id)
+            faceId = try data.decode(String.self, forKey: .faceId)
+            semantic = try data.decode(String.self, forKey: .semantic)
+            role = try data.decodeIfPresent(PilaOrbRole.self, forKey: .role) ?? .lamp
+            outerFrame = try data.decodeIfPresent(CGRect.self, forKey: .outerFrame) ?? data.decode(CGRect.self, forKey: .frame)
+            coreDiameter = try data.decodeIfPresent(Double.self, forKey: .coreDiameter) ?? role.coreDiameter
+            cardWidth = try data.decodeIfPresent(Double.self, forKey: .cardWidth) ?? 396
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var data = encoder.container(keyedBy: CodingKeys.self)
+            try data.encode(id, forKey: .id)
+            try data.encode(faceId, forKey: .faceId)
+            try data.encode(semantic, forKey: .semantic)
+            try data.encode(role, forKey: .role)
+            try data.encode(outerFrame, forKey: .outerFrame)
+            try data.encode(frame, forKey: .frame)
+            try data.encode(coreDiameter, forKey: .coreDiameter)
+            try data.encode(cardWidth, forKey: .cardWidth)
+        }
+    }
+
+    static let defaultValue: [Record] = []
+    static func reduce(value: inout [Record], nextValue: () -> [Record]) {
+        value.append(contentsOf: nextValue())
+    }
 }
 
-@MainActor final class PilaLiveTPSChannel: ObservableObject {
-    struct ScopeKey: Hashable, Sendable {
-        var sources: Set<AgentSource> = []
-        var filter: SessionStatusFilter = .all
-        var sourceAuthEpoch: UInt64 = 0
-        var isFilteredScope = false
+enum PilaFaceKind: String, Codable { case register, chart, field }
+
+struct PilaFaceRegistry: PreferenceKey {
+    struct Record: Equatable, Codable {
+        let id: String
+        let frame: CGRect
+        let kind: PilaFaceKind
+        let tone: PilaCardTone
+        let paperRGB: Int
+        var firstLineTopY: Double? = nil
     }
 
-    @Published private(set) var snapshot: LiveTPSSnapshot
-    private(set) var isFilteredScope: Bool
-    private var history = PilaSparklineHistory<ScopeKey>()
+    static let defaultValue: [Record] = []
+    static func reduce(value: inout [Record], nextValue: () -> [Record]) {
+        value.append(contentsOf: nextValue())
+    }
+}
 
-    init(snapshot: LiveTPSSnapshot = .idle, isFilteredScope: Bool = false) {
-        let snapshot = snapshot.pilaPresentation
-        self.snapshot = snapshot
-        self.isFilteredScope = isFilteredScope
-        _ = history.update(snapshot.sparkline, isWorking: snapshot.isWorking,
-                           scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
+/// Local to one static duplex face. A marked nested line box takes precedence
+/// over the default top-aligned first row of the content stack.
+struct PilaFirstLineKey: PreferenceKey {
+    struct Measurement: Equatable {
+        let y: Double
+        let explicit: Bool
     }
 
-    func update(_ next: LiveTPSSnapshot, isFilteredScope: Bool) {
-        update(next, scopeKey: ScopeKey(isFilteredScope: isFilteredScope))
-    }
-
-    func update(_ next: LiveTPSSnapshot, scopeKey: ScopeKey) {
-        let next = next.pilaPresentation
-        let curve = history.update(next.sparkline, isWorking: next.isWorking, scopeKey: scopeKey)
-        let display = next == .idle && !curve.isEmpty
-            ? LiveTPSSnapshot(currentTPS: 0, peakTPS: 0, perSessionTPS: [:], sparkline: curve, isWorking: false)
-            : next
-        guard snapshot != display || isFilteredScope != scopeKey.isFilteredScope else { return }
-        // A scope-only change still needs to refresh the strip. Publish once.
-        isFilteredScope = scopeKey.isFilteredScope
-        snapshot = display
+    static var defaultValue: Measurement? { nil }
+    static func reduce(value: inout Measurement?, nextValue: () -> Measurement?) {
+        guard let next = nextValue() else { return }
+        if let current = value {
+            if current.explicit && !next.explicit { return }
+            if next.explicit == current.explicit && next.y >= current.y { return }
+        }
+        value = next
     }
 }

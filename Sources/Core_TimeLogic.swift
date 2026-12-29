@@ -29,6 +29,20 @@ public enum TimeLogic {
         return (0..<7).map { AppDate.formatDayKey(civilDays: start &+ $0) }
     }
 
+    /// Step by civil weeks (including 167/169-hour weeks). January 1970's
+    /// initial partial week can be the origin, but never a pre-1970 destination.
+    static func steppedWeekMonday(from monday: Date, offset: Int, upperBoundKey: String) -> Date? {
+        guard offset != 0, (-62_135_596_800..<253_402_300_800).contains(monday.timeIntervalSince1970),
+              let upper = AppDate.parseDayKeyComponents(upperBoundKey) else { return nil }
+        let start = AppDate.localCivilDay(monday)
+        let last = AppDate.daysFromCivil(year: upper.year, month: upper.month, day: upper.day)
+        guard AppDate.daysFromMonday(civilDays: start) == 0,
+              offset >= -start / 7, offset <= (last - start) / 7 else { return nil }
+        let target = start + offset * 7
+        guard (0...last).contains(target) else { return nil }
+        return AppDate.localMidnightDate(civilDays: target)
+    }
+
     public static func weeksOfMonth(year: Int, month: Int) -> [Date] {
         guard (1...12).contains(month), year >= 1 else { return [] }
         let first = AppDate.daysFromCivil(year: year, month: month, day: 1), end = first &+ AppDate.gregorianDaysInMonth(year: year, month: month)

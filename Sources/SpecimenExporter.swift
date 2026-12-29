@@ -402,7 +402,7 @@ private struct SpecimenExporterHostView: View {
     private var theme: AGYTheme {
         AGYTheme(preset: model.pinnedSnapshot?.themePreset ?? model.activePresentation?.themePreset ?? store.themePreset,
                  visualMode: model.pinnedSnapshot?.visualMode ?? model.activePresentation?.visualMode ?? store.visualMode,
-                 colorScheme: isDark ? .dark : .light)
+                 colorScheme: isDark ? .dark : .light, isIncreasedContrast: store.pilaIncreasedContrast)
     }
 
     /// Independent Specimen readiness token — NEVER reads foreground `viewingTimeYear` or `yearLoadPhase`.
@@ -528,32 +528,58 @@ private struct SpecimenExporterHostView: View {
         )
     }
 
-    private func mono(_ text: String, size: CGFloat, weight: Font.Weight, tracking: CGFloat, color: Color) -> some View {
-        Text(text.uppercased()).font(.system(size: size, weight: weight, design: .monospaced)).tracking(tracking).foregroundColor(color).lineLimit(1)
-    }
-
-    private func segmented(token: String, items: [(String, Bool, () -> Void)], hPad: CGFloat, size: CGFloat, tracking: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                mono(item.0, size: size, weight: item.1 ? .bold : .medium, tracking: tracking, color: item.1 ? theme.invertedInk : theme.inkSecondary)
-                    .padding(.horizontal, hPad).padding(.vertical, 4).background(item.1 ? theme.invertedBg : Color.clear).contentShape(Rectangle())
-                    .accessibilityElement(children: .ignore).accessibilityLabel(item.0)
-                    .accessibilityAddTraits(item.1 ? [.isButton, .isSelected] : .isButton)
-                    .onTapGesture { if !item.1 { item.2() } }
-            }
+    @ViewBuilder private func mono(_ text: String, size: CGFloat, weight: Font.Weight, tracking: CGFloat, color: Color) -> some View {
+        if theme.visualMode == .pila {
+            PilaType.micro.text(PilaType.uppercase(text, language: loc.language), language: loc.language)
+                .foregroundStyle(color).lineLimit(1)
+        } else {
+            Text(text.uppercased()).font(.system(size: size, weight: weight, design: .monospaced)).tracking(tracking).foregroundColor(color).lineLimit(1)
         }
-        .modifier(SpecimenControlFrame(theme: theme, stroke: theme.hairlineStrong, width: 0.75))
-        .onHover { PointingCursorCoordinator.shared.setPointing($0, token: token) }
     }
 
-    private func actionBtn(_ title: String, primary: Bool, enabled: Bool, token: String, action: @escaping () -> Void) -> some View {
-        mono(title, size: 9.2, weight: .bold, tracking: 0.7, color: primary ? theme.invertedInk : theme.inkPrimary)
-            .padding(.horizontal, 14).padding(.vertical, 7).background(primary ? theme.accent : theme.surfaceRaised)
-            .modifier(SpecimenControlFrame(theme: theme, stroke: primary ? theme.accent : theme.hairlineStrong, width: 0.85))
-            .opacity(enabled ? 1.0 : 0.55).contentShape(Rectangle())
-            .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityAddTraits(.isButton)
-            .onHover { PointingCursorCoordinator.shared.setPointing($0 && enabled, token: token) }
-            .onTapGesture { if enabled { action() } }
+    @ViewBuilder private func segmented(token: String, items: [(String, Bool, () -> Void)], hPad: CGFloat, size: CGFloat, tracking: CGFloat) -> some View {
+        if theme.visualMode == .pila {
+            HStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    Button(action: item.2) {
+                        HStack(spacing: 6) {
+                            if item.1 { Circle().fill(theme.pila.ink).frame(width: 4, height: 4) }
+                            (item.1 ? PilaType.emphasis : .quiet).text(PilaType.uppercase(item.0, language: loc.language), language: loc.language)
+                                .foregroundStyle(item.1 ? theme.pila.ink : theme.pila.inkQuiet)
+                        }.frame(height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(item.1 ? .isSelected : [])
+                }
+            }
+        } else {
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    mono(item.0, size: size, weight: item.1 ? .bold : .medium, tracking: tracking, color: item.1 ? theme.invertedInk : theme.inkSecondary)
+                        .padding(.horizontal, hPad).padding(.vertical, 4).background(item.1 ? theme.invertedBg : Color.clear).contentShape(Rectangle())
+                        .accessibilityElement(children: .ignore).accessibilityLabel(item.0)
+                        .accessibilityAddTraits(item.1 ? [.isButton, .isSelected] : .isButton)
+                        .onTapGesture { if !item.1 { item.2() } }
+                }
+            }
+            .modifier(SpecimenControlFrame(theme: theme, stroke: theme.hairlineStrong, width: 0.75))
+            .onHover { PointingCursorCoordinator.shared.setPointing($0, token: token) }
+        }
+    }
+
+    @ViewBuilder private func actionBtn(_ title: String, primary: Bool, enabled: Bool, token: String, action: @escaping () -> Void) -> some View {
+        if theme.visualMode == .pila {
+            PilaLink(title: title, action: action).disabled(!enabled)
+                .environment(\.agyTheme, theme).environment(\.localizer, loc)
+        } else {
+            mono(title, size: 9.2, weight: .bold, tracking: 0.7, color: primary ? theme.invertedInk : theme.inkPrimary)
+                .padding(.horizontal, 14).padding(.vertical, 7).background(primary ? theme.accent : theme.surfaceRaised)
+                .modifier(SpecimenControlFrame(theme: theme, stroke: primary ? theme.accent : theme.hairlineStrong, width: 0.85))
+                .opacity(enabled ? 1.0 : 0.55).contentShape(Rectangle())
+                .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityAddTraits(.isButton)
+                .onHover { PointingCursorCoordinator.shared.setPointing($0 && enabled, token: token) }
+                .onTapGesture { if enabled { action() } }
+        }
     }
 
     private func shortcut(_ title: String, _ key: KeyEquivalent, _ mods: EventModifiers, action: @escaping () -> Void) -> some View {
@@ -568,7 +594,7 @@ private struct SpecimenControlFrame: ViewModifier {
 
     func body(content: Content) -> some View {
         switch theme.visualMode {
-        case .pila: content.clipShape(Capsule())
+        case .pila: content
         case .classic, .instrument: content.overlay(Rectangle().stroke(stroke, lineWidth: width))
         }
     }

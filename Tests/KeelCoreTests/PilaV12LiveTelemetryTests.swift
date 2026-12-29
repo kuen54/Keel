@@ -530,6 +530,40 @@ struct PilaV12LiveTelemetryTests {
             #expect(result?.route == .root(root))
             #expect(result?.status == (parent.hasError ? "ERR" : parent.isStalled ? "STALLED" : "CONFIRM"))
         }
+        let both = resolve([session(.waiting)], state: .failed)
+        let p = LiveProjection.buildPilaV41(resolution: both, labels: [:], doneUnseenKeys: [], filter: .all)
+        #expect(p.pilaAttentionKeys == [.root(root), .delegation(job)])
+        #expect(p.orderedRowKeys == p.pilaAttentionKeys)
+        #expect(preview(both, filter: .done)?.route == .root(root))
+    }
+
+    @Test func pinnedRootAndOrphanKeepVerifiedJumpAfterPollPublishes() throws {
+        var rendered = LiveSourceVisibility(active: [.antigravity])
+        rendered.select(all, at: base)
+        var published = rendered
+        published.didPublish(through: rendered.generation)
+        #expect(rendered != published)
+        let orphanRows = [session(.waiting, key: worker)]
+        let orphan = resolve(orphanRows, state: .running, turn: "one")
+        for (key, resolution) in [(root, resolve([session(.waiting)])), (worker, orphan)] {
+            let row = LiveRowKey.root(key)
+            let p = LiveProjection.buildPilaV41(resolution: resolution, labels: [:], doneUnseenKeys: [], filter: .done)
+            #expect(p.pilaAttentionKeys == [row] && p.orderedRowKeys == [row])
+            let click = PilaRowActivation(row: row, projection: p, epoch: 1, visibility: rendered)
+            let event = try #require(click.event(in: p, resolution: resolution, enabled: all, epoch: 1,
+                                                  current: published, expanded: nil))
+            var deck = SessionDeckState(filter: .done)
+            #expect(SessionDeckMachine.reduce(&deck, event: event) == [.jumpToSessionKey(key)])
+            #expect(deck.filter == .done && deck.selectedRowKey == row)
+            #expect(click.event(in: p, resolution: resolution, enabled: all, epoch: 2, current: published, expanded: nil) == nil)
+            if key == worker {
+                #expect(click.fingerprint?.key == job)
+                for stale in [resolve(orphanRows, state: .running, round: 3), resolve(orphanRows, state: .running, turn: "two")] {
+                    let next = LiveProjection.buildPilaV41(resolution: stale, labels: [:], doneUnseenKeys: [], filter: .done)
+                    #expect(click.event(in: next, resolution: stale, enabled: all, epoch: 1, current: published, expanded: nil) == nil)
+                }
+            }
+        }
     }
 
     @Test func urgentChildAndFilteredRelayTargetActualVisibleRow() throws {
@@ -568,8 +602,54 @@ struct PilaV12LiveTelemetryTests {
         }
         let next = resolve([session(.busy), session(.waiting, key: worker)], state: .running, round: 3)
         #expect(preview(next)?.route != preview(tracked)?.route)
-        #expect(preview(tracked, filter: .running)?.route == .root(root))
+        #expect(preview(tracked, filter: .running)?.route.key == .delegation(job))
         #expect(preview(tracked, sources: [.claudeCode]) == nil)
+    }
+
+    @Test func doneFilterKeepsOneVerifiedWaitingChild() throws {
+        let rows = [session(.busy), session(.waiting, key: worker)]
+        let resolution = resolve(rows, state: .running, turn: "one")
+        let key = LiveRowKey.delegation(job)
+        for active in [all, [.antigravity], [.codex]] {
+            let scope = LiveSourceVisibility(active: active)
+            let p = LiveProjection.buildPilaV41(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                                                 filter: .done, activeSources: active)
+            #expect(p == LiveProjection.build(resolution: resolution, labels: [:], doneUnseenKeys: [],
+                                              filter: .done, activeSources: active, visualMode: .pila))
+            #expect(p.orderedRowKeys == [key] && p.pilaAttentionKeys == [key])
+            #expect(p.workspaceSections.isEmpty && p.visibleRootKeys.isEmpty)
+            #expect(p.visibleDelegationKeys == [job] && p.delegationByKey[job] == resolution.itemByKey[job])
+            #expect(p.parentKeyByRowKey[key] == root && p.passthroughByKey[job]?.parentSessionKey == root)
+            #expect(p.passthroughByKey[job]?.item.childSource.badgeCode == "CDX")
+            #expect(p.layoutSignature.pilaListHeightPt == 120)
+            let target = try #require(preview(resolution, sources: active, filter: .done))
+            guard case .reveal(let fp, let owner) = target.route else {
+                Issue.record("Expected urgent reveal")
+                return
+            }
+            #expect(owner == nil && fp.parentSessionKey == root)
+            let reveal = PilaPreviewReveal(fingerprint: fp, parent: owner, visibility: scope, filter: .done)
+            let click = PilaRowActivation(row: key, projection: p, epoch: 1, visibility: scope)
+            let event = try #require(click.event(in: p, resolution: resolution, enabled: all, epoch: 1,
+                                                  current: scope, expanded: nil))
+            #expect(event == reveal.event(in: p, resolution: resolution, enabled: all, epoch: 1, current: scope))
+            var deck = SessionDeckState(filter: .done)
+            #expect(SessionDeckMachine.reduce(&deck, event: event) == [.revealRow(key)])
+            #expect(deck.selectedRowKey == key && deck.expandedDetailKey == job && deck.filter == .done)
+            let close = try #require(click.event(in: p, resolution: resolution, enabled: all, epoch: 1,
+                                                  current: scope, expanded: job))
+            SessionDeckMachine.reduce(&deck, event: close)
+            #expect(deck.expandedDetailKey == nil && deck.filter == .done)
+            #expect(click.event(in: p, resolution: resolution, enabled: all, epoch: 2, current: scope, expanded: nil) == nil)
+            #expect(reveal.event(in: p, resolution: resolution, enabled: all, epoch: 2, current: scope) == nil)
+            for stale in [resolve(rows, state: .running, round: 3), resolve(rows, state: .running, turn: "two")] {
+                let latest = LiveProjection.buildPilaV41(resolution: stale, labels: [:], doneUnseenKeys: [],
+                                                         filter: .done, activeSources: active)
+                #expect(click.event(in: latest, resolution: stale, enabled: all, epoch: 1, current: scope, expanded: nil) == nil)
+                #expect(reveal.event(in: latest, resolution: stale, enabled: all, epoch: 1, current: scope) == nil)
+            }
+        }
+        #expect(preview(resolution, sources: [.claudeCode], filter: .done) == nil)
     }
 
     @Test func stalePreviewCannotExpandOrClearTheLiveFilter() throws {

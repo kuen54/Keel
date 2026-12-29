@@ -218,24 +218,9 @@ struct UsageOverviewSection: View {
                     hasUsageContent: true
                 ) {
                 case .emptyLocalSource(let src):
-                    TelemetryStateBox(
-                        icon: "tray",
-                        tint: theme.inkSecondary,
-                        text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130,
-                        pilaTitle: loc("noData")
-                    )
+                    externalState(src, warning: false)
                 case .incompleteSourceWarning(let src):
-                    TelemetryStateBox(
-                        icon: "exclamationmark.triangle",
-                        tint: theme.signalAmber,
-                        text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
-                        height: 130,
-                        invertedRetry: true,
-                        pilaTitle: loc("sourcePartialTag")
-                    ) {
-                        store.refresh(force: true)
-                    }
+                    externalState(src, warning: true)
                 case .renderUsageContent:
                     usageContent(usage: usage, attribution: attribution, bundle: bundle, daily: daily, scope: scope, selectedScope: selectable ? $store.selectedPeriodScope : nil)
                         .environment(\.agyTheme, theme.forActiveSources(
@@ -243,7 +228,12 @@ struct UsageOverviewSection: View {
                             hasFable: usage.models.contains { $0.id == ExternalModelBucket.claudeFable.rawValue }
                         ))
                 }
-            case .loading: TelemetrySkeleton()
+            case .loading:
+                if store.visualMode == .pila {
+                    PilaSkeletonCard(labels: [loc("pilaUsageMessages"), loc(activeMetric == .cost ? "tokens" : "cost"),
+                                              loc("pilaUsageSources")], faceId: usageFace + ".loading")
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                } else { TelemetrySkeleton() }
             case .empty:
                 let emptyScope: UsagePeriodScope = store.isCurrentMonth ? store.selectedPeriodScope : .month
                 let attribution = store.activeUsageAttribution(for: emptyScope, isCurrentMonth: store.isCurrentMonth)
@@ -254,36 +244,72 @@ struct UsageOverviewSection: View {
                     hasUsageContent: false
                 ) {
                 case .emptyLocalSource(let src):
-                    TelemetryStateBox(
-                        icon: "tray",
-                        tint: theme.inkSecondary,
-                        text: String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint),
-                        height: 130,
-                        pilaTitle: loc("noData")
-                    )
+                    externalState(src, warning: false)
                 case .incompleteSourceWarning(let src):
-                    TelemetryStateBox(
-                        icon: "exclamationmark.triangle",
-                        tint: theme.signalAmber,
-                        text: String(format: loc("sourcePartialHelpFmt"), src.displayName),
-                        height: 130,
-                        invertedRetry: true,
-                        pilaTitle: loc("sourcePartialTag")
-                    ) {
-                        store.refresh(force: true)
-                    }
+                    externalState(src, warning: true)
                 case .renderUsageContent:
-                    TelemetryStateBox(icon: "tray", tint: theme.inkSecondary, text: loc("noMonthData"), height: 130, invertedRetry: true)
+                    if store.visualMode == .pila {
+                        PilaStateCard(state: .empty, title: loc("noData"), description: loc("noMonthData"), faceId: usageFace + ".empty")
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                    } else {
+                        TelemetryStateBox(icon: "tray", tint: theme.inkSecondary, text: loc("noMonthData"), height: 130, invertedRetry: true)
+                    }
                 }
             case .failed:
-                TelemetryStateBox(icon: "exclamationmark.triangle", tint: theme.signalAmber, text: loc("loadFailed"), height: 130, invertedRetry: true) {
-                    store.refresh(force: true)
+                if store.visualMode == .pila {
+                    usageWarning(title: loc(activeMetric == .cost ? "cost" : "tokens"), reason: loc("loadFailed"), suffix: ".failed")
+                } else {
+                    TelemetryStateBox(icon: "exclamationmark.triangle", tint: theme.signalAmber, text: loc("loadFailed"), height: 130, invertedRetry: true) {
+                        store.refresh(force: true)
+                    }
                 }
             }
         }
         .onAppear { modelFocusBox.observable.syncScope(focusScope) }
         .onChange(of: focusScope) { modelFocusBox.observable.syncScope($0) }
         .onDisappear { modelFocusBox.observable.reset() }
+    }
+
+    private var usageFace: String { activeMetric == .cost ? "cost" : "tokens" }
+
+    @ViewBuilder
+    private func externalState(_ src: AgentSource, warning: Bool) -> some View {
+        let reason = warning ? String(format: loc("sourcePartialHelpFmt"), src.displayName)
+            : String(format: loc("externalSourceEmptyFmt"), src.displayName, src.homeDirectoryHint)
+        if store.visualMode == .pila {
+            if warning {
+                usageWarning(title: src.displayName, reason: reason, suffix: ".partial")
+            } else {
+                PilaStateCard(state: .filtered, title: loc("noData"), description: reason, faceId: usageFace + ".emptyLocal")
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+            }
+        } else if warning {
+            TelemetryStateBox(icon: "exclamationmark.triangle", tint: theme.signalAmber, text: reason,
+                              height: 130, invertedRetry: true, pilaTitle: loc("sourcePartialTag")) {
+                store.refresh(force: true)
+            }
+        } else {
+            TelemetryStateBox(icon: "tray", tint: theme.inkSecondary, text: reason, height: 130, pilaTitle: loc("noData"))
+        }
+    }
+
+    // A missing local archive or failed scan is not evidence of a network failure.
+    private func usageWarning(title: String, reason: String, suffix: String) -> some View {
+        let id = usageFace + suffix
+        let candidate = PilaOrbCandidate(id: id, role: .lamp, priority: .p1, semantic: .coral,
+                                         faceId: id, cardId: id, specificity: 2)
+        return PilaStateCard(state: .legacy(.signal), title: title, description: reason, faceId: id) {
+            store.refresh(force: true)
+        }
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 8) {
+                PilaAlertKey(text: loc(suffix == ".partial" ? "sourcePartialTag" : "pilaUsageError"))
+                PilaOrb(candidate: candidate)
+            }
+            .frame(height: 24)
+            .padding(.horizontal, 22).padding(.vertical, 20)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     @ViewBuilder
@@ -307,8 +333,11 @@ struct UsageOverviewSection: View {
         switch store.visualMode {
         case .pila:
             let focus = isStaticRender ? staticFocus ?? focusObs : focusObs
+            // A cached bundle reaches this branch only after the identity check in resolved.
+            let error = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.error : store.effectiveHistoricalMonthPhase.error
             let actions = PilaUsageActions(onToggleDay: onToggleDay, onToggleWorkspace: onToggleWorkspace,
-                                           onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay)
+                                           onCollapseDrillDown: onCollapseDrillDown, onOpenReplay: onOpenReplay,
+                                           onRetry: { [weak store] in store?.refresh(force: true) })
             let router = pilaRoutes.bind(actions: actions, scope: selectedScope, focus: focus)
             let context = PilaRenderContext(
                 revision: store.monthDataRevision, effectiveUsageSources: effectiveSources, usageFilter: usageFilter,
@@ -320,11 +349,12 @@ struct UsageOverviewSection: View {
                 daily: daily ?? bundle?.dailyBreakdown, selectedScope: selectedScope?.wrappedValue,
                 year: store.viewingYear, month: store.viewingMonth,
                 todayKey: store.currentCalendarIdentity().localDayKey, sourceBreakdown: attribution,
-                splitSummary: showSourceBadges ? UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution) : nil,
+                splitSummary: UsageSourceSplitSummary(metric: activeMetric, usage: usage, breakdown: attribution),
                 dailyModelSources: dailyModelSources, gitOutcomes: gitOutcomes,
                 drillDownPhase: drillDownPhase, focusedModel: nil, showSourceBadge: showSourceBadges,
                 canToggleDay: onToggleDay != nil, canToggleWorkspace: onToggleWorkspace != nil,
-                canCollapseDrillDown: onCollapseDrillDown != nil, canOpenReplay: onOpenReplay != nil)
+                canCollapseDrillDown: onCollapseDrillDown != nil, canOpenReplay: onOpenReplay != nil,
+                showingCachedAfterFailure: error != nil)
             switch activeMetric {
             case .cost:
                 PilaCostRenderedView(snapshot: snapshot, router: router, focusObservable: focus).equatable()

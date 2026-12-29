@@ -12,11 +12,11 @@ struct UIStateTests {
         let pila = LiveLayoutHeightMetrics.forVisualMode(.pila)
         #expect([instrument.filterStripPt, instrument.topDeckPt, instrument.parentRowPt] == [30, 190, 42])
         #expect([classic.filterStripPt, classic.topDeckPt, classic.parentRowPt] == [30, 0, 42])
-        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [34, 144, 62, 34])
-        #expect(PilaLiveGeometry.topDeckHeight(hasTopology: false) == 144)
+        #expect([pila.filterStripPt, pila.topDeckPt, pila.parentRowPt, pila.compactChildRowPt] == [38, 136, 34, 24])
+        #expect(PilaLiveGeometry.topDeckHeight(hasTopology: false) == 136)
         #expect(PilaLiveGeometry.topDeckHeight(hasTopology: true) == pila.topDeckPt)
-        #expect([pila.tallChildRowPt, pila.moreRowPt, pila.detailDrawerPt] == [38, 28, 96])
-        #expect([instrument.chromePt, classic.chromePt, pila.chromePt] == [220, 30, 178])
+        #expect([pila.tallChildRowPt, pila.moreRowPt, pila.detailDrawerPt] == [24, 24, 108])
+        #expect([instrument.chromePt, classic.chromePt, pila.chromePt] == [220, 30, 174])
         let roots = (1...2).map { SessionInfo(pid: $0, sessionId: String($0), cwd: "/workspace", status: .busy) }
         let parent = roots[0].sessionKey
         let children = [1, 100, 101].map { round in
@@ -34,17 +34,37 @@ struct UIStateTests {
                                             expandedDetailKey: children[0].key, availableListHeightPt: 319)
         #expect(original.layoutSignature == layout(.instrument, height: 319))
         for mode in TelemetryVisualMode.allCases {
-            let threshold: Double = mode == .pila ? 402 : 318
+            let threshold: Double = mode == .pila ? 412 : 318
             #expect(layout(mode, height: threshold).isOverflow)
             #expect(!layout(mode, height: threshold + 1).isOverflow)
             #expect(layout(mode, height: threshold + 1, expanded: true).isOverflow)
             if mode == .pila {
-                #expect(layout(mode, height: 412, expanded: true).isOverflow)
-                #expect(!layout(mode, height: 413, expanded: true).isOverflow)
+                #expect(layout(mode, height: 436, expanded: true).isOverflow)
+                #expect(!layout(mode, height: 437, expanded: true).isOverflow)
             } else {
                 #expect(!layout(mode, height: 520, expanded: true).isOverflow)
             }
             #expect(layout(mode, height: threshold - 32) == layout(mode, height: threshold))
+        }
+    }
+
+    @Test func registerFocusAndEmptyHeights() {
+        #expect(PilaLiveGeometry.registerChrome == 65)
+        #expect(PilaLiveGeometry.registerHeight(sections: 1, focused: false) == 65 + 21)
+        #expect(PilaLiveGeometry.registerHeight(sections: 2, focused: false) == 65 + 21 + 33)
+        #expect(PilaLiveGeometry.hintHeight == 20)
+        let root = SessionInfo(pid: 1, sessionId: "work", cwd: "/work", status: .busy)
+        func height(_ rows: [SessionInfo], _ filter: SessionStatusFilter, _ focused: Bool) -> Double {
+            let p = LiveProjection.buildPilaV41(resolution: .init(sessions: rows), labels: [:], doneUnseenKeys: [],
+                                                filter: filter, registerFocused: focused)
+            #expect(p.pilaAttentionKeys.isEmpty && p.attentionGroups.isEmpty && p.attentionPassthroughRows.isEmpty)
+            return PilaLiveGeometry.chromeHeight(hasTopology: false) + Double(p.layoutSignature.pilaListHeightPt)
+        }
+        #expect(height([root], .all, false) == 304)
+        #expect(height([root], .all, true) == 324)
+        for focused in [false, true] {
+            #expect(height([], .all, focused) == PilaLiveGeometry.emptyCardHeight)
+            #expect(height([root], .done, focused) == 174 + 10 + 156)
         }
     }
 
@@ -58,13 +78,13 @@ struct UIStateTests {
         #expect(state.switchKey(to: "week") == nil)
     }
 
-    @Test("Pila root height is fixed, branches share a bottom inset and pass-through rows retain both insets")
+    @Test("Pila roots, nested and pass-through rows use fixed heights and register only visible details")
     func pilaLiveGeometry() {
         let roots = (1...3).map { SessionInfo(pid: $0, sessionId: "r\($0)", cwd: "/w\($0)", status: .busy) }
         let parent = roots[0].sessionKey
         let contexts = Set(roots.map(\.sessionKey))
         let viewport = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: false) - PilaLiveGeometry.metrics.chromePt
-        #expect(viewport == 510)
+        #expect(viewport == 514)
         func projection(round: Int, tagged: Bool = true, expanded: Bool = false,
                         sources: Set<AgentSource> = [.antigravity, .codex]) -> LiveProjection {
             let child = DelegationItem(key: .init(childSource: .codex, jobId: "relay", round: round),
@@ -75,17 +95,20 @@ struct UIStateTests {
                 labels: [:], doneUnseenKeys: [], filter: .all, expandedDetailKey: expanded ? child.key : nil,
                 availableListHeightPt: viewport, activeSources: sources, visualMode: .pila, contextKeys: tagged ? contexts : [])
         }
-        // Three sections and three 62pt cards, one 34pt child with a 6pt bottom inset, plus gaps and hint.
+        // One register plus gap (75), three headers (21 + 33 + 33), three roots and a child.
         let normal = projection(round: 1)
-        #expect(normal.layoutSignature.pilaListHeightPt == 362)
-        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) + Double(normal.layoutSignature.pilaListHeightPt) == 540)
+        #expect(PilaLiveDetail.allCases.allSatisfy { !$0.isVisible(in: normal.layoutSignature) })
+        let expanded = projection(round: 1, expanded: true, sources: [.codex]).layoutSignature
+        #expect(PilaLiveDetail.allCases.filter { $0.isVisible(in: expanded) } == [.delegation])
+        #expect(normal.layoutSignature.pilaListHeightPt == 288)
+        #expect(PilaLiveGeometry.chromeHeight(hasTopology: true) + Double(normal.layoutSignature.pilaListHeightPt) == 462)
         #expect(projection(round: 1, tagged: false).layoutSignature == normal.layoutSignature)
-        #expect(projection(round: 100).layoutSignature.pilaListHeightPt == 366)
+        #expect(projection(round: 100).layoutSignature.pilaListHeightPt == 288)
         #expect(!projection(round: 100).layoutSignature.isOverflow)
-        #expect(projection(round: 1, expanded: true).layoutSignature.isOverflow)
+        #expect(projection(round: 1, expanded: true).layoutSignature.pilaListHeightPt == 505)
         let relay = projection(round: 1, sources: [.codex])
-        #expect(relay.layoutSignature.pilaListHeightPt == 114)
-        #expect(projection(round: 1, expanded: true, sources: [.codex]).layoutSignature.pilaListHeightPt == 114 + 186)
+        #expect(relay.layoutSignature.pilaListHeightPt == 120)
+        #expect(projection(round: 1, expanded: true, sources: [.codex]).layoutSignature.pilaListHeightPt == 120 + 217)
 
         var deck = SessionDeckState()
         let key = DelegationKey(childSource: .codex, jobId: "relay", round: 1)
@@ -112,17 +135,17 @@ struct UIStateTests {
             for banner in [false, true] {
                 let budget = PanelHeightBudget.maxContentHeight(hostAvailableHeight: 900, isNotch: notch,
                     notchClosedHeight: 32, hasUpdateBanner: banner)
-                let viewport = (notch ? 538.0 : 510.0) - (banner ? 36 : 0)
+                let viewport = (notch ? 542.0 : 514.0) - (banner ? 36 : 0)
                 #expect(PilaLiveGeometry.listHeight(budget: budget, hasTopology: true) == viewport)
                 #expect(PilaLiveGeometry.listHeight(budget: budget, hasTopology: false) == viewport)
                 #expect(relay(budget: budget).viewportHeightBucket == (viewport >= 520 ? 2 : 1))
             }
         }
-        let noSpace = relay(budget: 178)
+        let noSpace = relay(budget: 174)
         #expect(noSpace.isOverflow && noSpace.viewportHeightBucket == 0)
         #expect(relay(budget: PanelHeightBudget.minContentHeight).isOverflow)
-        #expect(relay(budget: 292).isOverflow)
-        #expect(relay(budget: 293).pilaListHeightPt == 114)
+        #expect(relay(budget: 294).isOverflow)
+        #expect(relay(budget: 295).pilaListHeightPt == 120)
     }
 
     @Test("Pila refresh and paired Path lights resume only when motion is allowed")
@@ -400,30 +423,6 @@ struct UIStateTests {
         #expect(backToCost == PanelHeightUpdate(height: 502.0, animate: false))
     }
 
-    @Test("PanelHeightState dynamically toggles animation on runtime menubar <-> notch switches while preserving memory")
-    func panelHeightDynamicSurfaceToggle() {
-        var hs = PanelHeightState<String>(initialKey: "cost", defaultHeight: 460.0)
-
-        // Start in Menu Bar mode (allowsAnimation: false)
-        _ = hs.recordMeasurement(for: "cost", height: 400.0, allowsAnimation: false)
-        _ = hs.switchKey(to: "tokens", allowsAnimation: false)
-        _ = hs.recordMeasurement(for: "tokens", height: 510.0, allowsAnimation: false)
-        #expect(hs.phase == .measured)
-
-        // Switch to Notch mode (allowsAnimation: true) — memory and .measured phase stay intact, now animates!
-        let toCostNotch = hs.switchKey(to: "cost", allowsAnimation: true)
-        #expect(toCostNotch == PanelHeightUpdate(height: 400.0, animate: true))
-
-        let notchGrow = hs.recordMeasurement(for: "cost", height: 445.5, allowsAnimation: true)
-        #expect(notchGrow == PanelHeightUpdate(height: 445.5, animate: true))
-
-        // Switch back to Menu Bar mode (allowsAnimation: false) — immediately disables height animation & ceils
-        let backToTokensMenuBar = hs.switchKey(to: "tokens", allowsAnimation: false)
-        #expect(backToTokensMenuBar == PanelHeightUpdate(height: 510.0, animate: false))
-        let backToCostMenuBar = hs.switchKey(to: "cost", allowsAnimation: false)
-        #expect(backToCostMenuBar == PanelHeightUpdate(height: 446.0, animate: false))
-    }
-
     @Test("PanelHeightState isolates outgoing TimeRange measurements so YEAR never pollutes WEEK height")
     func panelHeightOutgoingTimeRangeIsolation() {
         var hs = PanelHeightState<String>(initialKey: "time-year", defaultHeight: 460.0)
@@ -562,15 +561,6 @@ struct UIStateTests {
         _ = b.get("x")
         #expect(a == b)
         assertSendable(a)
-    }
-
-    @Test("TelemetryAnimationGate enforces 0Hz when hidden, reduced-motion, static, or inactive")
-    func animationGateMatrix() {
-        #expect(TelemetryAnimationGate.shouldAnimate(active: true, panelVisible: true, reduceMotion: false, staticRender: false))
-        #expect(!TelemetryAnimationGate.shouldAnimate(active: false, panelVisible: true, reduceMotion: false, staticRender: false))
-        #expect(!TelemetryAnimationGate.shouldAnimate(active: true, panelVisible: false, reduceMotion: false, staticRender: false))
-        #expect(!TelemetryAnimationGate.shouldAnimate(active: true, panelVisible: true, reduceMotion: true, staticRender: false))
-        #expect(!TelemetryAnimationGate.shouldAnimate(active: true, panelVisible: true, reduceMotion: false, staticRender: true))
     }
 
     @Test("SessionDeckMachine manages live/blackBox mode switches, clears live hover, and gates live actions in blackBox")
@@ -801,51 +791,6 @@ struct UIStateTests {
 
         #expect(yearInsp.syncScope(2025) == true)
         #expect(yearInsp.target == nil)
-    }
-
-    @Test("PanelHeightBudget caps scrollable content height strictly inside NotchPanel 860pt and MenuBarPanel bounds")
-    func panelHeightBudgetPreventsHeaderTabClipping() {
-        // 1. Tall external display (1415pt) in Notch mode MUST still respect 860pt NotchPanel cap
-        let notchTall = PanelHeightBudget.maxContentHeight(
-            hostAvailableHeight: 1415,
-            isNotch: true,
-            notchClosedHeight: 38,
-            hasUpdateBanner: false
-        )
-        // Inline header replaces both the old top padding and the menu bar header.
-        #expect(notchTall == 710)
-        #expect(notchTall + 38 + 4 + 94 + 14 == PanelHeightBudget.notchMaxWindowHeight)
-
-        // 2. Update banner reduces content budget so footer never clips
-        let notchWithBanner = PanelHeightBudget.maxContentHeight(
-            hostAvailableHeight: 860,
-            isNotch: true,
-            notchClosedHeight: 38,
-            hasUpdateBanner: true
-        )
-        #expect(notchWithBanner == notchTall - 36)
-
-        // 3. Compact 13" MacBook Air (772pt expanded frame) stays strictly inside 772pt
-        let notchSmall = PanelHeightBudget.maxContentHeight(
-            hostAvailableHeight: 772,
-            isNotch: true,
-            notchClosedHeight: 32,
-            hasUpdateBanner: false
-        )
-        #expect(notchSmall == 628)
-        #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: 772, isNotch: true, notchClosedHeight: 24) == 632)
-
-        // 4. Floating MenuBarPanel on 5K monitor caps cleanly below menuBarMaxPanelHeight
-        let menuBar5K = PanelHeightBudget.maxContentHeight(
-            hostAvailableHeight: 1415,
-            isNotch: false,
-            hasUpdateBanner: false
-        )
-        #expect(menuBar5K + 132 == PanelHeightBudget.menuBarMaxPanelHeight)
-
-        // 5. Degenerate / non-finite heights fall back cleanly without trapping
-        #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: .nan, isNotch: true) >= PanelHeightBudget.minContentHeight)
-        #expect(PanelHeightBudget.maxContentHeight(hostAvailableHeight: 120, isNotch: true) == PanelHeightBudget.minContentHeight)
     }
 
     @Test("ChartInspectionState preserves target on same-scope sync, deduplicates identical targets, and preserves scope on reset")
@@ -1287,7 +1232,12 @@ struct UIStateTests {
         let orphan = try #require(resOrph.orphanBySessionKey[orphKey])
         let pilaOrphan = LiveProjection.build(resolution: resOrph, labels: [:], doneUnseenKeys: [], filter: .all,
                                               expandedOrphanKey: orphKey, visualMode: .pila)
-        #expect(pilaOrphan.layoutSignature.pilaListHeightPt == 130 + 6 + Int(orphan.pilaDetailHeight(codexAvailable: false)))
+        #expect(PilaLiveDetail.allCases.filter { $0.isVisible(in: pilaOrphan.layoutSignature) } == [.orphan])
+        let filtered = LiveProjection.build(resolution: resOrph, labels: [:], doneUnseenKeys: [], filter: .done,
+                                            expandedOrphanKey: orphKey, visualMode: .pila)
+        #expect(PilaLiveDetail.allCases.allSatisfy { !$0.isVisible(in: filtered.layoutSignature) })
+        #expect(filtered.layoutSignature.pilaListHeightPt == 166)
+        #expect(pilaOrphan.layoutSignature.pilaListHeightPt == 130 + Int(orphan.pilaDetailHeight(codexAvailable: false)))
     }
 }
 

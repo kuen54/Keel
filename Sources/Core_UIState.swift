@@ -162,7 +162,7 @@ public struct LiveLayoutSignature: Hashable, Equatable, Sendable {
         self.hasExpandedOrphanDetail = hasExpandedOrphanDetail
         self.hasExpandedMore = hasExpandedMore
         self.hasPilaTopology = hasPilaTopology
-        self.pilaListHeightPt = isEmpty || isOverflow ? 0 : min(Int(PanelHeightBudget.notchMaxWindowHeight), max(0, pilaListHeightPt))
+        self.pilaListHeightPt = isOverflow && !isEmpty ? 0 : min(Int(PanelHeightBudget.notchMaxWindowHeight), max(0, pilaListHeightPt))
         self.viewportHeightBucket = min(2, max(0, viewportHeightBucket))
         if isEmpty {
             self.sectionBucket = 0
@@ -251,6 +251,9 @@ public struct LiveWorkspaceSection: Equatable, Identifiable, Sendable {
     public let label: String
     public let groups: [LiveRootGroupProjection]
     public let passthroughRows: [LiveRelayPassthroughRow]
+    // Slice of orderedRowKeys, including children whose root moved to ATTENTION.
+    fileprivate(set) var pilaRowRange = 0..<0
+    fileprivate(set) var pilaContinuationCount = 0
 
     public init(cwd: String, label: String, groups: [LiveRootGroupProjection], passthroughRows: [LiveRelayPassthroughRow] = []) {
         self.passthroughRows = passthroughRows
@@ -270,21 +273,28 @@ public struct LiveLayoutHeightMetrics: Equatable, Hashable, Sendable {
                         sectionHeaderPt: 34, parentRowPt: 42, compactChildRowPt: 32,
                         tallChildRowPt: 44, moreRowPt: 28, detailDrawerPt: 96)
         case .pila:
-            return Self(filterStripPt: 26 + PilaLiveGeometry.spacing, topDeckPt: 144,
-                        sectionHeaderPt: 18, parentRowPt: 62,
-                        compactChildRowPt: 34, tallChildRowPt: 38, moreRowPt: 28, detailDrawerPt: 96)
+            return Self(filterStripPt: 28 + PilaLiveGeometry.spacing, topDeckPt: 136,
+                        sectionHeaderPt: 21, parentRowPt: 34,
+                        compactChildRowPt: 24, tallChildRowPt: 24, moreRowPt: 24, detailDrawerPt: 108)
         }
     }
 }
 
-/// The strip includes its top inset. In the deck one gap separates the strip
-/// from the overview, and one precedes each section, card and navigation hint.
-/// The vertical seam does not change the overview height. Children and
-/// expanded details share the parent's card with one bottom inset.
+/// Chrome ends at the bottom of Flow. The 10pt gap before the register
+/// (or the reset card) belongs to the scrolling list budget.
 enum PilaLiveGeometry {
     static let metrics = LiveLayoutHeightMetrics.forVisualMode(.pila)
-    static let spacing = 8.0, hintHeight = 18.0
-    static let branchBottomInset = 6.0, relayInset = 6.0
+    static let spacing = 10.0, cardInset = 20.0
+    static let emptyCardHeight = metrics.chromePt, filteredCardHeight = 156.0
+    static let registerChrome = 2 * cardInset + 17 + 8
+    static let sectionGap = 12.0
+    static let hintHeight = 6.0 + 14
+
+    static func registerHeight(sections: Int, focused: Bool) -> Double {
+        guard sections > 0 else { return 0 }
+        return registerChrome + Double(sections) * metrics.sectionHeaderPt
+            + Double(sections - 1) * sectionGap + (focused ? hintHeight : 0)
+    }
 
     static func topDeckHeight(hasTopology _: Bool) -> Double {
         metrics.topDeckPt
@@ -300,18 +310,6 @@ enum PilaLiveGeometry {
 
     static func childHeight(_ item: DelegationItem) -> Double {
         item.round >= 100 ? metrics.tallChildRowPt : metrics.compactChildRowPt
-    }
-
-    static func branchHeight(_ group: LiveRootGroupProjection, orphan: DelegationItem?,
-                             expandedDetailKey: DelegationKey?, codexAvailable: Bool) -> Double {
-        var height = branchBottomInset
-        if let orphan { height += orphan.pilaDetailHeight(codexAvailable: codexAvailable) }
-        for child in group.visibleChildren {
-            height += childHeight(child)
-            if child.key == expandedDetailKey { height += child.pilaDetailHeight(codexAvailable: codexAvailable) }
-        }
-        if group.hiddenOrdinaryCount > 0 { height += metrics.moreRowPt }
-        return height
     }
 }
 
@@ -334,19 +332,18 @@ extension DelegationItem {
         [model, effort].compactMap(CoreKit.nonEmpty).joined(separator: " · ")
     }
 
-    func pilaSeparateCopyRow(codexAvailable: Bool) -> Bool {
-        let navigationCount = 1 + (codexAvailable && codexThreadURL != nil ? 1 : 0) + (parentSessionKey == nil ? 0 : 1)
-        return navigationCount + pilaCopyActions.count > 4
-    }
-
     func pilaDetailHeight(codexAvailable: Bool) -> Double {
-        // Header, STATE/ROUND, controls and insets form the minimum 96pt drawer.
-        var height = PilaLiveGeometry.metrics.detailDrawerPt
-        if !pilaModelLabel.isEmpty { height += 17 }
-        if workDir != nil { height += 17 }
-        if !pilaCopyActions.isEmpty || handoffOnlyCommand != nil { height += 28 }
-        if pilaSeparateCopyRow(codexAvailable: codexAvailable) { height += 28 }
-        return height
+        // Reserve space for the contact specimen even on sparse manifests.
+        var fields = 1
+        if !pilaModelLabel.isEmpty { fields += 1 }
+        if workDir != nil { fields += 1 }
+        if !pilaCopyActions.isEmpty || handoffOnlyCommand != nil { fields += 1 }
+        if timings?.pilaBootDuration != nil { fields += 1 }
+        if waitOrigin?.minutes ?? 0 > 0 { fields += 1 }
+        if isWorktree || managedWorktree || backend == "app-server" { fields += 1 }
+        let navigation = 1 + (codexAvailable && codexThreadURL != nil ? 1 : 0) + (parentSessionKey == nil ? 0 : 1)
+        let wraps = navigation + pilaCopyActions.count > 3
+        return PilaLiveGeometry.metrics.detailDrawerPt + Double(max(4, fields)) * 17 + (wraps ? 24 : 0)
     }
 }
 
@@ -356,6 +353,7 @@ public struct LiveProjection: Equatable, Sendable {
 
     public let filter: SessionStatusFilter
     public let attentionGroups: [LiveRootGroupProjection]
+    public let pilaAttentionKeys: [LiveRowKey]
     public let attentionPassthroughRows: [LiveRelayPassthroughRow]
     public let passthroughByKey: [DelegationKey: LiveRelayPassthroughRow]
     public var filteredLiveCount: Int { filterCounts.all }
@@ -372,6 +370,16 @@ public struct LiveProjection: Equatable, Sendable {
     public let hasAnyDelegation: Bool
     public let totalTopLevelCount: Int
     public let layoutSignature: LiveLayoutSignature
+
+    func pilaDetailPage(for row: LiveRowKey) -> (index: Int, count: Int) {
+        guard case .delegation = row, let owner = parentKeyByRowKey[row] else { return (1, 1) }
+        var index = 0, count = 0
+        for sibling in orderedRowKeys where sibling.delegationKey != nil && parentKeyByRowKey[sibling] == owner {
+            count += 1
+            if sibling == row { index = count }
+        }
+        return index > 0 ? (index, count) : (1, 1)
+    }
 
     public static let empty = LiveProjection(
         filter: .all,
@@ -408,8 +416,10 @@ public struct LiveProjection: Equatable, Sendable {
         totalTopLevelCount: Int,
         layoutSignature: LiveLayoutSignature,
         attentionPassthroughRows: [LiveRelayPassthroughRow] = [],
-        passthroughByKey: [DelegationKey: LiveRelayPassthroughRow] = [:]
+        passthroughByKey: [DelegationKey: LiveRelayPassthroughRow] = [:],
+        pilaAttentionKeys: [LiveRowKey] = []
     ) {
+        self.pilaAttentionKeys = pilaAttentionKeys
         self.attentionPassthroughRows = attentionPassthroughRows
         self.passthroughByKey = passthroughByKey
         self.filter = filter
@@ -446,16 +456,86 @@ public struct LiveProjection: Equatable, Sendable {
         visualMode: TelemetryVisualMode = .instrument,
         contextKeys _: Set<SessionKey> = [], // Kept for callers. Metadata fits within the fixed root row.
         codexAvailable: Bool = false,
-        pilaContentBudget: Double? = nil
+        pilaContentBudget: Double? = nil,
+        registerFocused: Bool = false
+    ) -> LiveProjection {
+        if visualMode == .pila {
+            return buildPilaV41(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
+                expandedMoreParents: expandedMoreParents, expandedDetailKey: expandedDetailKey,
+                expandedOrphanKey: expandedOrphanKey, selectedRowKey: selectedRowKey,
+                revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
+                availableListHeightPt: availableListHeightPt, activeSources: activeSources,
+                codexAvailable: codexAvailable, pilaContentBudget: pilaContentBudget, registerFocused: registerFocused)
+        }
+        return project(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
+            expandedMoreParents: expandedMoreParents, expandedDetailKey: expandedDetailKey,
+            expandedOrphanKey: expandedOrphanKey, selectedRowKey: selectedRowKey,
+            revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
+            availableListHeightPt: availableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren,
+            activeSources: activeSources, visualMode: visualMode)
+    }
+
+    public static func buildPilaV41(
+        resolution: DelegationResolution,
+        labels: [String: String],
+        doneUnseenKeys: Set<SessionKey>,
+        filter: SessionStatusFilter,
+        expandedMoreParents: Set<SessionKey> = [],
+        expandedDetailKey: DelegationKey? = nil,
+        expandedOrphanKey: SessionKey? = nil,
+        selectedRowKey: LiveRowKey? = nil,
+        revealedDelegationKey: DelegationKey? = nil,
+        maxOrdinaryChildrenPerParent: Int = LiveProjection.defaultVisibleOrdinaryChildrenPerParent,
+        availableListHeightPt: Double? = nil,
+        usesLargeTypeForChildren: Bool = false,
+        activeSources: Set<AgentSource> = Set(AgentSource.allCases),
+        contextKeys _: Set<SessionKey> = [], // Kept for callers. Metadata fits within the fixed root row.
+        codexAvailable: Bool = false,
+        pilaContentBudget: Double? = nil,
+        registerFocused: Bool = false
+    ) -> LiveProjection {
+        project(resolution: resolution, labels: labels, doneUnseenKeys: doneUnseenKeys, filter: filter,
+            expandedMoreParents: expandedMoreParents, expandedDetailKey: expandedDetailKey,
+            expandedOrphanKey: expandedOrphanKey, selectedRowKey: selectedRowKey,
+            revealedDelegationKey: revealedDelegationKey, maxOrdinaryChildrenPerParent: maxOrdinaryChildrenPerParent,
+            availableListHeightPt: availableListHeightPt, usesLargeTypeForChildren: usesLargeTypeForChildren,
+            activeSources: activeSources, visualMode: .pila, codexAvailable: codexAvailable,
+            pilaContentBudget: pilaContentBudget, registerFocused: registerFocused)
+    }
+
+    private static func project(
+        resolution: DelegationResolution, labels: [String: String], doneUnseenKeys: Set<SessionKey>,
+        filter: SessionStatusFilter, expandedMoreParents: Set<SessionKey>, expandedDetailKey: DelegationKey?,
+        expandedOrphanKey: SessionKey?, selectedRowKey: LiveRowKey?, revealedDelegationKey: DelegationKey?,
+        maxOrdinaryChildrenPerParent: Int, availableListHeightPt: Double?, usesLargeTypeForChildren: Bool,
+        activeSources: Set<AgentSource>, visualMode: TelemetryVisualMode, codexAvailable: Bool = false,
+        pilaContentBudget: Double? = nil, registerFocused: Bool = false
     ) -> LiveProjection {
         let cap = max(1, maxOrdinaryChildrenPerParent)
-        let roots = SessionLogic.topLevelSessions(resolution.sessions)
+        let pila = visualMode == .pila
+        var seenRoots = Set<SessionKey>()
+        let roots = SessionLogic.topLevelSessions(resolution.sessions).filter {
+            !pila || seenRoots.insert($0.sessionKey).inserted
+        }
         let topLevel = roots.filter { activeSources.contains($0.source) }
 
-        func rawChildren(for s: SessionInfo) -> [DelegationItem] {
-            resolution.delegationsByParent[s.sessionKey] ?? []
+        var children = resolution.delegationsByParent
+        if pila {
+            var seen = Set<DelegationKey>()
+            for root in roots {
+                let key = root.sessionKey
+                children[key] = children[key]?.filter { $0.parentSessionKey == key && seen.insert($0.key).inserted }
+            }
+        }
+        func rawChildren(for s: SessionInfo) -> [DelegationItem] { children[s.sessionKey] ?? [] }
+        func rootAlert(_ s: SessionInfo) -> PilaLiveAlert? {
+            PilaLiveAlert.own(resolution.rootState(for: s))
+                ?? resolution.orphanBySessionKey[s.sessionKey].flatMap(PilaLiveAlert.child)
         }
         func matchesAttention(_ s: SessionInfo) -> Bool {
+            if pila {
+                return rootAlert(s) != nil || rawChildren(for: s).contains { PilaLiveAlert.child($0) != nil }
+            }
             if let orphan = resolution.orphanBySessionKey[s.sessionKey] {
                 return orphan.urgency != .none || s.needsAttention
             }
@@ -473,7 +553,7 @@ public struct LiveProjection: Equatable, Sendable {
         func matchesFilter(_ item: DelegationItem) -> Bool {
             switch filter {
             case .all: return true
-            case .waiting: return item.urgency != .none
+            case .waiting: return pila ? PilaLiveAlert.child(item) != nil : item.urgency != .none
             case .running: return item.isRunningOrStalled
             case .done: return false
             }
@@ -483,7 +563,7 @@ public struct LiveProjection: Equatable, Sendable {
         var relayKeys = Set<DelegationKey>()
         for parent in roots where !activeSources.contains(parent.source) {
             for child in rawChildren(for: parent) where activeSources.contains(child.childSource)
-                && (child.state.isActive || child.isRunningOrStalled || child.urgency != .none) {
+                && (child.state.isActive || child.isRunningOrStalled || child.urgency != .none || (pila && PilaLiveAlert.child(child) != nil)) {
                 guard relayKeys.insert(child.key).inserted else { continue }
                 relays.append(.init(item: child, parentSession: parent,
                                     workspaceLabel: labels[parent.cwd] ?? SessionLogic.basename(parent.cwd)))
@@ -495,10 +575,11 @@ public struct LiveProjection: Equatable, Sendable {
         let filterCounts = LiveFilterCounts(
             all: topLevel.count + relays.count,
             running: topLevel.filter(matchesRunning).count + relays.filter { $0.item.isRunningOrStalled }.count,
-            waiting: topLevel.filter(matchesAttention).count + relays.filter(\.isAttentionPromoted).count,
+            waiting: topLevel.filter(matchesAttention).count + relays.filter { pila ? PilaLiveAlert.child($0.item) != nil : $0.isAttentionPromoted }.count,
             done: topLevel.filter { doneUnseenKeys.contains($0.sessionKey) }.count
         )
 
+        var promotedChildren = Set<DelegationKey>()
         let selectedDelegationKey = selectedRowKey?.delegationKey
         let pinnedKeys: Set<DelegationKey> = Set([expandedDetailKey, revealedDelegationKey, selectedDelegationKey].compactMap { $0 })
 
@@ -506,7 +587,7 @@ public struct LiveProjection: Equatable, Sendable {
             let sk = s.sessionKey
             let orig = resolution.rootState(for: s)
             let unfilteredKids = rawChildren(for: s)
-            let matchedKids = unfilteredKids.filter(matchesFilter)
+            let matchedKids = unfilteredKids.filter { !promotedChildren.contains($0.key) && matchesFilter($0) }
             let urgentKids = matchedKids.filter { $0.urgency != .none }
             let ordinaryKids = matchedKids.filter { $0.urgency == .none }
             let isExpanded = expandedMoreParents.contains(sk)
@@ -562,51 +643,120 @@ public struct LiveProjection: Equatable, Sendable {
             return stableSessionTieOrder(a, b)
         }
 
-        let attentionSessions: [SessionInfo]
-        let workspacePool: [SessionInfo]
-        switch filter {
-        case .all:
-            attentionSessions = topLevel.filter(matchesAttention)
-            workspacePool = topLevel.filter { !matchesAttention($0) }
-        case .waiting:
-            attentionSessions = topLevel.filter(matchesAttention)
-            workspacePool = []
-        case .running:
-            attentionSessions = []
-            workspacePool = topLevel.filter(matchesRunning)
-        case .done:
-            attentionSessions = []
-            workspacePool = topLevel.filter { doneUnseenKeys.contains($0.sessionKey) }
-        }
-
-        let sortedAttention = attentionSessions.sorted { a, b in
-            let ra = attentionRank(a), rb = attentionRank(b)
-            if ra != rb { return ra > rb }
-            return stableSessionTieOrder(a, b)
-        }
-        let attentionGroups = sortedAttention.map { makeRootProjection($0, isAttentionPromoted: true) }
-
         func relayOrder(_ item: DelegationItem) -> (Double, String, String, Int) {
             (item.startedAt ?? .greatestFiniteMagnitude, item.key.childSource.rawValue, item.key.jobId, item.key.round)
         }
-        let visibleRelays = relays.filter { matchesFilter($0.item) }.sorted { a, b in
-            if a.item.urgency != b.item.urgency { return a.item.urgency > b.item.urgency }
-            if a.parentSessionKey == b.parentSessionKey { return relayOrder(a.item) < relayOrder(b.item) }
-            return stableSessionTieOrder(a.parentSession, b.parentSession)
+        let attentionGroups: [LiveRootGroupProjection]
+        let attentionRelays: [LiveRelayPassthroughRow]
+        let workspacePool: [SessionInfo]
+        let visibleRelays: [LiveRelayPassthroughRow]
+        var attentionOrder = [LiveRowKey]()
+        if pila {
+            // Rank authorized rows before applying the status filter. A selected
+            // parent owns its tree. Other parents expose only selected relays.
+            struct Alert {
+                let owner: SessionInfo
+                let child: DelegationItem?
+                let severity: Int
+                let matches: Bool
+            }
+            func matchesRoot(_ s: SessionInfo) -> Bool {
+                switch filter {
+                case .all: true
+                case .waiting: rootAlert(s) != nil
+                case .running: matchesRunning(s)
+                case .done: doneUnseenKeys.contains(s.sessionKey)
+                }
+            }
+            var alerts = [Alert]()
+            func addChild(_ item: DelegationItem, owner: SessionInfo) {
+                guard let alert = PilaLiveAlert.child(item) else { return }
+                alerts.append(Alert(owner: owner, child: item, severity: alert.severity, matches: matchesFilter(item)))
+            }
+            for root in topLevel {
+                if let alert = rootAlert(root) {
+                    // Preserve primaryPreview's own-alert precedence even if
+                    // a more severe child is what raised the family rank.
+                    let rank = max(alert.severity, attentionRank(root))
+                    alerts.append(Alert(owner: root, child: nil, severity: rank, matches: matchesRoot(root)))
+                }
+                for item in rawChildren(for: root) { addChild(item, owner: root) }
+            }
+            for row in relays { addChild(row.item, owner: row.parentSession) }
+            alerts.sort { a, b in
+                if a.severity != b.severity { return a.severity > b.severity }
+                if a.owner.sessionKey != b.owner.sessionKey { return stableSessionTieOrder(a.owner, b.owner) }
+                guard let left = a.child else { return b.child != nil }
+                guard let right = b.child else { return false }
+                return relayOrder(left) < relayOrder(right)
+            }
+
+            var promotedRoots = [SessionInfo]()
+            var moved = [LiveRelayPassthroughRow]()
+            for (i, alert) in alerts.enumerated() where i == 0 || alert.matches {
+                let owner = alert.owner
+                if let item = alert.child {
+                    promotedChildren.insert(item.key)
+                    moved.append(.init(item: item, parentSession: owner,
+                                       workspaceLabel: labels[owner.cwd] ?? SessionLogic.basename(owner.cwd)))
+                    attentionOrder.append(.delegation(item.key))
+                } else {
+                    promotedRoots.append(owner)
+                    attentionOrder.append(.root(owner.sessionKey))
+                }
+            }
+            attentionGroups = promotedRoots.map { makeRootProjection($0, isAttentionPromoted: true) }
+            attentionRelays = moved
+            workspacePool = topLevel.filter { rootAlert($0) == nil && matchesRoot($0) }
+            visibleRelays = moved + relays.filter { !promotedChildren.contains($0.id) && matchesFilter($0.item) }
+                .sorted { relayOrder($0.item) < relayOrder($1.item) }
+        } else {
+            let attentionSessions: [SessionInfo]
+            switch filter {
+            case .all:
+                attentionSessions = topLevel.filter(matchesAttention)
+                workspacePool = topLevel.filter { !matchesAttention($0) }
+            case .waiting:
+                attentionSessions = topLevel.filter(matchesAttention)
+                workspacePool = []
+            case .running:
+                attentionSessions = []
+                workspacePool = topLevel.filter(matchesRunning)
+            case .done:
+                attentionSessions = []
+                workspacePool = topLevel.filter { doneUnseenKeys.contains($0.sessionKey) }
+            }
+            let sortedAttention = attentionSessions.sorted { a, b in
+                let ra = attentionRank(a), rb = attentionRank(b)
+                if ra != rb { return ra > rb }
+                return stableSessionTieOrder(a, b)
+            }
+            attentionGroups = sortedAttention.map { makeRootProjection($0, isAttentionPromoted: true) }
+            visibleRelays = relays.filter { matchesFilter($0.item) }.sorted { a, b in
+                if a.item.urgency != b.item.urgency { return a.item.urgency > b.item.urgency }
+                if a.parentSessionKey == b.parentSessionKey { return relayOrder(a.item) < relayOrder(b.item) }
+                return stableSessionTieOrder(a.parentSession, b.parentSession)
+            }
+            attentionRelays = visibleRelays.filter(\.isAttentionPromoted)
         }
-        let attentionRelays = visibleRelays.filter(\.isAttentionPromoted)
-        let workspaceRelays = Dictionary(grouping: visibleRelays.filter { !$0.isAttentionPromoted }) {
-            $0.parentSession.cwd
-        }
+        let workspaceRelays = Dictionary(grouping: visibleRelays.filter {
+            pila ? !promotedChildren.contains($0.id) : !$0.isAttentionPromoted
+        }) { $0.parentSession.cwd }
+        // Move only the alerted root. Its ordinary children and MORE control
+        // remain together under their workspace, even if it has no other roots.
+        let continuations = Dictionary(grouping: attentionGroups.filter {
+            pila && !$0.visibleChildren.isEmpty
+        }) { $0.session.cwd }
         var byCwd: [String: [SessionInfo]] = [:]
         for s in workspacePool {
             byCwd[s.cwd, default: []].append(s)
         }
         func isBusyWorkspace(_ cwd: String) -> Bool {
             (byCwd[cwd] ?? []).contains { $0.status == .busy }
+                || (continuations[cwd] ?? []).contains { $0.visibleChildren.contains(where: \.isRunningOrStalled) }
                 || (workspaceRelays[cwd] ?? []).contains { $0.item.isRunningOrStalled }
         }
-        let sortedCwds = Set(byCwd.keys).union(workspaceRelays.keys).sorted { ca, cb in
+        let sortedCwds = Set(byCwd.keys).union(workspaceRelays.keys).union(continuations.keys).sorted { ca, cb in
             let aBusy = isBusyWorkspace(ca), bBusy = isBusyWorkspace(cb)
             if aBusy != bBusy { return aBusy }
             let la = (byCwd[ca] ?? []) + (workspaceRelays[ca] ?? []).map(\.parentSession)
@@ -616,7 +766,7 @@ public struct LiveProjection: Equatable, Sendable {
             if aStart != bStart { return aStart < bStart }
             return ca < cb
         }
-        let workspaceSections: [LiveWorkspaceSection] = sortedCwds.map { cwd in
+        var workspaceSections: [LiveWorkspaceSection] = sortedCwds.map { cwd in
             let label = labels[cwd] ?? SessionLogic.basename(cwd)
             let members = (byCwd[cwd] ?? []).sorted(by: stableRootOrder)
             let rootGroups = members.map { makeRootProjection($0, isAttentionPromoted: false) }
@@ -654,7 +804,7 @@ public struct LiveProjection: Equatable, Sendable {
             }
         }
 
-        func ingestGroup(_ g: LiveRootGroupProjection) {
+        func ingestRoot(_ g: LiveRootGroupProjection) {
             let rk = g.session.sessionKey
             let rootRow = LiveRowKey.root(rk)
             orderedRowKeys.append(rootRow)
@@ -663,7 +813,11 @@ public struct LiveProjection: Equatable, Sendable {
             radarInteractiveKeys.insert(rk)
             radarNodeToVisibleRow[rk] = rootRow
             visibleParentCount += 1
+        }
 
+        func ingestChildren(_ g: LiveRootGroupProjection) {
+            let rk = g.id
+            let rootRow = LiveRowKey.root(rk)
             var visChildKeys = Set<DelegationKey>()
             for child in g.visibleChildren {
                 visChildKeys.insert(child.key)
@@ -678,7 +832,7 @@ public struct LiveProjection: Equatable, Sendable {
                     radarNodeToVisibleRow[ck] = rootRow
                 }
             }
-            if g.hiddenOrdinaryCount > 0 {
+            if g.hiddenOrdinaryCount > 0 || (pila && g.canCollapseMore) {
                 let mRow = LiveRowKey.more(parentKey: rk)
                 orderedRowKeys.append(mRow)
                 parentKeyByRowKey[mRow] = rk
@@ -686,11 +840,34 @@ public struct LiveProjection: Equatable, Sendable {
             }
         }
 
-        for g in attentionGroups { ingestGroup(g) }
-        for row in attentionRelays { ingestChild(row.item, parentKey: row.parentSessionKey) }
-        for sec in workspaceSections {
-            for g in sec.groups { ingestGroup(g) }
+        if pila {
+            var groups = attentionGroups.makeIterator()
+            var children = attentionRelays.makeIterator()
+            for key in attentionOrder {
+                if case .root = key, let root = groups.next() { ingestRoot(root) }
+                if case .delegation = key, let row = children.next() { ingestChild(row.item, parentKey: row.parentSessionKey) }
+            }
+        } else {
+            for g in attentionGroups {
+                ingestRoot(g)
+                ingestChildren(g)
+            }
+            for row in attentionRelays { ingestChild(row.item, parentKey: row.parentSessionKey) }
+        }
+        for index in workspaceSections.indices {
+            let sec = workspaceSections[index]
+            let start = orderedRowKeys.count
+            let deferred = continuations[sec.cwd] ?? []
+            for group in deferred { ingestChildren(group) }
+            for group in sec.groups {
+                ingestRoot(group)
+                ingestChildren(group)
+            }
             for row in sec.passthroughRows { ingestChild(row.item, parentKey: row.parentSessionKey) }
+            if pila {
+                workspaceSections[index].pilaRowRange = start..<orderedRowKeys.count
+                workspaceSections[index].pilaContinuationCount = deferred.count
+            }
         }
 
         let sectionCount = (attentionGroups.isEmpty && attentionRelays.isEmpty ? 0 : 1) + workspaceSections.count
@@ -705,22 +882,21 @@ public struct LiveProjection: Equatable, Sendable {
         let estHeight: Double
         if visualMode == .pila {
             let gap = PilaLiveGeometry.spacing
-            var height = Double(sectionCount) * (metrics.sectionHeaderPt + gap) + 2 * gap + PilaLiveGeometry.hintHeight
-            for group in rootGroupByKey.values {
-                height += gap + metrics.parentRowPt
-                let orphan = expandedOrphanKey == group.id ? group.orphanDelegation : nil
-                if !group.visibleChildren.isEmpty || group.hiddenOrdinaryCount > 0 || orphan != nil {
-                    height += PilaLiveGeometry.branchHeight(
-                        group, orphan: orphan, expandedDetailKey: expandedDetailKey, codexAvailable: codexAvailable)
+            if orderedRowKeys.isEmpty {
+                estHeight = filterCounts.all == 0 ? 0 : gap + PilaLiveGeometry.filteredCardHeight
+            } else {
+                var height = gap + PilaLiveGeometry.registerHeight(sections: sectionCount, focused: registerFocused)
+                height += Double(visibleParentCount) * metrics.parentRowPt
+                height += Double(visibleChildCount) * metrics.compactChildRowPt
+                height += Double(moreRowCount) * metrics.moreRowPt
+                if let expandedDetailKey, activeDetailVisible, let item = delegationByKey[expandedDetailKey] {
+                    height += item.pilaDetailHeight(codexAvailable: codexAvailable)
                 }
-            }
-            for relay in visibleRelays {
-                height += gap + 2 * PilaLiveGeometry.relayInset + PilaLiveGeometry.childHeight(relay.item)
-                if relay.item.key == expandedDetailKey {
-                    height += relay.item.pilaDetailHeight(codexAvailable: codexAvailable)
+                if let expandedOrphanKey, let item = rootGroupByKey[expandedOrphanKey]?.orphanDelegation {
+                    height += item.pilaDetailHeight(codexAvailable: codexAvailable)
                 }
+                estHeight = height
             }
-            estHeight = height
         } else {
             estHeight = Double(sectionCount) * metrics.sectionHeaderPt
                 + Double(visibleParentCount) * metrics.parentRowPt
@@ -736,7 +912,7 @@ public struct LiveProjection: Equatable, Sendable {
         let listHeight = visualMode == .pila ? pilaContentBudget.map {
             PilaLiveGeometry.listHeight(budget: $0, hasTopology: hasTopology)
         } ?? availableListHeightPt : availableListHeightPt
-        // A short Pila viewport may fit less than a single 114pt pass-through row.
+        // A short Pila viewport may fit less than a single pass-through row.
         let available = listHeight.flatMap { height in
             height.isFinite && (visualMode == .pila ? height >= 0 : height > 0) ? height : nil
         }
@@ -777,7 +953,8 @@ public struct LiveProjection: Equatable, Sendable {
             totalTopLevelCount: topLevel.count,
             layoutSignature: signature,
             attentionPassthroughRows: attentionRelays,
-            passthroughByKey: Dictionary(uniqueKeysWithValues: visibleRelays.map { ($0.id, $0) })
+            passthroughByKey: Dictionary(uniqueKeysWithValues: visibleRelays.map { ($0.id, $0) }),
+            pilaAttentionKeys: attentionOrder
         )
     }
 }
@@ -1191,7 +1368,11 @@ public enum SessionDeckMachine {
             return []
         case .more(let pk):
             guard projection.visibleRootKeys.contains(pk) else { return [] }
-            state.expandedMoreParents.insert(pk)
+            if projection.rootGroupByKey[pk]?.canCollapseMore == true {
+                collapseParentMore(&state, parentKey: pk, projection: projection)
+            } else {
+                state.expandedMoreParents.insert(pk)
+            }
             setSelectedRow(&state, .root(pk), scroll: false)
             return []
         }
@@ -1313,26 +1494,6 @@ public struct TransientBannerState: Equatable, Sendable {
     }
 }
 
-public enum SlideDirection: Int, Equatable, Sendable { case forward = 1, backward = -1 }
-
-public struct TabTransitionState<ID: Hashable & Sendable>: Equatable, Sendable {
-    public private(set) var activeId: ID
-    public private(set) var direction: SlideDirection
-    public init(initial: ID, direction: SlideDirection = .forward) { (self.activeId, self.direction) = (initial, direction) }
-
-    @discardableResult
-    public mutating func transition(to next: ID, in orderedIds: [ID]) -> SlideDirection? {
-        guard next != activeId else { return nil }
-        if let oldIdx = orderedIds.firstIndex(of: activeId), let newIdx = orderedIds.firstIndex(of: next) {
-            direction = newIdx >= oldIdx ? .forward : .backward
-        } else {
-            direction = .forward
-        }
-        activeId = next
-        return direction
-    }
-}
-
 public struct SessionKeyModifiers: OptionSet, Equatable, Sendable {
     public let rawValue: UInt
     public init(rawValue: UInt) { self.rawValue = rawValue }
@@ -1345,9 +1506,69 @@ public struct SessionKeyModifiers: OptionSet, Equatable, Sendable {
     public static let arrowKeyBenign: SessionKeyModifiers = [.numericPad, .function]
 }
 
+enum TimeStepperRoute: Equatable, Sendable {
+    case pila, month, year
+
+    static func resolve(mode: TelemetryVisualMode, isYear: Bool) -> Self {
+        mode == .pila ? .pila : isYear ? .year : .month
+    }
+}
+
+extension PilaTimeSelection {
+    static func fullDay(_ key: String, today: String) -> Self? {
+        guard key >= "1970-01-01", key <= today, AppDate.parseDayKeyComponents(key) != nil else { return nil }
+        return Self(dayKey: key)
+    }
+}
+
+enum PilaWeekdayInk: Equatable, Sendable {
+    case ink, inkQuiet, inkMuted
+
+    static func resolve(day: PilaTimeSelection?, isToday: Bool, selection: PilaTimeSelection?) -> Self {
+        guard let day else { return .inkMuted }
+        return isToday || selection?.dayKey == day.dayKey ? .ink : .inkQuiet
+    }
+}
+
+enum PopoverEscapeRoute: Equatable, Sendable {
+    enum Responder: Equatable, Sendable { case editableText, button, nativeControl, view, none }
+    enum Focus: Equatable, Sendable { case canvas, action, barcode, matrix }
+
+    case passToResponder, clearFocus, unwind
+
+    static func resolve(mode: TelemetryVisualMode, isUsageTab: Bool, responder: Responder, focus: Focus) -> Self {
+        guard mode == .pila else { return responder == .editableText ? .passToResponder : .unwind }
+        switch responder {
+        case .editableText, .nativeControl: return .passToResponder
+        case .button: return .clearFocus
+        case .none: return .unwind
+        case .view:
+            // TIME reuses the barcode but owns its own focus-exit command.
+            return isUsageTab && focus != .action ? .unwind : .passToResponder
+        }
+    }
+}
+
+struct PilaBarcodeInspection: Equatable, Sendable {
+    private(set) var pointer: String?
+    private(set) var keyboard: String?
+    var target: String? { keyboard ?? pointer }
+
+    mutating func hover(_ day: String?) {
+        pointer = day
+        if day != nil { keyboard = nil }
+    }
+
+    mutating func inspect(_ day: String?) { keyboard = day }
+}
+
+public enum SessionKeyFocus: Equatable, Sendable {
+    case canvas, nativeControl, action, selector, scrubber
+}
+
 public enum SessionKeyAction: Equatable, Sendable {
     case moveSelection(delta: Int), activateSelected, expandSelection, collapseSelection
-    case replayTogglePlay, replayStepPrev, replayStepNext, ignore
+    case replayTogglePlay, replayStepPrev, replayStepNext, replayScrub(ReplayScrubCommand), ignore
 }
 
 public enum SessionKeyRouter {
@@ -1359,8 +1580,24 @@ public enum SessionKeyRouter {
     public static let keyCodeDownArrow: UInt16 = 125
     public static let keyCodeUpArrow: UInt16 = 126
 
-    public static func route(keyCode: UInt16, modifiers: SessionKeyModifiers, isPanelVisible: Bool, isSessionTabActive: Bool, mode: SessionDeckMode = .live) -> SessionKeyAction {
-        guard isPanelVisible, isSessionTabActive, modifiers.subtracting(.arrowKeyBenign).isEmpty else { return .ignore }
+    public static func route(keyCode: UInt16, modifiers: SessionKeyModifiers, isPanelVisible: Bool,
+                             isSessionTabActive: Bool, mode: SessionDeckMode = .live,
+                             focus: SessionKeyFocus = .canvas) -> SessionKeyAction {
+        guard isPanelVisible, isSessionTabActive, focus != .nativeControl else { return .ignore }
+        let mods = modifiers.subtracting(.arrowKeyBenign)
+        if focus == .scrubber, mode == .blackBox {
+            guard mods.isEmpty || mods == .shift else { return .ignore }
+            switch keyCode {
+            case 115: return .replayScrub(.start)
+            case 119: return .replayScrub(.end)
+            case keyCodeLeftArrow, keyCodeRightArrow:
+                return .replayScrub(.step(forward: keyCode == keyCodeRightArrow, coarse: mods == .shift))
+            default: return .ignore
+            }
+        }
+        guard mods.isEmpty else { return .ignore }
+        if focus != .canvas && [keyCodeSpace, keyCodeReturn, keyCodeEnter].contains(keyCode) { return .ignore }
+        if focus == .selector && [keyCodeLeftArrow, keyCodeRightArrow].contains(keyCode) { return .ignore }
         switch (mode, keyCode) {
         case (.live, keyCodeDownArrow): return .moveSelection(delta: 1)
         case (.live, keyCodeUpArrow): return .moveSelection(delta: -1)
@@ -1409,104 +1646,6 @@ public struct ChartInspectionState<Scope: Equatable & Sendable, Target: Equatabl
     }
     public mutating func setTarget(_ next: Target?) { target = next }
     public mutating func reset() { target = nil }
-}
-
-public enum PanelHeightPhase: Equatable, Sendable { case unmeasured, measured }
-
-public struct PanelHeightUpdate: Equatable, Sendable {
-    public let height: Double
-    public let animate: Bool
-    public init(height: Double, animate: Bool) { (self.height, self.animate) = (height, animate) }
-}
-
-public struct PanelHeightState<Key: Hashable & Sendable>: Equatable, Sendable {
-    public static var defaultMaxMemoryEntries: Int { 64 }
-
-    public private(set) var activeKey: Key
-    public private(set) var currentHeight: Double
-    public private(set) var phase: PanelHeightPhase = .unmeasured
-    public private(set) var memory: [Key: Double]
-    public let maxMemoryEntries: Int
-    private var memoryOrder: [Key]
-
-    public init(
-        initialKey: Key,
-        defaultHeight: Double = 460.0,
-        memory: [Key: Double] = [:],
-        maxMemoryEntries: Int = 64
-    ) {
-        let cap = max(1, maxMemoryEntries)
-        self.maxMemoryEntries = cap
-        let safeDefault = (defaultHeight.isFinite && defaultHeight > 1.0) ? defaultHeight : 460.0
-        var cleanMem = memory.filter { $0.value.isFinite && $0.value > 1.0 }
-        var order = Array(cleanMem.keys)
-        if order.count > cap {
-            var keep: [Key] = []
-            keep.reserveCapacity(cap)
-            if cleanMem[initialKey] != nil { keep.append(initialKey) }
-            for k in order where k != initialKey && keep.count < cap {
-                keep.append(k)
-            }
-            let keepSet = Set(keep)
-            cleanMem = cleanMem.filter { keepSet.contains($0.key) }
-            order = keep
-        }
-        self.activeKey = initialKey
-        self.memory = cleanMem
-        self.memoryOrder = order
-        self.currentHeight = cleanMem[initialKey] ?? safeDefault
-    }
-    public mutating func recordMeasurement(for key: Key, height: Double, allowsAnimation: Bool = true,
-                                           remember: Bool = true) -> PanelHeightUpdate? {
-        guard height.isFinite, height > 1.0 else { return nil }
-        let norm = allowsAnimation ? height : ceil(height)
-        if remember {
-            memory[key] = norm
-            touchMemoryKey(key)
-        }
-        guard key == activeKey else { return nil }
-        let wasMeasured = phase == .measured
-        phase = .measured
-        guard abs(norm - currentHeight) > 0.5 else { return nil }
-        currentHeight = norm
-        return PanelHeightUpdate(height: norm, animate: allowsAnimation && wasMeasured)
-    }
-    public mutating func switchKey(to nextKey: Key, allowsAnimation: Bool = true) -> PanelHeightUpdate? {
-        activeKey = nextKey
-        guard let remembered = memory[nextKey], remembered.isFinite, remembered > 1.0 else { return nil }
-        touchMemoryKey(nextKey)
-        let target = allowsAnimation ? remembered : ceil(remembered)
-        guard abs(target - currentHeight) > 0.5 else { return nil }
-        currentHeight = target
-        return PanelHeightUpdate(height: target, animate: allowsAnimation && phase == .measured)
-    }
-    private mutating func touchMemoryKey(_ key: Key) {
-        if let idx = memoryOrder.firstIndex(of: key) {
-            memoryOrder.remove(at: idx)
-        }
-        memoryOrder.append(key)
-        while memory.count > maxMemoryEntries, let evictIdx = memoryOrder.firstIndex(where: { $0 != activeKey && $0 != key }) ?? memoryOrder.indices.first {
-            let victim = memoryOrder.remove(at: evictIdx)
-            memory.removeValue(forKey: victim)
-        }
-    }
-}
-
-public enum PanelHeightBudget {
-    public static let notchMaxWindowHeight = 860.0
-    public static let menuBarMaxPanelHeight = 820.0
-    public static let minContentHeight = 220.0
-
-    public static func maxContentHeight(hostAvailableHeight: Double, isNotch: Bool, notchClosedHeight: Double = 0, hasUpdateBanner: Bool = false) -> Double {
-        let safeHost = (hostAvailableHeight.isFinite && hostAvailableHeight > 0) ? hostAvailableHeight : 900.0
-        let nonHeaderChrome = 94.0 + (hasUpdateBanner ? 36.0 : 0.0)
-        if isNotch {
-            let rowHeight = max(28.0, notchClosedHeight.isFinite ? notchClosedHeight : 0)
-            let chrome = rowHeight + 4.0 + 14.0 + nonHeaderChrome
-            return max(minContentHeight, floor(min(safeHost, notchMaxWindowHeight) - chrome))
-        }
-        return max(minContentHeight, floor(min(safeHost - 24.0, menuBarMaxPanelHeight) - (38.0 + nonHeaderChrome)))
-    }
 }
 
 public struct BoundedLRUState<Key: Hashable, Value> {
@@ -1569,12 +1708,6 @@ public struct BoundedLRUState<Key: Hashable, Value> {
 
 extension BoundedLRUState: Equatable where Value: Equatable {}
 extension BoundedLRUState: Sendable where Key: Sendable, Value: Sendable {}
-
-public enum TelemetryAnimationGate {
-    public static func shouldAnimate(active: Bool = true, panelVisible: Bool, reduceMotion: Bool, staticRender: Bool) -> Bool {
-        active && panelVisible && !reduceMotion && !staticRender
-    }
-}
 
 public enum PolarHoverTarget: Equatable, Sendable {
     case arc(PolarArc), day(String)
@@ -1673,206 +1806,7 @@ public struct YearContourHoverTarget: Equatable, Sendable {
     public init(dayKey: String, normX: Double, normY: Double) { (self.dayKey, self.normX, self.normY) = (dayKey, normX, normY) }
 }
 
-// MARK: - v2.3.0 Cost / Tokens Inline Drill-Down State Machine
-
-public struct CostDrillDownScope: Equatable, Hashable, Sendable {
-    public let tabRawValue, periodRawValue, monthKey: String
-    public init(tabRawValue: String = "", periodRawValue: String = "", monthKey: String = "") {
-        (self.tabRawValue, self.periodRawValue, self.monthKey) = (tabRawValue, periodRawValue, monthKey)
-    }
-}
-
-public enum CostDrillDownTarget: Equatable, Hashable, Sendable {
-    case day(dateString: String, day: Int, expectedCostUSD: Double)
-    case workspace(name: String, expectedCostUSD: Double)
-
-    public var identityKey: String {
-        switch self {
-        case .day(let dateString, _, _): return "d:\(dateString)"
-        case .workspace(let name, _): return "w:\(name)"
-        }
-    }
-
-    public var expectedCostUSD: Double {
-        switch self {
-        case .day(_, _, let cost), .workspace(_, let cost):
-            return CoreKit.nonNeg(cost)
-        }
-    }
-
-    public var dayNumber: Int? {
-        if case .day(_, let day, _) = self { return day }
-        return nil
-    }
-
-    public var dateString: String? {
-        if case .day(let dateString, _, _) = self { return dateString }
-        return nil
-    }
-
-    public var workspaceName: String? {
-        if case .workspace(let name, _) = self { return name }
-        return nil
-    }
-
-    fileprivate var normalized: CostDrillDownTarget? {
-        switch self {
-        case .day(let dateString, let day, let cost):
-            guard let clean = CoreKit.nonEmpty(dateString) else { return nil }
-            return .day(dateString: clean, day: day, expectedCostUSD: CoreKit.nonNeg(cost))
-        case .workspace(let name, let cost):
-            guard let clean = CoreKit.nonEmpty(name) else { return nil }
-            return .workspace(name: clean, expectedCostUSD: CoreKit.nonNeg(cost))
-        }
-    }
-}
-
-public enum CostDrillDownPhase: Equatable, Sendable {
-    case collapsed
-    case loading(target: CostDrillDownTarget, generation: Int)
-    case loaded(target: CostDrillDownTarget, sessions: [SessionSummaryDigest])
-    case prunedArchiveOnly(target: CostDrillDownTarget)
-    case empty(target: CostDrillDownTarget)
-
-    public var activeTarget: CostDrillDownTarget? {
-        switch self {
-        case .collapsed: return nil
-        case .loading(let target, _),
-             .loaded(let target, _),
-             .prunedArchiveOnly(let target),
-             .empty(let target):
-            return target
-        }
-    }
-
-    public var isExpanded: Bool {
-        if case .collapsed = self { return false }
-        return true
-    }
-
-    public var isLoading: Bool {
-        if case .loading = self { return true }
-        return false
-    }
-
-    public var sessions: [SessionSummaryDigest] {
-        if case .loaded(_, let sessions) = self { return sessions }
-        return []
-    }
-
-    public var activeDay: Int? { activeTarget?.dayNumber }
-    public var activeWorkspaceName: String? { activeTarget?.workspaceName }
-}
-
-public struct CostDrillDownState: Equatable, Sendable {
-    public private(set) var scope: CostDrillDownScope
-    public private(set) var phase: CostDrillDownPhase
-    public private(set) var generation: Int
-
-    public init(scope: CostDrillDownScope = CostDrillDownScope(), phase: CostDrillDownPhase = .collapsed, generation: Int = 0) {
-        self.scope = scope
-        self.phase = phase
-        self.generation = max(0, generation)
-    }
-
-    public var isExpanded: Bool { phase.isExpanded }
-
-    fileprivate mutating func beginLoading(_ target: CostDrillDownTarget) -> Int {
-        generation += 1
-        phase = .loading(target: target, generation: generation)
-        return generation
-    }
-
-    fileprivate mutating func setResolvedPhase(_ nextPhase: CostDrillDownPhase) {
-        phase = nextPhase
-    }
-
-    fileprivate mutating func collapseAndCancelIfLoading() {
-        if case .loading = phase { generation += 1 }
-        phase = .collapsed
-    }
-
-    fileprivate mutating func updateScopeAndCollapse(_ nextScope: CostDrillDownScope) {
-        scope = nextScope
-        collapseAndCancelIfLoading()
-    }
-}
-
-public enum CostDrillDownEvent: Equatable, Sendable {
-    case toggle(CostDrillDownTarget)
-    case resultsLoaded(generation: Int, targetKey: String, sessions: [SessionSummaryDigest])
-    case activateSession(id: String, isPlayable: Bool)
-    case collapse
-    case syncScope(CostDrillDownScope)
-}
-
-public enum CostDrillDownEffect: Equatable, Sendable {
-    case fetchSessions(target: CostDrillDownTarget, generation: Int)
-    case openReplay(missionId: String)
-}
-
-public enum CostDrillDownMachine {
-    public static let maxSessions = 5
-
-    @discardableResult
-    public static func reduce(_ state: inout CostDrillDownState, event: CostDrillDownEvent) -> [CostDrillDownEffect] {
-        switch event {
-        case .toggle(let rawTarget):
-            guard let normalized = rawTarget.normalized else { return [] }
-            if state.phase.activeTarget?.identityKey == normalized.identityKey {
-                state.collapseAndCancelIfLoading()
-                return []
-            }
-            let gen = state.beginLoading(normalized)
-            return [.fetchSessions(target: normalized, generation: gen)]
-
-        case .resultsLoaded(let gen, let targetKey, let sessions):
-            guard case .loading(let activeTarget, let activeGen) = state.phase,
-                  gen == activeGen,
-                  gen == state.generation,
-                  targetKey == activeTarget.identityKey else {
-                return []
-            }
-            if !sessions.isEmpty {
-                state.setResolvedPhase(.loaded(target: activeTarget, sessions: Array(sessions.prefix(maxSessions))))
-            } else if activeTarget.expectedCostUSD > 0.0001 {
-                state.setResolvedPhase(.prunedArchiveOnly(target: activeTarget))
-            } else {
-                state.setResolvedPhase(.empty(target: activeTarget))
-            }
-            return []
-
-        case .activateSession(let id, let isPlayable):
-            guard isPlayable, let trimmed = CoreKit.nonEmpty(id) else { return [] }
-            state.collapseAndCancelIfLoading()
-            return [.openReplay(missionId: trimmed)]
-
-        case .collapse:
-            guard state.isExpanded else { return [] }
-            state.collapseAndCancelIfLoading()
-            return []
-
-        case .syncScope(let nextScope):
-            guard nextScope != state.scope else { return [] }
-            state.updateScopeAndCollapse(nextScope)
-            return []
-        }
-    }
-}
-
 // MARK: - Pila inspection
-
-/// Only the translucent hover ink is bounded by civil Now. Recorded marks
-/// and six-hour guides have no time cutoff, including on 25-hour days.
-enum PilaTapeOverlay {
-    static func highlight(hour: Int?, now: PilaTimeNowMarkerLayout?, width: Double) -> Range<Double>? {
-        guard let hour, (0..<24).contains(hour), width.isFinite, width > 0 else { return nil }
-        let start = Double(hour) / 24
-        let end = min(Double(hour + 1) / 24, now?.fraction ?? 1)
-        guard end > start else { return nil }
-        return (width * start)..<(width * end)
-    }
-}
 
 /// A gap changes the inspected span, never the explicitly inspected track.
 enum PilaReplayInspection {
@@ -1893,23 +1827,97 @@ struct PilaPreviewReveal: Equatable, Sendable {
                enabled: Set<AgentSource>, epoch: UInt64, current: LiveSourceVisibility) -> SessionDeckEvent? {
         let key = fingerprint.key
         let row = LiveRowKey.delegation(key)
-        guard visibility == current, current.active.isSubset(of: enabled),
+        guard visibility.sameSelection(as: current), current.active.isSubset(of: enabled),
               projection.filter == filter, fingerprint.sourceAuthEpoch == epoch,
               let owner = fingerprint.parentSessionKey, enabled.contains(owner.source),
               let item = resolution.itemByKey[key], item.childSource == key.childSource,
               fingerprint.matches(item), PilaLiveAlert.child(item) != nil,
               projection.visibleDelegationKeys.contains(key), projection.delegationByKey[key] == item,
               projection.parentKeyByRowKey[row] == owner else { return nil }
+        let moved = projection.passthroughByKey[key]?.parentSessionKey == owner
         if let parent {
             guard parent == owner, current.active.contains(parent.source),
                   projection.visibleRootKeys.contains(parent),
-                  projection.rootGroupByKey[parent]?.visibleChildren.contains(item) == true else { return nil }
+                  moved || projection.rootGroupByKey[parent]?.visibleChildren.contains(item) == true else { return nil }
         } else {
-            guard current.active.contains(item.childSource), !current.active.contains(owner.source),
-                  projection.passthroughByKey[key]?.parentSessionKey == owner else { return nil }
+            // A status filter can hide a selected parent too. Its authorized
+            // child remains actionable even when the parent has no visible row.
+            guard moved, !projection.visibleRootKeys.contains(owner),
+                  current.active.contains(item.childSource) || current.active.contains(owner.source) else { return nil }
         }
         // A parent can expose its own manifest without access to the external ledger.
         guard enabled.contains(item.childSource) || item.kind != .matchedLive else { return nil }
-        return .revealDelegation(key, parentKey: parent, isCurrentlyVisible: true)
+        return .revealDelegation(key, parentKey: moved ? nil : parent, isCurrentlyVisible: true)
+    }
+}
+
+/// Capture the rendered identity before a mouse, keyboard or VoiceOver
+/// callback can outlive its scan. Verify against the latest authorized rows.
+struct PilaRowActivation: Equatable, Sendable {
+    let row: LiveRowKey
+    let epoch: UInt64
+    let filter: SessionStatusFilter
+    let visibility: LiveSourceVisibility
+    let fingerprint: DelegationActionFingerprint?
+    let wasPrimary: Bool
+
+    init(row: LiveRowKey, projection: LiveProjection, epoch: UInt64, visibility: LiveSourceVisibility) {
+        self.row = row
+        self.epoch = epoch
+        self.filter = projection.filter
+        self.visibility = visibility
+        self.wasPrimary = projection.pilaAttentionKeys.first == row
+        self.fingerprint = projection.pilaItem(for: row).map {
+            DelegationActionFingerprint(item: $0, sourceAuthEpoch: epoch)
+        }
+    }
+
+    func event(in projection: LiveProjection, resolution: DelegationResolution, enabled: Set<AgentSource>,
+               epoch: UInt64, current: LiveSourceVisibility, expanded: DelegationKey?) -> SessionDeckEvent? {
+        guard self.epoch == epoch, visibility.sameSelection(as: current), current.active.isSubset(of: enabled),
+              filter == projection.filter, projection.orderedRowKeys.contains(row),
+              !wasPrimary || projection.pilaAttentionKeys.first == row else { return nil }
+        let item = projection.pilaItem(for: row)
+        if let fingerprint {
+            guard let item, item.childSource == fingerprint.key.childSource, fingerprint.matches(item),
+                  resolution.itemByKey[item.key] == item,
+                  enabled.contains(item.childSource) || item.kind != .matchedLive else { return nil }
+        } else if item != nil { return nil }
+
+        switch row {
+        case .root(let key):
+            guard current.active.contains(key.source), projection.visibleRootKeys.contains(key),
+                  resolution.orphanBySessionKey[key] == item else { return nil }
+        case .delegation(let key):
+            guard let item, let fingerprint, let owner = item.parentSessionKey,
+                  projection.visibleDelegationKeys.contains(key), projection.parentKeyByRowKey[row] == owner,
+                  enabled.contains(owner.source), current.active.contains(owner.source) ||
+                  (current.active.contains(item.childSource) && projection.passthroughByKey[key] != nil) else { return nil }
+            if wasPrimary && expanded != key {
+                let request = PilaPreviewReveal(fingerprint: fingerprint,
+                    parent: projection.visibleRootKeys.contains(owner) ? owner : nil, visibility: visibility, filter: filter)
+                return request.event(in: projection, resolution: resolution, enabled: enabled, epoch: epoch, current: current)
+            }
+        case .more(let parent):
+            guard current.active.contains(parent.source) else { return nil }
+        }
+        return .activateRow(row, projection: projection)
+    }
+}
+
+private extension LiveSourceVisibility {
+    // Publishing a poll retires wait-age baselines without changing selection.
+    func sameSelection(as other: Self) -> Bool {
+        generation == other.generation && active == other.active
+    }
+}
+
+private extension LiveProjection {
+    func pilaItem(for row: LiveRowKey) -> DelegationItem? {
+        switch row {
+        case .root(let key): rootGroupByKey[key]?.orphanDelegation
+        case .delegation(let key): delegationByKey[key]
+        case .more: nil
+        }
     }
 }

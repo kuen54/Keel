@@ -421,3 +421,127 @@ struct QuotaStateTests {
         #expect(noiseProj.willExhaustBeforeReset == false)
     }
 }
+
+extension QuotaStateTests {
+    @Test("Plan blocks retries only before the 429 deadline, both with and without usable data")
+    func pilaPlanRetryDeadline() throws {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let deadline = now.addingTimeInterval(60)
+        let usage = PlanQuotaSnapshot(fiveHour: .init(label: "5h", utilization: 45, resetsAt: now.addingTimeInterval(600)))
+        func summary(_ phase: QuotaPhase<PlanQuotaSnapshot>) -> PlanSourceSummary {
+            PlanSummaryBuilder.buildSourceSummary(source: .antigravity, phase: phase,
+                                                   burnProjector: QuotaBurnProjector(), now: now)
+        }
+        let ready = summary(.ready(snapshot: usage, source: .offlineCache, updatedAt: now,
+                                   notice: .rateLimited(retryAt: deadline)))
+        #expect(ready.status == .ready && ready.activeWindows.count == 1)
+        let failed = summary(.failed(error: .rateLimited, retryAt: deadline))
+        for source in [ready, failed] {
+            let state = try #require(PilaPlanFailure(source))
+            #expect(state.coolingDown(at: now))
+            #expect(!state.coolingDown(at: deadline))
+            #expect(!state.coolingDown(at: deadline.addingTimeInterval(1)))
+        }
+        for error in [CoreQuotaError.rateLimited, .decodeFailure, .networkFailure, .unauthorized] {
+            let stale = summary(.ready(snapshot: usage, source: .live, updatedAt: now, notice: .staleError(error)))
+            #expect(stale.status == .ready && stale.activeWindows.count == 1)
+            let failure = try #require(PilaPlanFailure(stale))
+            #expect(failure.error == error && !failure.coolingDown(at: now))
+        }
+        #expect(PilaPlanFailure(summary(.noAccount)) == nil)
+        #expect(PilaPlanFailure(summary(.loading)) == nil)
+    }
+}
+
+extension QuotaStateTests {
+    @Test("Only observed primary windows compete for the gauge; ties use duration then provider order")
+    func pilaGaugeTieBreaksAndStaleGuard() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        func window(_ id: String, _ balance: Int, _ duration: TimeInterval?,
+                    observation: PlanWindowObservation = .observed) -> PlanWindowSummary {
+            PlanWindowSummary(id: id, source: .codex, poolKind: .codexScoped, poolId: id,
+                              slot: 0, trackKey: id, label: id, durationSeconds: duration, durationTag: nil,
+                              isMain: false, observation: observation, usedPercent: 100 - balance,
+                              remainingPercent: observation == .observed ? balance : nil,
+                              resetAt: nil, sampledAt: now, pace: nil, burnProjection: nil)
+        }
+        func column(_ active: [PlanWindowSummary], status: PlanSourceRowStatus = .ready,
+                    expired: [PlanWindowSummary] = [], single: Bool = false) -> PilaPlanColumn {
+            let source = PlanSourceSummary(source: .codex, status: status, isRefreshing: false,
+                                           isOfflineCached: false, notice: .none, planTier: "Plus", updatedAt: now,
+                                           activeWindows: active, expiredWindows: expired)
+            return PilaPlanColumn(source, isSingleSource: single, now: now)
+        }
+        let short = window("5h", 60, 18_000)
+        let weekly = window("7d", 60, 604_800)
+        let tight = window("tight", 40, 604_800)
+        let low = window("low", 4, 18_000)
+        let unknown = window("unknown", 60, nil)
+        let tied = window("tied", 60, 18_000)
+        let expired = window("expired", 99, 18_000, observation: .staleExpired)
+        #expect(column([weekly, short]).upper == [short])
+        #expect(column([unknown, short]).upper == [short])
+        #expect(column([tied, short]).upper == [tied])
+        #expect(column([short, tied]).upper == [short])
+        let pooled = column([short, tight, low, low])
+        #expect(pooled.upper == [tight])
+        #expect(pooled.lower == [short, low])
+        #expect(pooled.needsAttention(at: now))
+        let solo = column([short, weekly, short], single: true)
+        #expect(solo.upper == [short, weekly])
+        #expect(solo.lower.isEmpty && solo.hidden == 0)
+        let stale = column([], status: .staleExpired, expired: [expired])
+        #expect(stale.upper.isEmpty && stale.lower.isEmpty && !stale.canExpand)
+        #expect(stale.action(at: now) == .refresh)
+        #expect(PilaPlanDeck([stale.summary], now: now).lamp == .warning)
+        #expect(column([expired], status: .staleExpired).upper.isEmpty)
+        let cached = column([weekly], status: .staleExpired, expired: [expired])
+        #expect(cached.upper == [weekly] && cached.showsCacheBadge && !cached.canExpand)
+    }
+
+    @Test("Tri-gauge exception links never compete with the expand hit target")
+    func pilaColumnActions() {
+        let now = Date(timeIntervalSince1970: 1_800_500_000)
+        let deadline = now.addingTimeInterval(900)
+        let usage = PlanQuotaSnapshot(fiveHour: .init(label: "5h", utilization: 20, resetsAt: deadline))
+        func make(_ source: AgentSource, _ phase: QuotaPhase<PlanQuotaSnapshot>) -> PlanSourceSummary {
+            PlanSummaryBuilder.buildSourceSummary(source: source, phase: phase,
+                                                  burnProjector: .init(), now: now)
+        }
+        let loading = make(.antigravity, .loading)
+        let unobserved = make(.codex, .ready(snapshot: .init(), source: .live, updatedAt: now, notice: .none))
+        let failed = make(.claudeCode, .failed(error: .rateLimited, retryAt: deadline))
+        let waiting = PilaPlanDeck([loading, unobserved], now: now)
+        #expect(waiting.lamp == .none && waiting.lamp.candidate == nil)
+        #expect(waiting.columns.allSatisfy { !$0.canExpand && $0.action(at: now) == nil })
+        let cooling = PilaPlanDeck([loading, unobserved, failed], now: now)
+        #expect(cooling.lamp == .warning && PilaPlanGrid(cooling).actionHeight == 0)
+        let elapsed = PilaPlanDeck([loading, unobserved, failed], now: deadline)
+        #expect(elapsed.columns[2].action(at: deadline) == .retry)
+        #expect(!elapsed.columns[2].canExpand)
+        #expect(PilaPlanGrid(elapsed).actionHeight == 24)
+        let offline = make(.antigravity, .ready(snapshot: usage, source: .offlineCache, updatedAt: now,
+                                                notice: .staleError(.networkFailure)))
+        let deck = PilaPlanDeck([offline, unobserved, failed], now: now)
+        let first = deck.columns[0]
+        #expect(first.canExpand && first.action(at: now) == .retry)
+        #expect(first.upper.first?.pilaRemaining == 80 && first.showsCacheBadge)
+        let grid = PilaPlanGrid(deck)
+        #expect(grid.mainHeight == 34 + 88 + 51 + 34)
+        #expect(grid.height - grid.actionHeight == grid.mainHeight && grid.actionHeight == 24)
+        let refreshing = make(.antigravity, .ready(snapshot: usage, source: .live, updatedAt: now,
+                                                   notice: .staleError(.decodeFailure), isRefreshing: true))
+        let busy = PilaPlanDeck([refreshing, unobserved], now: now)
+        #expect(busy.columns[0].showsCacheBadge && busy.columns[0].canExpand)
+        #expect(busy.lamp == .warning && PilaPlanGrid(busy).actionHeight == 0)
+        for phase in [QuotaPhase<PlanQuotaSnapshot>.noAccount, .failed(error: .unauthorized, retryAt: nil),
+                      .failed(error: .networkFailure, retryAt: nil), .failed(error: .decodeFailure, retryAt: nil)] {
+            let problem = make(.antigravity, phase)
+            let failedDeck = PilaPlanDeck([problem, unobserved], now: now)
+            #expect(failedDeck.lamp == .warning)
+            #expect(!failedDeck.columns[0].canExpand)
+            let refresh = problem.status == .noAccount || phase.error == .unauthorized
+            #expect(failedDeck.columns[0].action(at: now) == (refresh ? .refresh : .retry))
+        }
+    }
+}

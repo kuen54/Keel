@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -13,7 +14,7 @@ class UsageStore: ObservableObject {
     @Published var selectedTab: DisplayTab = .cost {
         didSet {
             guard selectedTab != oldValue else { return }
-            if isPlanAuthDisclosureExpanded { isPlanAuthDisclosureExpanded = false }
+            updatePlanExpansion(.close)
             syncActiveLoadingFlag()
             syncCostDrillDownScope()
             if selectedTab == .cost { refreshGitOutcomesIfNeeded() }
@@ -44,7 +45,9 @@ class UsageStore: ObservableObject {
     @Published private(set) var currentTimeHasEstimatedDuration = false
     @Published private(set) var historicalTimeHasMergedOverlaps = false
     @Published private(set) var historicalTimeHasEstimatedDuration = false
-    @Published private(set) var deviceScopeRevision: UInt64 = 0
+    @Published private(set) var deviceScopeRevision: UInt64 = 0 {
+        didSet { if oldValue != deviceScopeRevision { syncPilaDayScope() } }
+    }
     @Published private(set) var yearTimeDataRevision: UInt64 = 0
     @Published private(set) var monthDataRevision: UInt64 = 0
     @Published private(set) var specimenYearProjection: YearTimeProjection?
@@ -65,10 +68,19 @@ class UsageStore: ObservableObject {
     }
     @Published var menuBarMetric: MenuBarMetricPreference = .followTab
     @Published var globalHotkeyEnabled = true
+    let pilaEscape = PilaEscapeStackBox()
+    @Published private var planExpansion = PlanExpansionState()
+    @Published var pilaIncreasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    private var pilaContrastObserver: NSObjectProtocol?
+
     @Published var themePreset: TelemetryThemePreset = .monolith
     @Published var visualMode: TelemetryVisualMode = .instrument {
         didSet {
-            if oldValue != visualMode && !expandedPlanSources.isEmpty { expandedPlanSources.removeAll() }
+            if oldValue != visualMode {
+                if oldValue == .pila || visualMode == .pila { handlePilaPanelClosed() }
+                syncPilaDayScope()
+                syncPilaUsageEscape()
+            }
         }
     }
     @Published var craftPreferences: CraftPreferences = .default
@@ -88,18 +100,22 @@ class UsageStore: ObservableObject {
                 }
                 panelOpenStaggerWorkItem = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
-            } else if isPlanAuthDisclosureExpanded {
-                isPlanAuthDisclosureExpanded = false
+            } else {
+                handlePilaPanelClosed()
             }
         }
     }
-    @Published var costDrillDown = CostDrillDownState()
+    @Published var costDrillDown = CostDrillDownState() {
+        didSet { if costDrillDown.isExpanded != oldValue.isExpanded { syncPilaUsageEscape() } }
+    }
+    @Published private var pilaDay: PilaDayInspection? {
+        didSet { if oldValue?.target != pilaDay?.target { syncPilaUsageEscape() } }
+    }
     @Published var workspaceGitOutcomes: [String: WorkspaceGitOutcome] = [:]
     @Published private(set) var dataSources: DataSourceSelectionState {
         didSet {
-            if !expandedPlanSources.isSubset(of: dataSources.activeSources) {
-                expandedPlanSources.formIntersection(dataSources.activeSources)
-            }
+            if oldValue.effectiveUsageSources != dataSources.effectiveUsageSources { syncPilaDayScope() }
+            if oldValue.activeSources != dataSources.activeSources { updatePlanExpansion(.sourcesChanged) }
         }
     }
     @Published private(set) var detectedLocalSources: Set<AgentSource> = []
@@ -119,7 +135,6 @@ class UsageStore: ObservableObject {
     @Published var quotaRetryAt: Date?
     @Published private(set) var quotaBurnStore = MultiSourceQuotaBurnStore()
     @Published private(set) var quotaClockRevision: UInt64 = 0
-    @Published var isPlanAuthDisclosureExpanded = false
     var onRefreshTriggered: ((Date) -> Void)?
 
     struct ScannerHooks: @unchecked Sendable {
@@ -482,7 +497,7 @@ class UsageStore: ObservableObject {
 
     private func calYear(_ d: Date? = nil) -> Int { currentCalendarIdentity(now: d).year }
     private func ymKey(_ y: Int, _ m: Int) -> String { String(format: "%04d-%02d", y, m) }
-    private func assign<T: Equatable>(_ kp: ReferenceWritableKeyPath<UsageStore, T>, _ v: T) { if self[keyPath: kp] != v { self[keyPath: kp] = v } }
+    func assign<T: Equatable>(_ kp: ReferenceWritableKeyPath<UsageStore, T>, _ v: T) { if self[keyPath: kp] != v { self[keyPath: kp] = v } }
 
     func isCurrentMonth(year: Int, month: Int, now: Date? = nil) -> Bool {
         let cal = currentCalendarIdentity(now: now)
@@ -1311,11 +1326,35 @@ class UsageStore: ObservableObject {
         dataSources.orderedActiveSources.map { planSourceSummary(for: $0, now: now) }
     }
 
-    @Published private(set) var expandedPlanSources: Set<AgentSource> = []
+    var expandedPlanSources: Set<AgentSource> { planExpansion.overflows }
+
+    var pilaPlanPrimarySource: AgentSource? {
+        get { planExpansion.detail }
+        set { updatePlanExpansion(.select(newValue)) }
+    }
+
+    var isPlanAuthDisclosureExpanded: Bool {
+        get { planExpansion.login }
+        set { updatePlanExpansion(.disclose(newValue)) }
+    }
 
     func togglePlanOverflow(for source: AgentSource) {
-        guard visualMode == .pila, dataSources.activeSources.contains(source) else { return }
-        expandedPlanSources.formSymmetricDifference([source])
+        updatePlanExpansion(.toggleOverflow(source))
+    }
+
+    func updatePlanExpansion(_ event: PlanExpansionState.Event) {
+        var next = planExpansion
+        next.apply(event, active: dataSources.activeSources, mode: visualMode, onPlan: selectedTab == .subscription)
+        guard next != planExpansion else { return }
+        let changes = next.changes(from: planExpansion)
+        planExpansion = next
+        for layer in changes.remove { pilaEscape.remove(id: layer.id) }
+        guard visualMode == .pila else { return }
+        for layer in changes.push {
+            pilaEscape.push(id: layer.id, ownerTrack: "track-b") { [weak self] in
+                self?.updatePlanExpansion(.dismiss(layer))
+            }
+        }
     }
 
     // Share structural snapshots until data changes or a time boundary invalidates them.
@@ -1617,6 +1656,12 @@ class UsageStore: ObservableObject {
             self?.scannerQueue.async(execute: item)
             return item
         }
+        pilaContrastObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            let increased = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            if self?.pilaIncreasedContrast != increased { self?.pilaIncreasedContrast = increased }
+        }
         if !skipInitialSystemProbes {
             tzObserver = NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
                 self?.handleTimeZoneChanged()
@@ -1673,6 +1718,7 @@ class UsageStore: ObservableObject {
     deinit {
         panelOpenStaggerWorkItem?.cancel()
         codexExpiryWorkItem?.cancel()
+        if let pilaContrastObserver { NSWorkspace.shared.notificationCenter.removeObserver(pilaContrastObserver) }
         if let tzObserver { NotificationCenter.default.removeObserver(tzObserver) }
         cancelAllPendingScanWorkItems()
     }
@@ -1708,7 +1754,33 @@ class UsageStore: ObservableObject {
         )
     }
 
+    private var pilaDayScope: PilaDayScope {
+        PilaDayScope(range: currentDrillDownScope, sources: dataSources.effectiveUsageSources,
+                     deviceRevision: deviceScopeRevision, today: currentCalendarIdentity().localDayKey)
+    }
+
+    var pilaPinnedDay: String? {
+        guard let pilaDay, pilaDay.scope == pilaDayScope else { return nil }
+        return pilaDay.target
+    }
+
+    private func syncPilaDayScope() {
+        guard let pilaDay else { return }
+        if visualMode != .pila || pilaDay.scope != pilaDayScope { self.pilaDay = nil }
+    }
+
+    private func syncPilaUsageEscape() {
+        let usage = visualMode == .pila && (selectedTab == .cost || selectedTab == .tokens)
+        pilaEscape.setUsage(.pinnedDay, active: usage && pilaPinnedDay != nil) { [weak self] in
+            self?.pilaDay = nil
+        }
+        pilaEscape.setUsage(.drillDown, active: usage && costDrillDown.isExpanded) { [weak self] in
+            self?.collapseDrillDown()
+        }
+    }
+
     private func syncCostDrillDownScope() {
+        syncPilaDayScope()
         var next = costDrillDown
         _ = CostDrillDownMachine.reduce(&next, event: .syncScope(currentDrillDownScope))
         drillDownGenBox.set(next.generation)
@@ -1719,6 +1791,19 @@ class UsageStore: ObservableObject {
         let maxDay = AppDate.daysInMonth(year: viewingYear, month: viewingMonth) ?? 31
         guard day >= 1 && day <= maxDay else { return }
         let dateStr = daily?.dateString ?? String(format: "%04d-%02d-%02d", viewingYear, viewingMonth, day)
+        if visualMode == .pila {
+            let scope = pilaDayScope
+            guard dateStr == AppDate.formatDayKey(year: viewingYear, month: viewingMonth, day: day),
+                  dateStr <= scope.today else { return }
+            var inspection = pilaDay ?? PilaDayInspection(scope: scope)
+            inspection.syncScope(scope)
+            inspection.toggleDay(dateStr)
+            pilaDay = inspection.target == nil ? nil : inspection
+            if inspection.target == nil {
+                collapseDrillDown()
+                return
+            }
+        }
         dispatchDrillDown(.toggle(.day(dateString: dateStr, day: day, expectedCostUSD: daily?.cost ?? 0)))
     }
 
@@ -2080,10 +2165,6 @@ class UsageStore: ObservableObject {
                 refreshGitOutcomesIfNeeded(force: false)
             }
             bumpSpecimenRevision()
-        }
-
-        if !next.isEnabled(.codex) && isPlanAuthDisclosureExpanded {
-            isPlanAuthDisclosureExpanded = false
         }
 
         if next.enabledSources != prev.enabledSources {
@@ -2603,6 +2684,7 @@ class UsageStore: ObservableObject {
         let prevCal = lastObservedCalendar
         guard nextCal != prevCal else { return false }
         lastObservedCalendar = nextCal
+        syncPilaDayScope()
         invalidatePublishedGitOutcomes()
 
         if nextCal.timeZoneId != prevCal.timeZoneId {

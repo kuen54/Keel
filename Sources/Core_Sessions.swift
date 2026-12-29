@@ -4518,11 +4518,12 @@ extension PilaLivePathInput {
             let fingerprint = DelegationActionFingerprint(item: item, sourceAuthEpoch: sourceAuthEpoch)
             // A selected parent owns its whole tree, including manifest-only
             // children. Standalone relay rows require a selected child source.
-            guard activeSources.contains(parent?.source ?? item.childSource),
+            let owner = parent ?? projection.passthroughByKey[item.key]?.parentSessionKey
+            guard let owner, activeSources.contains(owner.source) || (parent == nil && activeSources.contains(item.childSource)),
                   item.childSource == item.key.childSource, item.round == item.key.round,
                   projection.visibleDelegationKeys.contains(item.key),
                   projection.parentKeyByRowKey[row] == item.parentSessionKey,
-                  item.parentSessionKey == (parent ?? projection.passthroughByKey[item.key]?.parentSessionKey),
+                  item.parentSessionKey == owner,
                   let current = projection.delegationByKey[item.key], fingerprint.matches(current) else { return nil }
             let alert = PilaLiveAlert.child(item)
             let origin = scope.origin(item.wait, for: item.visibilitySources)
@@ -4557,6 +4558,17 @@ extension PilaLivePathInput {
                          status: status, urgent: alert != nil)
         }
 
+        guard scope.active == activeSources else { return nil }
+        if let first = projection.pilaAttentionKeys.first {
+            switch first {
+            case .root(let key): return projection.rootGroupByKey[key].flatMap(root)
+            case .delegation(let key):
+                guard let row = projection.passthroughByKey[key] else { return nil }
+                let parent = projection.visibleRootKeys.contains(row.parentSessionKey) ? row.parentSessionKey : nil
+                return child(row.item, parent: parent)
+            case .more: return nil
+            }
+        }
         if let group = projection.attentionGroups.first { return root(group) }
         if let row = projection.attentionPassthroughRows.first { return child(row.item, parent: nil) }
         for section in projection.workspaceSections {

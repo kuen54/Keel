@@ -18,7 +18,6 @@ NATIVE_SCANNER_IO_SWIFT = REPO_ROOT / "Sources" / "NativeUsageScanner.swift"
 PACKAGE_SWIFT = REPO_ROOT / "Package.swift"
 INFO_PLIST = REPO_ROOT / "Info.plist"
 QUOTA_SERVICE_SWIFT = REPO_ROOT / "Sources" / "QuotaService.swift"
-LOCALIZATION_SWIFT = REPO_ROOT / "Sources" / "Localization.swift"
 
 
 def _load_analyze_usage():
@@ -182,77 +181,76 @@ class TestCrossLanguageParity(unittest.TestCase):
             )
 
     def test_localization_key_and_format_parity(self) -> None:
-        src = LOCALIZATION_SWIFT.read_text(encoding="utf-8")
-        marker = "let i18n: [AppLanguage: [String: String]] = ["
-        self.assertIn(marker, src)
-        body = src.split(marker, 1)[1]
-
-        locale_names = ("en", "zhHans", "zhHant", "ja")
-        locales: Dict[str, Dict[str, str]] = {}
-        current_locale = None
-        locale_start_re = re.compile(r"^\s*\.(en|zhHans|zhHant|ja):\s*\[\s*$")
-        locale_end_re = re.compile(r"^\s*\],\s*$")
-        entry_re = re.compile(r'^\s*"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)",?\s*$')
-
-        for raw_line in body.splitlines():
-            if current_locale is None:
-                m_start = locale_start_re.match(raw_line)
-                if m_start:
-                    current_locale = m_start.group(1)
-                    self.assertNotIn(current_locale, locales, msg=f"Duplicate locale .{current_locale}")
-                    locales[current_locale] = {}
-                continue
-
-            if locale_end_re.match(raw_line):
-                current_locale = None
-                continue
-
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("//"):
-                continue
-
-            m_entry = entry_re.match(raw_line)
-            self.assertIsNotNone(
-                m_entry,
-                msg=f"Unparseable Localization.swift line in .{current_locale}: {raw_line!r}",
-            )
-            assert m_entry is not None
-            key, val = m_entry.group(1), m_entry.group(2)
-            self.assertNotIn(key, locales[current_locale], msg=f"Duplicate key {key!r} in .{current_locale}")
-            locales[current_locale][key] = val
-
-        self.assertEqual(set(locales.keys()), set(locale_names))
-        en_map = locales["en"]
-        self.assertGreater(len(en_map), 100)
-
+        sources = REPO_ROOT / "Sources"
+        marker = re.compile(r"^[ \t]*let i18n\w*: \[AppLanguage: \[String: String\]\] = \[", re.MULTILINE)
+        locale_names = {"en", "zhHans", "zhHant", "ja"}
+        # Read only dictionary literals. Keep escaped quotes, brackets and // inside strings intact.
+        string = r'"((?:\\.|[^"\\])*)"'
+        skip = re.compile(r"(?:\s+|,|//[^\n]*)*")
+        locale_re = re.compile(r"\.(\w+)\s*:\s*\[\s*(:\s*\])?")
+        entry_re = re.compile(rf"{string}\s*:\s*{string}")
         spec_re = re.compile(r"%%|%(?:\d+\$)?[-+ #0]*(?:\d+)?(?:\.\d+)?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSp]")
-        for loc in ("zhHans", "zhHant", "ja"):
-            loc_map = locales[loc]
-            self.assertEqual(
-                set(loc_map.keys()),
-                set(en_map.keys()),
-                msg=(
-                    f"Key mismatch in .{loc}: "
-                    f"missing={sorted(set(en_map.keys()) - set(loc_map.keys()))}, "
-                    f"extra={sorted(set(loc_map.keys()) - set(en_map.keys()))}"
-                ),
-            )
-            for key, en_val in en_map.items():
-                en_specs = spec_re.findall(en_val)
-                loc_specs = spec_re.findall(loc_map[key])
-                self.assertEqual(
-                    loc_specs,
-                    en_specs,
-                    msg=f"Format specifier mismatch for key {key!r} in .{loc}: {loc_specs!r} != {en_specs!r}",
-                )
 
-        # Ensure every literal loc("...") call across Sources/*.swift resolves in Localization.swift
-        loc_call_re = re.compile(r'\bloc\("([^"]+)"\)')
-        for p in sorted((REPO_ROOT / "Sources").glob("*.swift")):
-            if p.name == "Localization.swift":
+        def parse_table(src: str, start: int, name: str) -> Dict[str, Dict[str, str]]:
+            locales: Dict[str, Dict[str, str]] = {}
+            current = None
+            pos = start
+            while True:
+                pos = skip.match(src, pos).end()
+                if src.startswith("]", pos):
+                    if current is None:
+                        return locales
+                    current = None
+                    pos += 1
+                    continue
+
+                pattern = locale_re if current is None else entry_re
+                match = pattern.match(src, pos)
+                if not match:
+                    self.fail(f"Unparseable {name} near {src[pos:pos + 80]!r}")
+                pos = match.end()
+                if current is None:
+                    locale, empty = match.groups()
+                    self.assertNotIn(locale, locales, f"Duplicate locale .{locale} in {name}")
+                    locales[locale] = {}
+                    if not empty:
+                        current = locale
+                else:
+                    key, value = match.groups()
+                    self.assertNotIn(key, locales[current], f"Duplicate key {key!r} in {name} .{current}")
+                    locales[current][key] = value
+
+        owners: Dict[str, str] = {}
+        for path in sorted(sources.glob("Localization*.swift")):
+            src = path.read_text(encoding="utf-8")
+            tables = list(marker.finditer(src))
+            self.assertTrue(tables, f"No localization table in {path.name}")
+            for table in tables:
+                line = src.count("\n", 0, table.start()) + 1
+                name = f"{path.name}:{line}"
+                locales = parse_table(src, table.end(), name)
+                self.assertEqual(set(locales), locale_names, f"Missing or unexpected locale in {name}")
+                en_map = locales["en"]
+                for key in en_map:
+                    self.assertNotIn(key, owners, f"Duplicate key {key!r} in {name} and {owners.get(key)}")
+                    owners[key] = name
+                for locale in ("zhHans", "zhHant", "ja"):
+                    translations = locales[locale]
+                    self.assertEqual(set(translations), set(en_map), f"Key mismatch in {name} .{locale}")
+                    for key, value in en_map.items():
+                        self.assertEqual(
+                            spec_re.findall(translations[key]),
+                            spec_re.findall(value),
+                            f"Format specifier mismatch for {key!r} in {name} .{locale}",
+                        )
+
+        self.assertGreater(len(owners), 100)
+        loc_call_re = re.compile(rf'\bloc\(\s*{string}\s*\)')
+        for path in sorted(sources.glob("*.swift")):
+            if path.name.startswith("Localization"):
                 continue
-            for key in loc_call_re.findall(p.read_text(encoding="utf-8")):
-                self.assertIn(key, en_map, msg=f"Missing Localization.swift key {key!r} referenced in {p.name}")
+            for key in loc_call_re.findall(path.read_text(encoding="utf-8")):
+                self.assertIn(key, owners, f"Missing localization key {key!r} referenced in {path.name}")
 
     def test_app_layer_uses_core_sources_no_split_brain(self) -> None:
         app_sources = "\n".join(

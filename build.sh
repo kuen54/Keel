@@ -79,6 +79,10 @@ cp "$BUILD_DIR/$APP_NAME"   "$APP_BUNDLE/Contents/MacOS/"
 cp "$SCRIPT_DIR/Info.plist"  "$APP_BUNDLE/Contents/"
 cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
 
+bash "$SCRIPT_DIR/scripts/verify_fonts.sh"
+mkdir -p "$APP_BUNDLE/Contents/Resources/Fonts"
+cp "$SCRIPT_DIR"/Resources/Fonts/* "$APP_BUNDLE/Contents/Resources/Fonts/"
+
 # Zero-Python bundle guard: fail the build if any .py file slips into the .app bundle
 BUNDLED_PY="$(find "$APP_BUNDLE" -name '*.py' -print)"
 if [ -n "$BUNDLED_PY" ]; then

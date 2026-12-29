@@ -32,6 +32,7 @@ final class NotchPanel: FloatingOverlayPanel {
     var isInteractive = false
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel, .utilityWindow, .hudWindow], backing: .buffered, defer: false)
+        autorecalculatesKeyViewLoop = true
         hasShadow = false
         appearance = NSAppearance(named: .darkAqua)
         level = .screenSaver
@@ -267,7 +268,7 @@ final class NotchController: NSObject {
         inst.vm.onRequestClose = { [weak self, weak inst] in if let i = inst { self?.dispatch(i, event: .explicitClose) } }
         panel.onCancelOperation = { [weak self, weak inst] in
             guard let self = self, let i = inst else { return }
-            if !self.store.dismissActiveDrillDownIfNeeded() { self.dispatch(i, event: .escapePressed) }
+            if !self.store.handlePilaEscape() { self.dispatch(i, event: .escapePressed) }
         }
         inst.vm.onGeometryChanged = { [weak self, weak inst] in
             guard let self = self, let i = inst else { return }

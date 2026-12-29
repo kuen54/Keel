@@ -4716,7 +4716,7 @@ public enum ReplaySpeed: Double, CaseIterable, Equatable, Sendable {
         }
     }
 }
-public enum ReplayPlayPhase: Equatable, Sendable { case paused, playing, scrubbing(wasPlaying: Bool) }
+public enum ReplayPlayPhase: Equatable, Sendable { case paused, playing, occluded, scrubbing(wasPlaying: Bool) }
 public enum ReplayHapticCue: Equatable, Sendable { case playToggle, scrubDetent, anomalyEnter, stepEvent, speedChange }
 // First element after a closed interval endpoint.
 func replayUpperBound<T>(_ array: [T], at seconds: Double, start: (T) -> Double) -> Int {
@@ -4757,6 +4757,28 @@ public struct ReplayScrubIndex: Equatable, Sendable {
     }
 }
 
+public enum ReplayScrubCommand: Equatable, Sendable {
+    case start, end, step(forward: Bool, coarse: Bool)
+
+    func progress(from current: Double) -> Double {
+        switch self {
+        case .start: return 0
+        case .end: return 1
+        case .step(let forward, let coarse):
+            let step = coarse ? 0.10 : 0.01
+            return CoreKit.clamp01(CoreKit.clamp01(current) + (forward ? step : -step))
+        }
+    }
+}
+
+struct ReplayPlaybackGate: Equatable, Sendable {
+    let enabled, isWindowVisible, reduceMotion, usesPila: Bool
+    var isActive: Bool { enabled && isWindowVisible }
+    var event: ReplayPlaybackEvent {
+        .setActive(isActive, reduceMotion: reduceMotion, occluded: enabled && !isWindowVisible)
+    }
+}
+
 public enum ReplayPlaybackEvent: Equatable, Sendable {
     case syncTimeline(id: String, durationSec: Double, suggestedProgress: Double, pinnedMissionId: String? = nil)
     case seekToProgress(Double, timelineId: String, durationSec: Double)
@@ -4768,7 +4790,7 @@ public enum ReplayPlaybackEvent: Equatable, Sendable {
     }
 
     case endScrub(isActive: Bool, reduceMotion: Bool), tick(dt: Double, timeline: ReplayTimeline, isActive: Bool, reduceMotion: Bool)
-    case stepPrev(timeline: ReplayTimeline), stepNext(timeline: ReplayTimeline), cycleSpeed, setSpeed(ReplaySpeed), setActive(Bool, reduceMotion: Bool)
+    case stepPrev(timeline: ReplayTimeline), stepNext(timeline: ReplayTimeline), cycleSpeed, setSpeed(ReplaySpeed), setActive(Bool, reduceMotion: Bool, occluded: Bool = false)
 }
 public enum ReplayPlaybackEffect: Equatable, Sendable { case startTimer, stopTimer, haptic(ReplayHapticCue) }
 
@@ -4968,9 +4990,19 @@ public enum ReplayPlaybackMachine {
             guard state.speed != next else { return [] }
             state.speed = next
             return [.haptic(.speedChange)]
-        case .setActive(let isActive, _):
-            guard !isActive else { return [] }
+        case .setActive(let isActive, _, let occluded):
+            if isActive {
+                guard state.playPhase == .occluded else { return [] }
+                guard state.loadedDurationSec > 0, state.progress < 1 else { return pauseAndStopTimer(&state) }
+                state.playPhase = .playing
+                return startTimerIfStopped(&state)
+            }
             (state.lastScrubBucket, state.wasInsideAnomaly) = (-1, false)
+            if occluded && (state.isPlaying || state.playPhase == .occluded) {
+                state.playPhase = .occluded
+                state.isSkippingIdle = false
+                return stopTimerIfRunning(&state)
+            }
             return pauseAndStopTimer(&state)
         }
     }

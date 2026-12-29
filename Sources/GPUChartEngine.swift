@@ -119,6 +119,8 @@ func renderCGPlacedImage(
 
 // MARK: - CoreGraphics Cached Mono Text & Strata Rendering
 
+enum CGMonoFontFamily: Hashable { case sfMono, geistMono }
+
 struct CachedCGTextLine {
     let line: CTLine
     let width: CGFloat
@@ -141,6 +143,9 @@ final class CachedCGTextLineStore {
         let weightThousandths: Int
         let trackingHundredths: Int
         let tabular: Bool
+        let family: CGMonoFontFamily
+        let language: AppLanguage
+        let isIncreasedContrast: Bool
     }
 
     private let lock = NSLock()
@@ -150,8 +155,16 @@ final class CachedCGTextLineStore {
         self.lru = BoundedLRUState(maxEntries: max(1, maxEntries))
     }
 
-    func font(size: CGFloat, weight: NSFont.Weight = .regular, tabular: Bool = false) -> NSFont {
-        cachedCGMonoFont(size: size, weight: weight, tabular: tabular)
+    func font(
+        size: CGFloat,
+        weight: NSFont.Weight = .regular,
+        tabular: Bool = false,
+        family: CGMonoFontFamily = .sfMono,
+        language: AppLanguage = .en,
+        isIncreasedContrast: Bool = false
+    ) -> NSFont {
+        CGMonoFontCache.shared.font(size: size, weight: weight, tabular: tabular, family: family,
+                                    language: language, isIncreasedContrast: isIncreasedContrast)
     }
 
     func line(
@@ -159,7 +172,10 @@ final class CachedCGTextLineStore {
         size: CGFloat,
         weight: NSFont.Weight = .regular,
         tracking: CGFloat = 0,
-        tabular: Bool = false
+        tabular: Bool = false,
+        family: CGMonoFontFamily = .sfMono,
+        language: AppLanguage = .en,
+        isIncreasedContrast: Bool = false
     ) -> CachedCGTextLine? {
         guard !text.isEmpty, size.isFinite, size > 0 else { return nil }
         let safeTracking: CGFloat = tracking.isFinite ? tracking : 0
@@ -168,7 +184,10 @@ final class CachedCGTextLineStore {
             sizeHundredths: Int((size * 100.0).rounded()),
             weightThousandths: Int((weight.rawValue * 1000.0).rounded()),
             trackingHundredths: Int((safeTracking * 100.0).rounded()),
-            tabular: tabular
+            tabular: tabular,
+            family: family,
+            language: language,
+            isIncreasedContrast: isIncreasedContrast
         )
         lock.lock()
         if let hit = lru.get(key) {
@@ -177,7 +196,8 @@ final class CachedCGTextLineStore {
         }
         lock.unlock()
 
-        let resolvedFont = cachedCGMonoFont(size: size, weight: weight, tabular: tabular)
+        let resolvedFont = font(size: size, weight: weight, tabular: tabular, family: family,
+                                language: language, isIncreasedContrast: isIncreasedContrast)
         let attrs: [NSAttributedString.Key: Any] = safeTracking == 0
             ? [
                 NSAttributedString.Key(kCTFontAttributeName as String): resolvedFont,
@@ -188,7 +208,15 @@ final class CachedCGTextLineStore {
                 NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
                 NSAttributedString.Key(kCTKernAttributeName as String): safeTracking,
             ]
-        let ctLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+        let attributed: NSAttributedString
+        if family == .geistMono && safeTracking != 0 {
+            let mixed = NSMutableAttributedString(string: text, attributes: attrs)
+            for range in PilaType.cjkRanges(in: text) { mixed.removeAttribute(.kern, range: range) }
+            attributed = mixed
+        } else {
+            attributed = NSAttributedString(string: text, attributes: attrs)
+        }
+        let ctLine = CTLineCreateWithAttributedString(attributed)
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
         var leading: CGFloat = 0
@@ -212,9 +240,13 @@ final class CachedCGTextLineStore {
         size: CGFloat,
         weight: NSFont.Weight = .regular,
         tracking: CGFloat = 0,
-        tabular: Bool = false
+        tabular: Bool = false,
+        family: CGMonoFontFamily = .sfMono,
+        language: AppLanguage = .en,
+        isIncreasedContrast: Bool = false
     ) -> CGSize {
-        line(for: text, size: size, weight: weight, tracking: tracking, tabular: tabular)?.typographicSize ?? .zero
+        line(for: text, size: size, weight: weight, tracking: tracking, tabular: tabular,
+             family: family, language: language, isIncreasedContrast: isIncreasedContrast)?.typographicSize ?? .zero
     }
 
     func draw(
@@ -226,9 +258,13 @@ final class CachedCGTextLineStore {
         at point: CGPoint,
         anchor: UnitPoint = .center,
         tracking: CGFloat = 0,
-        tabular: Bool = false
+        tabular: Bool = false,
+        family: CGMonoFontFamily = .sfMono,
+        language: AppLanguage = .en,
+        isIncreasedContrast: Bool = false
     ) {
-        guard let cached = line(for: text, size: size, weight: weight, tracking: tracking, tabular: tabular) else { return }
+        guard let cached = line(for: text, size: size, weight: weight, tracking: tracking, tabular: tabular,
+                                family: family, language: language, isIncreasedContrast: isIncreasedContrast) else { return }
         let drawX = point.x - cached.width * anchor.x
         let baselineY = point.y - cached.lineHeight * anchor.y + cached.ascent
         ctx.saveGState()
@@ -415,6 +451,9 @@ private struct CGMonoFontCacheKey: Hashable {
     let sizeHundredths: Int
     let weightThousandths: Int
     let tabular: Bool
+    let family: CGMonoFontFamily
+    let language: AppLanguage
+    let isIncreasedContrast: Bool
 }
 
 private final class CGMonoFontCache {
@@ -422,12 +461,22 @@ private final class CGMonoFontCache {
     private let lock = NSLock()
     private var cache: [CGMonoFontCacheKey: NSFont] = [:]
 
-    func font(size: CGFloat, weight: NSFont.Weight, tabular: Bool) -> NSFont {
+    func font(
+        size: CGFloat,
+        weight: NSFont.Weight,
+        tabular: Bool,
+        family: CGMonoFontFamily = .sfMono,
+        language: AppLanguage = .en,
+        isIncreasedContrast: Bool = false
+    ) -> NSFont {
         let safeSize = (size.isFinite && size > 0) ? size : 10.0
         let key = CGMonoFontCacheKey(
             sizeHundredths: Int((safeSize * 100.0).rounded()),
             weightThousandths: Int((weight.rawValue * 1000.0).rounded()),
-            tabular: tabular
+            tabular: tabular,
+            family: family,
+            language: language,
+            isIncreasedContrast: isIncreasedContrast
         )
         lock.lock()
         if let hit = cache[key] {
@@ -436,17 +485,22 @@ private final class CGMonoFontCache {
         }
         lock.unlock()
 
-        let base = NSFont.monospacedSystemFont(ofSize: safeSize, weight: weight)
         let resolved: NSFont
-        if tabular {
-            let feature: [NSFontDescriptor.FeatureKey: Any] = [
-                .typeIdentifier: kNumberSpacingType,
-                .selectorIdentifier: kMonospacedNumbersSelector,
-            ]
-            let desc = base.fontDescriptor.addingAttributes([.featureSettings: [feature]])
-            resolved = NSFont(descriptor: desc, size: safeSize) ?? base
+        if family == .geistMono {
+            let level: PilaType = weight.rawValue >= NSFont.Weight.medium.rawValue ? .emphasis : .value
+            resolved = level.nsFont(language: language, size: safeSize)
         } else {
-            resolved = base
+            let base = NSFont.monospacedSystemFont(ofSize: safeSize, weight: weight)
+            if tabular {
+                let feature: [NSFontDescriptor.FeatureKey: Any] = [
+                    .typeIdentifier: kNumberSpacingType,
+                    .selectorIdentifier: kMonospacedNumbersSelector,
+                ]
+                let desc = base.fontDescriptor.addingAttributes([.featureSettings: [feature]])
+                resolved = NSFont(descriptor: desc, size: safeSize) ?? base
+            } else {
+                resolved = base
+            }
         }
 
         lock.lock()

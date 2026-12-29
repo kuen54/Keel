@@ -1195,6 +1195,23 @@ struct ReplayTests {
         )
     }
 
+    @Test func pilaMissionHasExactlyOneLampWhenLoaded() throws {
+        let loaded = ReplayTimelinePhase.loaded(makeSimpleTimeline(id: "live"))
+        let live = try #require(loaded.pilaMissionLamp(isLive: true))
+        let archive = try #require(loaded.pilaMissionLamp(isLive: false))
+        let zero = ReplayTimelinePhase.loaded(makeSimpleTimeline(id: "zero", durationSec: 0))
+        let fallback = try #require(zero.pilaMissionLamp(isLive: true))
+        #expect(live.role == .focalLamp && live.priority == .p2 && live.semantic == .blue)
+        #expect(archive.role == .lamp && archive.priority == .p4 && archive.semantic == .indigo)
+        #expect(fallback.role == .lamp && fallback.priority == .p4 && fallback.semantic == .blue)
+        for candidate in [live, archive, fallback] {
+            #expect(candidate.faceId == "replay.mission" && candidate.cardId == candidate.faceId)
+        }
+        for phase in [ReplayTimelinePhase.idle, .loading(missionId: "next", generation: 1), .unavailable(missionId: "bad")] {
+            #expect(phase.pilaMissionLamp(isLive: true) == nil && phase.pilaMissionLamp(isLive: false) == nil)
+        }
+    }
+
     @Test("ReplayStoreMachine openBlackBox(preferredMissionId:) NEVER queues throwaway parse of missions.first")
     func replayStorePreferredMissionNeverParsesFirst() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)

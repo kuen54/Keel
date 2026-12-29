@@ -34,6 +34,14 @@ struct PilaV12ReplayRulerTests {
         #expect(four.segments.map(\.firstTickIndex) == [0, 3, 20, 27])
     }
 
+    @Test func humanWaitingTimeDoesNotSupplyAMissingGate() throws {
+        let human = ReplaySegment(id: "human", kind: .humanWait, startSec: 20, endSec: 90, stepCount: 0)
+        #expect(PilaReplayBand.segment(human) == .humanWait)
+        let layout = try #require(ruler(track(.init(ttftSec: 1, decodeSec: 5, toolSec: 2))))
+        #expect(layout.recordedTotalSec == 8)
+        #expect(layout.segments.allSatisfy { $0.kind != .gateWait })
+    }
+
     @Test func incompleteAndManifestOnlyTracksFallBack() {
         #expect(ruler(track(.init(ttftSec: 1, decodeSec: 2), synthetic: true)) == nil)
         #expect(ruler(track(.init(gateWaitSec: 1, thinkingTokens: 34, responseTokens: 66))) == nil)

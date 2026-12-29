@@ -16,6 +16,26 @@ private struct HostWindowProbe: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) { DispatchQueue.main.async { onWindow(nsView.window) } }
 }
 
+private struct PilaScrubberKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
+private struct PilaLiveSelectorKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
+extension FocusedValues {
+    var pilaScrubber: Bool? {
+        get { self[PilaScrubberKey.self] }
+        set { self[PilaScrubberKey.self] = newValue }
+    }
+
+    var pilaLiveSelector: Bool? {
+        get { self[PilaLiveSelectorKey.self] }
+        set { self[PilaLiveSelectorKey.self] = newValue }
+    }
+}
+
 private final class SessionMonitorState {
     var isPanelVisible = true
     var isActiveTab = true
@@ -23,6 +43,14 @@ private final class SessionMonitorState {
     weak var window: NSWindow?
     var onKeyAction: ((SessionKeyAction) -> Bool)?
     var focusedActionTokens: Set<UUID> = []
+    var navigationFocus: SessionKeyFocus = .canvas
+
+    func focus(for responder: NSResponder?) -> SessionKeyFocus {
+        if responder is NSControl || responder is NSTextView ||
+            responder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView { return .nativeControl }
+        if navigationFocus != .canvas { return navigationFocus }
+        return hasFocusedActionControl ? .action : .canvas
+    }
 
     // A path node may have no childSessionKey. Link the two views by row state directly.
     private weak var pathHover: LiveRowHoverState?
@@ -139,6 +167,7 @@ struct SessionTabView: View {
     @State private var jumpHint: String?
     @State private var deck: SessionDeckState
     @State private var cachedProjection: LiveProjection
+    @FocusState private var registerFocused: Bool
     @State private var expandedOrphanKey: SessionKey? = nil
     @State private var lastHandledRevealId: UInt64 = 0
     @State private var standaloneReplayProbeRev: UInt64 = 0
@@ -204,7 +233,7 @@ struct SessionTabView: View {
     private var activeSnapshot: LiveSessionSnapshot { previewSnapshot ?? (isStaticRender ? sessionStore.liveSnapshot : snapshot) }
     private var activeDeckMode: SessionDeckMode { isStaticRender ? sessionStore.deckMode : deckMode }
     private var activeJumpHint: String? { isStaticRender ? sessionStore.jumpHint : jumpHint }
-    private var hasTransientHeight: Bool { activeJumpHint != nil || expandedOrphanKey != nil }
+    private var hasTransientHeight: Bool { activeJumpHint != nil || expandedOrphanKey != nil || registerFocused }
     private var usesLargeTypeForChildren: Bool { sizeCategory.isAccessibilityCategory || sizeCategory >= .extraLarge }
 
     private func buildProjection(
@@ -231,7 +260,8 @@ struct SessionTabView: View {
             activeSources: sessionStore.activeSources,
             visualMode: visualMode,
             contextKeys: visualMode == .pila ? Set(snap.contextSnapshotsByKey.keys) : [],
-            codexAvailable: codexHandlerAvailable && snap.enabledSources.contains(.codex)
+            codexAvailable: codexHandlerAvailable && snap.enabledSources.contains(.codex),
+            registerFocused: registerFocused && !isStaticRender
         )
     }
 
@@ -492,21 +522,26 @@ struct SessionTabView: View {
         dispatchDeck(.revealDelegation(reveal.delegationKey, parentKey: reveal.ownerSessionKey, isCurrentlyVisible: isVis))
     }
 
-    private func handlePreviewReveal(_ request: PilaPreviewReveal) {
+    private func activatePilaRow(_ request: PilaRowActivation, orphanDetail: Bool = false) {
         guard !isStaticRender, sessionStore.deckMode == .live, deck.mode == .live,
               monitorState.isActiveTab, monitorState.isPanelVisible else { return }
         let latest = sessionStore.liveSnapshot
         let visibility = LiveVisibilityMonitor.shared.snapshot(enabled: latest.enabledSources)
-        guard visibility.active == sessionStore.activeSources else { return }
         let projection = computeCurrentProjection(for: latest)
-        let path = PilaLivePathInput(projection: projection)
-        let preview = path.primaryPreview(sourceAuthEpoch: latest.sourceAuthEpoch,
-                                          activeSources: visibility.active, visibility: visibility,
-                                          loc: loc.callAsFunction)
-        guard preview?.route == .reveal(request.fingerprint, parent: request.parent),
+        guard visibility.active == sessionStore.activeSources,
               let event = request.event(in: projection, resolution: latest.resolution,
                                         enabled: latest.enabledSources, epoch: latest.sourceAuthEpoch,
-                                        current: visibility) else { return }
+                                        current: visibility, expanded: deck.expandedDetailKey) else {
+            sessionStore.showTransientHint("taskUpdated")
+            return
+        }
+        if orphanDetail {
+            if case .root(let key) = request.row, projection.rootGroupByKey[key]?.orphanDelegation != nil {
+                toggleOrphanDetail(key)
+            }
+            return
+        }
+        dispatchDeck(.clearScrollTarget)
         dispatchDeck(event)
     }
 
@@ -529,8 +564,7 @@ struct SessionTabView: View {
                 filterStrip(projection: proj, mode: mode)
                 HairlineRule(showCrosshairs: true)
             case .pila:
-                Color.clear.frame(height: PilaLiveGeometry.spacing)
-                if mode == .blackBox { pilaReplayHeader }
+                if mode == .blackBox { Color.clear.frame(height: PilaLiveGeometry.spacing) }
             }
 
             if mode == .blackBox {
@@ -552,6 +586,10 @@ struct SessionTabView: View {
                     }
                     PilaRouteHost(PilaLiveLifetime()) { lifetime in
                         pilaDeck(projection: proj, snapshot: snap, lifetime: lifetime)
+                    }
+                    .onChange(of: registerFocused) { _ in
+                        let updated = refreshCachedProjection()
+                        onLayoutSignatureChange?(updated.layoutSignature, hasTransientHeight)
                     }
                     .onDisappear { monitorState.setPathHover(nil) }
                 }
@@ -594,14 +632,14 @@ struct SessionTabView: View {
             },
             onJumpHint: { nextHint in
                 jumpHint = nextHint
-                onLayoutSignatureChange?(cachedProjection.layoutSignature, nextHint != nil || expandedOrphanKey != nil)
+                onLayoutSignatureChange?(cachedProjection.layoutSignature, nextHint != nil || expandedOrphanKey != nil || registerFocused)
             },
             onPendingReveal: { reveal in
                 handleDelegationReveal(reveal)
             },
             onStandaloneProbeRev: { rev in
                 // R2 P1-4: Only trigger view refresh when a detail drawer displaying the standalone Replay chip is open.
-                if deck.expandedDetailKey != nil || expandedOrphanKey != nil {
+                if visualMode == .pila || deck.expandedDetailKey != nil || expandedOrphanKey != nil {
                     standaloneReplayProbeRev = rev
                 }
             },
@@ -654,6 +692,7 @@ struct SessionTabView: View {
                 monitorState.window = nil
                 monitorState.onKeyAction = nil
                 monitorState.focusedActionTokens.removeAll()
+                monitorState.navigationFocus = .canvas
                 hoverBox.observable.endHover()
             }
         ))
@@ -724,16 +763,6 @@ struct SessionTabView: View {
         }
     }
 
-    private var pilaReplayHeader: some View {
-        HStack {
-            monoText(loc("replayDeckHeaderTag"), 8.5, weight: .medium, color: theme.pila.readableMetaInk, tracking: 0.8)
-            Spacer()
-            PilaDeckModeTrack(selection: activeDeckMode, onSelect: switchDeckMode)
-        }
-        .frame(height: PilaLiveGeometry.metrics.filterStripPt - PilaLiveGeometry.spacing)
-        .padding(.horizontal, 12).padding(.bottom, 8)
-    }
-
     private func selectFilter(_ filter: SessionStatusFilter) {
         let projection = buildProjection(
             for: activeSnapshot, filter: filter, expandedMoreParents: deck.expandedMoreParents,
@@ -746,27 +775,15 @@ struct SessionTabView: View {
     private func pilaDeck(projection: LiveProjection, snapshot: LiveSessionSnapshot, lifetime: PilaLiveLifetime) -> some View {
         let actions = PilaLiveDeckActions(
             onSelectFilter: selectFilter,
-            onSelectDeckMode: switchDeckMode,
-            onSelectRow: { row in
-                guard cachedProjection.orderedRowKeys.contains(row) else { return }
-                dispatchDeck(.clearScrollTarget)
-                deck.selectedRowKey = row
-                deck.selectedSessionId = row.rootSessionKey?.rawId
-            },
-            onActivateRoot: { dispatchDeck(.activateRow(.root($0), projection: cachedProjection)) },
-            onActivateDelegation: { fingerprint in
-                guard let item = projection.delegationByKey[fingerprint.key],
-                      cachedProjection.visibleDelegationKeys.contains(fingerprint.key),
-                      fingerprint.sourceAuthEpoch == sessionStore.liveSnapshot.sourceAuthEpoch else { return }
-                if sessionStore.canFocusInteractiveChild(for: item) {
-                    sessionStore.focusInteractiveChild(for: fingerprint)
+            onActivateRow: { activatePilaRow($0) },
+            onToggleDetail: { dispatchDeck(.toggleDetail($0, projection: cachedProjection)) },
+            onToggleOrphanDetail: { request in
+                if case .root(let key) = request.row, expandedOrphanKey == key {
+                    toggleOrphanDetail(key)
                 } else {
-                    openVerifiedDelegationReplay(fingerprint: fingerprint)
+                    activatePilaRow(request, orphanDetail: true)
                 }
             },
-            onRevealDelegation: handleRadarDelegationSelect,
-            onToggleDetail: { dispatchDeck(.toggleDetail($0, projection: cachedProjection)) },
-            onToggleOrphanDetail: toggleOrphanDetail,
             onExpandMore: { dispatchDeck(.expandMore(parentKey: $0, projection: cachedProjection)) },
             onCollapseMore: { dispatchDeck(.collapseMore(parentKey: $0, projection: cachedProjection)) },
             onCopyCompact: { dispatchDeck(.requestCopyCompact($0, projection: cachedProjection)) },
@@ -796,7 +813,7 @@ struct SessionTabView: View {
         let context = PilaRenderContext(
             revision: snapshot.revision, effectiveUsageSources: sessionStore.activeSources,
             usageFilter: .all, deviceScopeRevision: 0, theme: theme.cacheKey, language: loc.language)
-        let render = PilaLiveRenderSnapshot(
+        var render = PilaLiveRenderSnapshot(
             context: context, projection: projection,
             topology: .omitted,
             titlesByKey: snapshot.titlesByKey, instructionsByKey: snapshot.instructionsByKey,
@@ -805,23 +822,32 @@ struct SessionTabView: View {
             filter: deck.filter, deckMode: activeDeckMode, expandedDetailKey: deck.expandedDetailKey,
             expandedOrphanKey: expandedOrphanKey, showSourceBadges: showSourceBadges,
             codexAvailable: codexHandlerAvailable && snapshot.enabledSources.contains(.codex))
+        render.compactKeys = Set(snapshot.contextSnapshotsByKey.compactMap { key, context in
+            context.needsCompactHint && (isStaticRender || sessionStore.canCopyCompactHint(for: key)) ? key : nil
+        })
+        let _ = standaloneReplayProbeRev
+        for item in snapshot.resolution.itemByKey.values {
+            guard case .verifiedOpenReplay(let target, _) = SessionLogic.verifyDelegationReplayTarget(
+                expected: item, currentResolution: snapshot.resolution, enabledSources: snapshot.enabledSources
+            ) else { continue }
+            if target.primaryMissionId != nil || (target.standaloneChildMissionId != nil &&
+                !isStaticRender && sessionStore.canOpenStandaloneDelegationReplay(for: item)) {
+                render.replayableDelegations.insert(item.key)
+            }
+        }
         let channel = lifetime.channel
-        // The monitor aggregates all enabled agents. Selection scopes retained history only.
-        let scopeKey = PilaLiveTPSChannel.ScopeKey(sources: context.effectiveUsageSources,
-                                                    filter: render.filter, sourceAuthEpoch: render.sourceAuthEpoch)
-        if isStaticRender { channel.update(sessionStore.liveTPS, scopeKey: scopeKey) }
+        if isStaticRender { channel.update(sessionStore.liveTPS) }
         return PilaLiveRenderedView(snapshot: render, router: router, tpsChannel: channel,
                                     hoverBox: isStaticRender ? nil : hoverBox,
                                     copyFeedbackBox: isStaticRender ? nil : copyFeedbackBox,
                                     visibility: isStaticRender ? nil : LiveVisibilityMonitor.shared.snapshot(enabled: snapshot.enabledSources),
-                                    onPreviewReveal: handlePreviewReveal)
+                                    registerFocus: $registerFocused)
             .equatable()
             .background {
                 if !isStaticRender {
                     Color.clear.onReceive(sessionStore.$liveTPS.removeDuplicates()) { tps in
-                        channel.update(tps, scopeKey: scopeKey)
+                        channel.update(tps)
                     }
-                    .id(scopeKey) // Replay the current value even when both scopes are idle.
                 }
             }
     }
@@ -849,6 +875,7 @@ struct SessionTabView: View {
         let proj = cachedProjection
         switch action {
         case .moveSelection(let delta):
+            if visualMode == .pila && !proj.orderedRowKeys.isEmpty { registerFocused = true }
             dispatchDeck(.moveSelectionRow(delta: delta, projection: proj))
             return true
         case .expandSelection:
@@ -859,7 +886,19 @@ struct SessionTabView: View {
             return true
         case .activateSelected:
             guard !proj.orderedRowKeys.isEmpty else { return false }
-            dispatchDeck(.activateSelectedRow(projection: proj))
+            if visualMode == .pila {
+                let row = deck.selectedRowKey ?? (deck.selectionStatus == .initialUnselected ? proj.orderedRowKeys.first : nil)
+                guard let row else { return true }
+                registerFocused = true
+                activatePilaRow(.init(row: row, projection: proj, epoch: activeSnapshot.sourceAuthEpoch,
+                                      visibility: LiveVisibilityMonitor.shared.snapshot(enabled: activeSnapshot.enabledSources)))
+            } else {
+                dispatchDeck(.activateSelectedRow(projection: proj))
+            }
+            return true
+        case .replayScrub(let command):
+            guard sessionStore.activeReplay != nil else { return false }
+            replayKeyTrigger = ReplayKeyboardTrigger(id: (replayKeyTrigger?.id ?? 0) &+ 1, command: .scrub(command))
             return true
         case .replayTogglePlay, .replayStepPrev, .replayStepNext:
             guard sessionStore.activeReplay != nil else { return false }
@@ -1254,15 +1293,10 @@ struct SessionTabView: View {
                 modifiers: mods,
                 isPanelVisible: state.isPanelVisible,
                 isSessionTabActive: state.isActiveTab,
-                mode: state.deckMode
+                mode: state.deckMode,
+                focus: state.focus(for: hw.firstResponder)
             )
             guard routed != .ignore else { return event }
-            // P0-06: Yield Return/Enter to any keyboard-focused individual action control!
-            if routed == .activateSelected || routed == .replayTogglePlay {
-                if event.window?.firstResponder is TelemetryStaticSafeActionModifier.LegacyKeyboardActionNSView { return event }
-                let yieldsToFocusedAction = MainActor.assumeIsolated { state.hasFocusedActionControl }
-                if yieldsToFocusedAction { return event }
-            }
             let consumed = MainActor.assumeIsolated { state.onKeyAction?(routed) ?? false }
             return consumed ? nil : event
         }
@@ -1288,6 +1322,11 @@ struct SessionTabView: View {
 
 private struct LiveTabLifecycleModifier: ViewModifier {
     @FocusedValue(\.telemetryAction) private var focusedAction
+    @FocusedValue(\.pilaLiveSelector) private var focusedSelector
+    @FocusedValue(\.pilaScrubber) private var focusedScrubber
+    private var navigationFocus: SessionKeyFocus {
+        focusedScrubber == true ? .scrubber : focusedSelector == true ? .selector : .canvas
+    }
     @State private var actionToken = UUID()
     let isStaticRender: Bool
     let sessionStore: SessionStore
@@ -1339,7 +1378,9 @@ private struct LiveTabLifecycleModifier: ViewModifier {
                 .onChange(of: isActiveTab) { onActiveTabChanged($0) }
                 .onChange(of: isPanelVisible) { onPanelVisibleChanged($0) }
                 .onChange(of: focusedAction) { monitorState.setActionFocused(actionToken, focused: $0 == true) }
+                .onChange(of: navigationFocus) { monitorState.navigationFocus = $0 }
                 .onAppear {
+                    monitorState.navigationFocus = navigationFocus
                     monitorState.setActionFocused(actionToken, focused: focusedAction == true)
                     onAppearLive()
                 }
@@ -2712,20 +2753,4 @@ private func middleTruncatePreservingFilenameExtension(_ raw: String, maxChars: 
         }
     }
     return collapsed
-}
-
-struct PilaDeckModeTrack: View {
-    let selection: SessionDeckMode
-    let onSelect: (SessionDeckMode) -> Void
-    @Environment(\.localizer) private var loc
-
-    var body: some View {
-        PilaSegmentedTrack(options: SessionDeckMode.allCases, selection: selection, tone: .cool,
-                           compact: true, onSelect: onSelect) { mode, active in
-            Text(verbatim: loc(mode == .live ? "sessionModeLive" : "sessionModeBlackBox"))
-                .font(.system(size: 8.5, weight: active ? .semibold : .regular, design: .monospaced))
-                .lineLimit(1).minimumScaleFactor(0.8)
-        }
-        .frame(width: 120)
-    }
 }

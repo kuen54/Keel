@@ -1518,10 +1518,18 @@ struct PilaPlanWindows: Equatable, Sendable {
     let primary, secondary: [PlanWindowSummary]
     let riskBanner: PlanWindowSummary?
     let updatedAt: Date?
+    let evaluatedAt: Date?
 
-    init(_ summary: PlanSourceSummary, isSingleSource: Bool) {
+    init(_ summary: PlanSourceSummary, isSingleSource: Bool, now: Date? = nil) {
         updatedAt = summary.updatedAt
-        var windows = summary.activeWindows
+        evaluatedAt = now
+        // Never promote an expired observation, even when a provider retains
+        // its last usedPercent. Deduplicate before applying the dial cap.
+        var seen = Set<PlanWindowKey>()
+        let hasData = summary.status == .ready || summary.status == .staleExpired
+        var windows = hasData ? summary.activeWindows.filter {
+            $0.observation == .observed && seen.insert(PlanWindowKey($0)).inserted
+        } : []
         let limit = isSingleSource && windows.count <= 4 ? 4 : 2
         // Pair Claude 5h and Sonnet only in the two-dial layout. Focus,
         // rendering and height estimation must use this same partition.
@@ -1537,7 +1545,7 @@ struct PilaPlanWindows: Equatable, Sendable {
                 return (exhausted, Date(timeIntervalSince1970: 0))
             }
             return group.compactMap { window in
-                window.pilaDepletion(updatedAt: summary.updatedAt).map { (window, $0.time) }
+                window.pilaDepletion(updatedAt: summary.updatedAt, now: now).map { (window, $0.time) }
             }.min { $0.1 < $1.1 }
         }
         if let risk = earliest(secondary), earliest(primary).map({ risk.time < $0.time }) ?? true {
@@ -2006,6 +2014,8 @@ public enum PlanSummaryBuilder {
             return "Plus"
         case "CHATGPT PRO":
             return "Pro"
+        case "CHATGPT BUSINESS", "BUSINESS":
+            return "Business"
         case "CHATGPT TEAM", "TEAM":
             return "Team"
         case "CHATGPT ENTERPRISE", "ENTERPRISE_AGENT_TIER", "ENTERPRISE_TIER", "ENTERPRISE":
@@ -2241,10 +2251,18 @@ public enum PlanSummaryBuilder {
                 vernierRows = min(3, rest > 0 ? (rest + 1) / 2 : 0)
             }
         case .pila:
-            let windows = PilaPlanWindows(summary, isSingleSource: isSingleSource)
-            dialRows = (windows.primary.count + 1) / 2
-            vernierRows = min(4, windows.secondary.count)
-            // Bits 7...11 encode overflow count.
+            // The temporary source detail lives inside the Block A viewport.
+            // Only the actual upper dials and remaining ledger affect height.
+            let column = PilaPlanColumn(summary, isSingleSource: isSingleSource)
+            let windows = column.windows
+            dialRows = (column.upper.count + 1) / 2
+            vernierRows = column.viewport(expanded: isOverflowExpanded)
+            if column.hidden > 0 {
+                extras |= 1 << 5
+                if isOverflowExpanded { extras |= 1 << 6 }
+                // Bits 7...11 bound the overflow count even once the list scrolls.
+                extras |= min(31, column.hidden) << 7
+            }
             if phaseCode == 0, windows.presentationRisk(isOverflowExpanded: isOverflowExpanded) != nil {
                 extras |= 1 << 12
             }
@@ -2258,13 +2276,6 @@ public enum PlanSummaryBuilder {
         if summary.notice != .none { extras |= 1 << 2 }
         if !summary.expiredWindows.isEmpty { extras |= 1 << 3 }
         if snapshot?.codex?.limitReasons.isEmpty == false { extras |= 1 << 4 }
-
-        if visualMode == .pila, summary.activeWindows.count > PilaPlanConstants.maxCollapsedWindows {
-            extras |= 1 << 5
-            if isOverflowExpanded { extras |= 1 << 6 }
-            // Keep overflow counts bounded even when the expanded list scrolls.
-            extras |= min(31, summary.activeWindows.count - PilaPlanConstants.maxCollapsedWindows) << 7
-        }
 
         return PlanDetailLayoutBucket(
             // Keep visible rows during a refresh or a stale-data notice, but don't persist them.

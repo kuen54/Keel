@@ -123,6 +123,7 @@ struct TimeTabView: View {
     @Environment(\.localizer) private var loc
     @Environment(\.agyTheme) private var theme
     @Environment(\.telemetryStaticRender) private var isStaticRender
+    @Environment(\.pilaTimeStaticMinute) private var requestedMinute
     @Environment(\.telemetryReduceMotion) private var reduceMotion
     @Environment(\.craftHapticsEnabled) private var hapticsEnabled
     @State private var rangeTransition: TabTransitionState<TimeRange>
@@ -182,16 +183,36 @@ struct TimeTabView: View {
 
     private var interactionScope: TimeInteractionScope { store.pilaTimeScope.interaction }
 
+    // A static export uses the same clock as the store's calendar identity.
+    // An explicitly pinned readout takes precedence for collision fixtures.
+    private var staticMinute: Int? {
+        guard isStaticRender else { return nil }
+        if let requestedMinute { return requestedMinute }
+        var calendar = AppDate.gregorian
+        calendar.timeZone = store.timeZoneProvider()
+        let components = calendar.dateComponents([.hour, .minute], from: store.nowProvider())
+        guard let hour = components.hour, let minute = components.minute else { return nil }
+        return hour * 60 + minute
+    }
+
     @ViewBuilder
     private func rangeContent(for range: TimeRange) -> some View {
         switch store.visualMode {
         case .pila:
             PilaRouteHost(PilaTimeCache()) { cache in
                 let (snapshot, router) = pilaContent(for: range, cache: cache)
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     PilaTimeRenderedView(snapshot: snapshot, router: router).equatable()
+                        .environment(\.pilaTimeStaticMinute, staticMinute)
                     if snapshot.timeData != nil || snapshot.yearSecondsByDay != nil {
-                        pilaTimeDisclosure(for: range)
+                        PilaTimeFooter(
+                            partial: store.activeTimeIsPartial(for: range),
+                            estimated: store.activeTimeHasEstimatedDuration(for: range),
+                            merged: store.dataSources.effectiveUsageSources.count >= 2 ||
+                                store.activeTimeHasMergedOverlaps(for: range),
+                            failed: snapshot.loadFailed,
+                            retry: router.actions.onRetry
+                        )
                     }
                 }
             }
@@ -258,7 +279,7 @@ struct TimeTabView: View {
         let month = store.viewingMonth
         let data = range == .year ? nil : store.activeTimeData(for: range)
         let phase = range == .year ? store.effectiveYearPhase : nil
-        let seconds: [String: Int]? = phase == .empty ? [:] : phase?.value
+        let seconds = phase?.value
         let context = PilaRenderContext(
             revision: range == .year ? store.yearTimeDataRevision : store.monthDataRevision,
             effectiveUsageSources: store.dataSources.effectiveUsageSources, usageFilter: store.dataSources.usageFilter,
@@ -266,30 +287,25 @@ struct TimeTabView: View {
         cache.prepare(.init(context: context, range: range, year: year, month: month, today: todayKey,
                             monday: range == .week ? store.resolvedWeekMonday : nil, data: data, seconds: seconds))
         let week = cache.week
-        let loading, failed, canDecrement, canIncrement: Bool
+        let loading, failed: Bool
         switch range {
         case .week, .month:
             loading = monthLoading
-            failed = monthFailed
-            canDecrement = range == .month || week?.canDecrement == true
-            canIncrement = range == .month ? !store.isCurrentMonth : week?.canIncrement == true
+            failed = store.isCurrentMonth ? store.effectiveCurrentMonthPhase.error != nil :
+                store.effectiveHistoricalMonthPhase.error != nil
         case .year:
             loading = phase == .idle || phase?.isLoading == true
-            failed = phase?.hasFailedWithoutValue == true
-            canDecrement = year > 1970
-            canIncrement = year < store.currentCalendarYear
+            failed = phase?.error != nil
         }
         let snapshot = PilaTimeRenderSnapshot(
             context: context, timeRange: range, viewingYear: year, viewingMonth: month, todayKey: todayKey,
             timeData: data, weekChartData: week, weekGrid: cache.weekGrid, monthGrid: cache.monthGrid,
             yearSecondsByDay: seconds, yearGrid: cache.yearGrid,
-            selection: pilaSelection.selection(in: scope, week: week?.dayKeys ?? []),
-            canDecrementRange: canDecrement, canIncrementRange: canIncrement,
+            selection: range == .week ? pilaSelection.selection(in: scope, week: week?.dayKeys ?? []) :
+                (scope == pilaSelection.scope ? pilaSelection.target : nil),
             isLoading: loading, loadFailed: failed)
         let actions = PilaTimeActions(
             onSelectRange: { store.timeRange = $0 },
-            onDecrementRange: { step(range, by: -1) },
-            onIncrementRange: { step(range, by: 1) },
             onRetry: {
                 if range == .year { store.loadYearTime(year, force: true) }
                 else { store.refresh(force: true) }
@@ -297,7 +313,8 @@ struct TimeTabView: View {
             onSelectDay: { selection in
                 guard scope == store.pilaTimeScope else { return }
                 selectDay(selection, in: range)
-            })
+            },
+            onClearDay: { pilaSelection.reset() })
         let router = cache.bind(actions) { month in
             guard !isStaticRender, scope == store.pilaTimeScope, store.timeRange == .year,
                   year == store.viewingTimeYear, (1...12).contains(month),
@@ -309,16 +326,6 @@ struct TimeTabView: View {
             store.timeRange = .month
         }
         return (snapshot, router)
-    }
-
-    private func step(_ range: TimeRange, by offset: Int) {
-        switch range {
-        case .week:
-            pilaSelection.reset()
-            store.navigateTimeWeek(offset: offset)
-        case .month: store.navigateMonth(offset: offset)
-        case .year: store.navigateTimeYear(offset: offset)
-        }
     }
 
     private func selectDay(_ selection: PilaTimeSelection, in range: TimeRange) {
@@ -339,23 +346,6 @@ struct TimeTabView: View {
         store.navigateTimeWeek(offset: target - current)
         pilaSelection.setTarget(selection)
         store.timeRange = .week
-    }
-
-    @ViewBuilder
-    private func pilaTimeDisclosure(for range: TimeRange) -> some View {
-        let partial = store.activeTimeIsPartial(for: range)
-        let estimated = store.activeTimeHasEstimatedDuration(for: range)
-        // The Rhythm card already explains overlap handling for multiple sources.
-        let overlap = store.dataSources.effectiveUsageSources.count < 2 && store.activeTimeHasMergedOverlaps(for: range)
-        if partial || estimated || overlap {
-            VStack(alignment: .leading, spacing: 4) {
-                if partial { monoText(loc("timePartialSourcesNote"), 8.5, color: theme.pila.signalTextAmber) }
-                if estimated { monoText(loc("timeEstimatedNote"), 8.5, color: theme.pila.readableMetaInk) }
-                if overlap { monoText(loc("timeOverlapMergedNote"), 8.5, color: theme.pila.readableMetaInk) }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-        }
     }
 
     @ViewBuilder
