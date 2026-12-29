@@ -119,12 +119,12 @@ extension PilaPlanWindows {
         // min(by:) retains the first pool on a full tie. Compare absolute
         // depletion times because different pools may have different samples.
         let candidate = hidden.lazy.filter {
-            $0.pilaCritical || $0.isLowRisk || $0.pilaDepletion(updatedAt: updatedAt) != nil
+            $0.pilaRemaining < 15 || $0.pilaDepletion(updatedAt: updatedAt, now: evaluatedAt) != nil
         }.min { lhs, rhs in
             if lhs.pilaExhausted != rhs.pilaExhausted { return lhs.pilaExhausted }
             if lhs.pilaRemaining != rhs.pilaRemaining { return lhs.pilaRemaining < rhs.pilaRemaining }
-            guard let time = lhs.pilaDepletion(updatedAt: updatedAt)?.time else { return false }
-            return rhs.pilaDepletion(updatedAt: updatedAt).map { time < $0.time } ?? true
+            guard let time = lhs.pilaDepletion(updatedAt: updatedAt, now: evaluatedAt)?.time else { return false }
+            return rhs.pilaDepletion(updatedAt: updatedAt, now: evaluatedAt).map { time < $0.time } ?? true
         }
         if let candidate {
             if candidate.isLowRisk || candidate.pilaRemaining < 10 || candidate.usedPercent >= 100 {
@@ -142,9 +142,11 @@ struct PilaPlanFocus: Equatable, Sendable {
     private let candidates: [PlanWindowSummary]
 
     init(_ summaries: [PlanSourceSummary], single: Bool) {
-        candidates = summaries.filter { $0.status == .ready }.flatMap {
-            PilaPlanWindows($0, isSingleSource: single).primary
-        }
+        self.init(columns: summaries.map { PilaPlanColumn($0, isSingleSource: single) })
+    }
+
+    init(columns: [PilaPlanColumn]) {
+        candidates = columns.filter { $0.summary.status == .ready }.flatMap { $0.windows.primary }
     }
 
     // The live readout uses now + ETA. Keep source and dial order on ties.
@@ -247,38 +249,167 @@ public struct PilaDotRingDialLayout: Hashable, Sendable {
     }
 }
 
-// A preference lasts for this launch. An automatic choice lasts for the
-// current presentation only, even if another source changes risk mid-refresh.
+// MARK: - PLAN tri-gauge
+
+struct PlanWindowKey: Hashable, Sendable {
+    let source: AgentSource
+    let id: String
+
+    init(source: AgentSource, id: String) {
+        self.source = source
+        self.id = id
+    }
+
+    init(_ window: PlanWindowSummary) {
+        self.init(source: window.source, id: window.id)
+    }
+}
+
+struct PilaPlanColumn: Equatable, Sendable {
+    enum Action: Equatable, Sendable { case retry, refresh }
+
+    let summary: PlanSourceSummary
+    let windows: PilaPlanWindows
+    let upper: [PlanWindowSummary]
+    let lower: [PlanWindowSummary]
+
+    var canExpand: Bool {
+        summary.status == .ready && (!windows.primary.isEmpty || !windows.secondary.isEmpty)
+    }
+
+    init(_ summary: PlanSourceSummary, isSingleSource: Bool, now: Date? = nil) {
+        self.summary = summary
+        let windows = PilaPlanWindows(summary, isSingleSource: isSingleSource, now: now)
+        self.windows = windows
+        if isSingleSource {
+            upper = windows.primary
+        } else {
+            // min retains the original order on a full tie. Unknown durations
+            // rank after every measured window at the same remaining balance.
+            let tightest = windows.primary.min { left, right in
+                if left.pilaRemaining != right.pilaRemaining { return left.pilaRemaining < right.pilaRemaining }
+                return (left.durationSeconds ?? .infinity) < (right.durationSeconds ?? .infinity)
+            }
+            upper = tightest.map { [$0] } ?? []
+        }
+        let rendered = Set(upper.map(PlanWindowKey.init))
+        lower = (windows.primary + windows.secondary).filter { !rendered.contains(PlanWindowKey($0)) }
+    }
+
+    var showsCacheBadge: Bool {
+        if case .staleError = summary.notice { return true }
+        return summary.isOfflineCached || summary.status == .staleExpired
+    }
+
+    var hidden: Int { max(0, upper.count + lower.count - PilaPlanConstants.maxCollapsedWindows) }
+
+    func viewport(expanded: Bool) -> Int {
+        let limit = expanded ? PilaPlanConstants.maxExpandedWindowsBeforeScrolling : PilaPlanConstants.maxCollapsedWindows
+        return min(lower.count, max(0, limit - upper.count))
+    }
+
+    func action(at now: Date) -> Action? {
+        guard !summary.isRefreshing else { return nil }
+        if let failure = PilaPlanFailure(summary) {
+            if failure.coolingDown(at: now) { return nil }
+            return failure.error == .unauthorized ? .refresh : .retry
+        }
+        // Refresh probes credentials again. Login disclosure only exists
+        // inside the Codex account header and cannot sign the user in.
+        switch summary.status {
+        case .noAccount, .staleExpired: return .refresh
+        default: return nil
+        }
+    }
+
+    func needsAttention(at now: Date) -> Bool {
+        if summary.notice != .none { return true }
+        switch summary.status {
+        case .noAccount, .failed, .staleExpired: return true
+        case .loading, .unobserved: return false
+        case .ready:
+            return (upper + lower).contains {
+                $0.pilaRemaining < 15 || $0.pilaDepletion(updatedAt: summary.updatedAt, now: now) != nil
+            }
+        }
+    }
+}
+
+struct PilaPlanDeck: Equatable, Sendable {
+    enum Lamp: Equatable, Sendable {
+        case none, healthy, warning, focal(PlanWindowKey)
+
+        var candidate: PilaOrbCandidate? {
+            let face = "plan.quota"
+            switch self {
+            case .none: return nil
+            case .healthy:
+                return .init(id: "plan-lamp", role: .lamp, priority: .p4, semantic: .mint,
+                             faceId: face, cardId: face)
+            case .warning:
+                return .init(id: "plan-warning", role: .lamp, priority: .p1, semantic: .coral,
+                             faceId: face, cardId: face, specificity: 2)
+            case .focal(let key):
+                return .init(id: "plan-early-\(key.source.rawValue)-\(key.id)", role: .focalLamp,
+                             priority: .p1, semantic: .coral, faceId: face, cardId: face, specificity: 2)
+            }
+        }
+    }
+
+    let columns: [PilaPlanColumn]
+    let winner: PlanWindowSummary?
+    let lamp: Lamp
+    let now: Date
+
+    init(_ summaries: [PlanSourceSummary], now: Date) {
+        self.now = now
+        let columns = summaries.map { PilaPlanColumn($0, isSingleSource: summaries.count == 1, now: now) }
+        self.columns = columns
+        winner = PilaPlanFocus(columns: columns).winner(at: now)
+        if let winner, columns.contains(where: { $0.upper.contains(winner) }) {
+            lamp = .focal(PlanWindowKey(winner))
+        } else if columns.contains(where: { $0.needsAttention(at: now) }) {
+            lamp = .warning
+        } else {
+            lamp = summaries.contains { $0.status == .ready } ? .healthy : .none
+        }
+    }
+
+    func expanded(_ preferred: AgentSource?, visible: Bool) -> AgentSource? {
+        guard visible, columns.count > 1,
+              columns.contains(where: { $0.summary.source == preferred && $0.canExpand }) else { return nil }
+        return preferred
+    }
+
+    func toggling(_ source: AgentSource, current: AgentSource?) -> AgentSource? {
+        guard expanded(source, visible: true) != nil else { return expanded(current, visible: true) }
+        return current == source ? nil : source
+    }
+}
+
+/// Reserve the same vertical slots in every column. Action space is only
+/// interactive in columns that actually have a link.
+struct PilaPlanGrid: Equatable, Sendable {
+    let width, diameter, mainHeight, actionHeight: Double
+    var height: Double { mainHeight + actionHeight }
+
+    init(_ deck: PilaPlanDeck) {
+        let count = deck.columns.count
+        width = count == 3 ? 112 : count == 2 ? 168 : 171
+        diameter = count == 3 ? 88 : count == 2 ? 112 : 128
+        let notices = deck.columns.map { column in
+            guard !column.upper.isEmpty else { return 0 }
+            let status = column.showsCacheBadge ? 1 : 0
+            guard let failure = PilaPlanFailure(column.summary) else { return status }
+            return status + (failure.coolingDown(at: deck.now) ? 2 : 1)
+        }
+        // Two-line brand header, dial, title, reset, pace and optional notices.
+        mainHeight = 34 + diameter + 51 + Double(notices.max() ?? 0) * 17
+        actionHeight = deck.columns.contains { $0.action(at: deck.now) != nil } ? 24 : 0
+    }
+}
+
 enum PilaPlanAccordion {
-    static func resolve(_ summaries: [PlanSourceSummary], preferred: AgentSource?,
-                        latched: AgentSource?, now: Date) -> AgentSource? {
-        for source in [preferred, latched].compactMap({ $0 }) {
-            if summaries.contains(where: { $0.source == source }) { return source }
-        }
-        // max(by:) retains the first source on ties. Use the full set of
-        // windows here, including the ones behind the overflow disclosure.
-        return summaries.max { priority($0, now: now) < priority($1, now: now) }?.source
-    }
-
-    private enum Priority: Int {
-        case normal, low, early, critical, exhausted, failure
-    }
-
-    private static func priority(_ summary: PlanSourceSummary, now: Date) -> Int {
-        if case .failed = summary.status { return Priority.failure.rawValue }
-        if summary.notice != .none { return Priority.failure.rawValue }
-        guard summary.status == .ready else { return Priority.normal.rawValue }
-        return summary.activeWindows.reduce(Priority.normal.rawValue) { highest, window in
-            let priority: Priority
-            if window.pilaExhausted { priority = .exhausted }
-            else if window.pilaCritical { priority = .critical }
-            else if window.pilaDepletion(updatedAt: summary.updatedAt, now: now) != nil { priority = .early }
-            else if window.isLowRisk { priority = .low }
-            else { priority = .normal }
-            return max(highest, priority.rawValue)
-        }
-    }
-
     static func showsLoginInfo(hasIdentity: Bool, isStaticRender: Bool) -> Bool {
         hasIdentity && !isStaticRender
     }

@@ -1,5 +1,11 @@
 import Foundation
 
+extension PilaWeekdayInk {
+    func onHover(_ hovered: Bool) -> Self {
+        hovered && self == .inkQuiet ? .ink : self
+    }
+}
+
 // MARK: - Week inspection
 
 struct TimeInteractionScope: Hashable, Sendable {
@@ -286,6 +292,19 @@ public struct PilaTimeWeekGridLayout: Hashable, Sendable {
     public let maxHourSeconds, weekLongestIntervalSeconds: Int
     public let geometryDigest: UInt64
 
+    /// Prefer recorded activity up to civil Now. A repeated hour can leave
+    /// the day's only activity later on the axis than the current clock.
+    func accent(atMinute minute: Int) -> PilaGridCoord? {
+        let hour = min(23, max(0, minute / 60))
+        var latest: PilaGridCoord?
+        for cell in cells.reversed() where cell.isToday && cell.hourActiveSeconds > 0 {
+            let point = PilaGridCoord(col: cell.hour, row: cell.dayIndex)
+            if cell.hour <= hour { return point }
+            if latest == nil { latest = point }
+        }
+        return latest
+    }
+
     public func cell(dayIndex: Int, hour: Int) -> PilaTimeHourCell? {
         guard dayKeys.indices.contains(dayIndex), (0..<24).contains(hour) else { return nil }
         return cells[dayIndex * 24 + hour]
@@ -346,6 +365,23 @@ public struct PilaTimeMonthCell: Hashable, Sendable {
     public let isToday: Bool
 }
 
+/// Center the actual numeral and area mark together. A zero day has just
+/// the numeral, without an invisible dot reserving space on its right.
+struct PilaTimeMonthComposite: Equatable, Sendable {
+    let numberTrailingX, dotCenterX: Double
+
+    static func axis(column: Int, pitch: Double) -> Double {
+        (Double(column) + 0.5) * pitch
+    }
+
+    init(column: Int, pitch: Double, numberWidth: Double, dotRadius: Double) {
+        let axis = Self.axis(column: column, pitch: pitch)
+        let gap: Double = dotRadius > 0 ? 5 : 0
+        numberTrailingX = axis + (numberWidth - gap) / 2 - dotRadius
+        dotCenterX = dotRadius > 0 ? numberTrailingX + gap + dotRadius : axis
+    }
+}
+
 public struct PilaTimeMonthGridLayout: Hashable, Sendable {
     public let year, month: Int
     public let columnCount = 7, rowCount = 6
@@ -353,6 +389,10 @@ public struct PilaTimeMonthGridLayout: Hashable, Sendable {
     public let weekTotals: [Int]
     public let activeDayCount, elapsedDayCount, monthTotalSeconds: Int
     public let geometryDigest: UInt64
+
+    var accent: PilaGridCoord? {
+        cells.first { $0.isToday && $0.seconds > 0 }.map { .init(col: $0.col, row: $0.row) }
+    }
 
     public func cell(col: Int, row: Int) -> PilaTimeMonthCell? {
         guard (0..<columnCount).contains(col), (0..<rowCount).contains(row) else { return nil }
@@ -409,6 +449,10 @@ public struct PilaTimeYearGridLayout: Hashable, Sendable {
     public let hasPeakPolyline = false
     public let monthlyColumns: PilaDailyColumnLayout
     public let geometryDigest: UInt64
+
+    var accent: PilaGridCoord? {
+        cells.first { $0.isToday && $0.seconds > 0 }.map { .init(col: $0.col, row: $0.row) }
+    }
 
     public func cell(col: Int, row: Int) -> PilaYearHalftoneCell? {
         guard (0..<columnCount).contains(col), (0..<rowCount).contains(row) else { return nil }

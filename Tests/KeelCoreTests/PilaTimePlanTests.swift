@@ -187,6 +187,9 @@ extension PilaFoundationTests {
         #expect(grid.cells.count == 168 && grid.dayTotals.count == 7)
         #expect(grid.weekLongestIntervalSeconds == span.durationSeconds && grid.maxHourSeconds == 3600)
         #expect(grid.cell(dayIndex: 0, hour: 0)?.hourActiveMinutes == 2)
+        #expect(grid.accent(atMinute: 13 * 60) == .init(col: 13, row: 0))
+        #expect(grid.accent(atMinute: 12 * 60) == .init(col: 0, row: 0))
+        #expect(grid.accent(atMinute: 19 * 60) == .init(col: 18, row: 0))
         let first = try #require(grid.cell(dayIndex: 0, hour: 13))
         #expect(first.hourActiveMinutes == 1 && first.hourActiveSeconds == 60 && !first.isPeakHour)
         #expect(first.isToday && first.containingInterval == span)
@@ -208,6 +211,7 @@ extension PilaFoundationTests {
             secondsByDay: ["2024-01-31": 999, "2024-02-01": 30, "2024-02-04": 70, "2024-02-05": 90, "2024-02-29": 50],
             todayKey: "2024-02-29")
         #expect(month.cells.count == 42 && month.activeDayCount == 4 && month.elapsedDayCount == 29)
+        #expect(month.accent == .init(col: 3, row: 4))
         #expect(month.weekTotals == [100, 90, 0, 0, 50, 0] && month.monthTotalSeconds == 240)
         #expect(month.hitTest(normX: 0, normY: 0) == nil && month.cell(col: 7, row: 0) == nil)
         for cell in month.cells where cell.isInMonth {
@@ -216,6 +220,9 @@ extension PilaFoundationTests {
         for (year, count) in [(2012, 54), (2026, 53)] {
             let times = ["\(year)-01-01": 3600, "\(year)-01-02": 3600, "\(year)-12-31": 1800]
             let grid = PilaTimeYearGridLayout.build(year: year, secondsByDay: times)
+            #expect(grid.accent == nil)
+            let lastDay = PilaTimeYearGridLayout.build(year: year, secondsByDay: times, todayKey: "\(year)-12-31")
+            #expect(lastDay.accent?.col == count - 1)
             #expect(grid.columnCount == count && grid.cells.count == count * 7)
             #expect(!grid.hasPeakPolyline && grid.monthlyPeakDayKeys == ["\(year)-01-01", "\(year)-12-31"])
             #expect(grid.monthlyPeakPoints.compactMap { grid.cell(col: $0.col, row: $0.row)?.dayKey } == grid.monthlyPeakDayKeys)
@@ -229,9 +236,9 @@ extension PilaFoundationTests {
     }
 }
 
-@Suite("Pila v4 · dot ring")
+@Suite("Pila v4.1 · dot ring")
 struct PilaDotRingTests {
-    @Test(arguments: [118.0, 128, 134, 144])
+    @Test(arguments: [88.0, 112, 118, 128, 134, 144])
     func opticalBoundsAndWeights(diameter: Double) throws {
         let scale = diameter / 128
         for value in [0, 1, 5, 8, 11, 36, 78, 88, 99, 100] {
@@ -259,7 +266,7 @@ struct PilaDotRingTests {
             }
             #expect(abs((bare.digitMinX + bare.digitMaxX) / 2 - diameter / 2) < 1e-9)
             #expect(stamp.digitPitch == (value < 100 ? 4.5 : 3.5) * scale)
-            #expect(stamp.digitDotDiameter == (value < 100 ? 2.5 : 2.0) * scale)
+            #expect(stamp.digitDotDiameter == max(1.4, (value < 100 ? 2.5 : 2.0) * scale))
             #expect(stamp.percentPitch == (value < 100 ? 3.0 : 2.5) * scale)
             #expect(stamp.percentDotDiameter == max(1.4, 1.5 * scale))
             #expect(stamp.digitDots.allSatisfy { $0.diameter == stamp.digitDotDiameter })
@@ -338,7 +345,7 @@ extension PilaV36BoundaryTests {
     }
 }
 
-@Suite("Pila v4 · Plan presentation")
+@Suite("Pila v4.1 · Plan presentation")
 struct PilaPlanPresentationTests {
     let now = Date(timeIntervalSince1970: 1_800_500_000)
 
@@ -359,6 +366,61 @@ struct PilaPlanPresentationTests {
         PlanSourceSummary(source: windows[0].source, status: .ready, isRefreshing: false, isOfflineCached: false,
                           notice: .none, planTier: nil, updatedAt: windows[0].sampledAt,
                           activeWindows: windows, expiredWindows: [])
+    }
+
+    @Test("The EARLY winner, ledger and source detail use one partition at the reset boundary")
+    func deckEvaluationBoundary() throws {
+        // Same provider-local ID across sources. Only AGY's instance is on the upper face.
+        let agy = window("shared", source: .antigravity, remaining: 30, eta: 600, reset: 680)
+        let codex = window("shared", remaining: 60, eta: 300, reset: 340)
+        let tight = window("tight", remaining: 40)
+        let extra = window("extra", remaining: 20)
+        let inputs = [summary([agy]), summary([codex, tight, extra])]
+        let deck = PilaPlanDeck(inputs, now: now)
+        #expect(deck.winner == codex)
+        #expect(deck.lamp == .warning)
+        #expect(deck.columns.flatMap(\.upper) == [agy, tight])
+        #expect(deck.columns.flatMap(\.lower) == [codex, extra])
+        #expect(deck.columns[1].windows.primary == [codex, tight])
+        #expect(deck.columns[1].windows.secondary == [extra])
+        #expect(deck.columns.allSatisfy { $0.windows.evaluatedAt == now })
+        #expect(deck.expanded(nil, visible: true) == nil)
+        #expect(deck.expanded(.codex, visible: true) == .codex)
+        let moved = PilaPlanDeck(inputs, now: now.addingTimeInterval(40))
+        #expect(moved.winner == agy)
+        #expect(moved.lamp == .focal(PlanWindowKey(agy)))
+        let ended = PilaPlanDeck(inputs, now: now.addingTimeInterval(80))
+        #expect(ended.winner == nil)
+        #expect(ended.lamp == .healthy)
+        let otherAlert = PilaOrbCandidate(id: "shell.live", role: .micro, priority: .p1, semantic: .rose,
+                                          faceId: "shell.tabbar", specificity: 1)
+        for sample in [deck, moved, ended] {
+            let lamp = try #require(sample.lamp.candidate)
+            #expect(lamp.faceId == "plan.quota" && lamp.cardId == "plan.quota")
+            #expect(lamp.role == (sample.winner == agy ? .focalLamp : .lamp))
+            #expect(lamp.semantic == (sample.winner == nil ? .mint : .coral))
+            #expect(PilaOrbBudget.grants(for: [otherAlert, lamp]).contains(lamp.id))
+        }
+    }
+
+    @Test("Every gauge diameter scales both the ring and the entire pace marker")
+    func gaugeExtents() throws {
+        let inputs = [summary([window("one")]), summary([window("two", source: .antigravity)]),
+                      summary([window("three", source: .claudeCode)])]
+        for (count, width, diameter) in [(1, 171.0, 128.0), (2, 168, 112), (3, 112, 88)] {
+            let deck = PilaPlanDeck(Array(inputs.prefix(count)), now: now)
+            let layout = PilaPlanGrid(deck)
+            #expect(layout.width == width && layout.diameter == diameter)
+            let metrics = PilaDotRingDialLayout.Metrics(dialDiameter: layout.diameter)
+            #expect(metrics.markerDiameter == 5.5 * diameter / 128)
+            #expect(metrics.markerStroke == diameter / 128)
+            for step in 0...100 {
+                let dial = PilaDotRingDialLayout.build(remainingFraction: 0.5, expectedRemainingFraction: Double(step) / 100)
+                let point = try #require(dial.expectedMarkerPoint)
+                let radius = hypot(point.x - 0.5, point.y - 0.5) * diameter
+                #expect(radius + (metrics.markerDiameter + metrics.markerStroke) / 2 < diameter / 2)
+            }
+        }
     }
 
     @Test func focusFollowsLivePrimaryDials() {
